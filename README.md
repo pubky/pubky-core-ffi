@@ -24,7 +24,8 @@ coordinating a migration across those apps.
   that use a shared relay secret include `secret`. Signup links can include
   `homeserver` (bare z32) and `signup_token`. Grant links include
   `client_id`, `client_public_key` (bare z32), and `approval_format`, and
-  signed approval links include `ephemeral_public_key`. `parse_deep_link`
+  signed approval links include `ephemeral_public_key`. A `signin_grant` link
+  with `spk` includes the account's bare z32 key as `expected_signer`. `parse_deep_link`
   returns the same fields plus `scheme` and `url`. See
   [Parent and child grants](#parent-and-child-grants) for the
   `parent_grant` fields.
@@ -35,8 +36,13 @@ coordinating a migration across those apps.
   `await_auth_approval` names are Grant aliases for downstream migration.
 - **Signer approval can be narrowed.** `auth` approves every capability in an
   auth request, while `auth_with_capabilities` accepts the user-approved
-  comma-separated `scope:actions` subset. An empty string approves no
-  capabilities; the SDK rejects approvals that exceed the request.
+  comma-separated `scope:actions` subset. A parent grant requires at least
+  one capability and accepts up to 4096 bytes in the comma-separated list.
+  Other auth requests can approve an empty set.
+- **SDK 0.20 storage paths and list cursors use plain names.** When upgrading
+  from 0.16, percent-decode the path portion of saved list entries and cursors
+  once. Pass new paths and cursors through as received, including literal `%`
+  characters. The SDK encodes the path for HTTP.
 - **Cookie session creation was removed in SDK 0.20.** The bindings no longer
   expose `sign_up_cookie`, `sign_in_cookie`, `sign_in_cookie_blocking`,
   `start_cookie_auth_flow`, or `await_cookie_auth_approval`. Use the Grant
@@ -94,15 +100,35 @@ A parent grant lets a trusted holder, such as Pubky Accounts, sign in
 first-party apps with child grants without asking the user to approve each app.
 `parse_auth_url` and `parse_deep_link` return `kind: "parent_grant"` with the
 holder's app-chosen `client_id` (for example, `pubky-accounts`), `client_public_key`,
-`ephemeral_public_key`, `relay`, and requested `capabilities`; a parent request
-has no `secret` or `approval_format`. `auth_with_capabilities` approves the
-permissions the user accepted, and removing `e` from a scope withholds that
-scope's encryption keys. `list_grants` marks each grant as `direct`, `parent`,
-or `child` and gives each child its `parent_id`, and `revoke_grant` removes one
-app or, for a parent, the parent and all its children.
-Removing an active child also blocks that app under
-its parent until the parent app reconnects it. The SDK handles grant-list
-pagination; `list_grants` still returns one JSON array.
+`ephemeral_public_key`, `relay`, and requested `capabilities`. Parent requests
+omit `secret` and `approval_format`.
+
+Before showing consent, call `grant_delegation_support` off the UI thread with
+the user's public key. Continue on `supported`, prompt for a homeserver upgrade on `unsupported`,
+and offer a retry on `unknown`. Pass the user's selection to
+`auth_with_capabilities`. An approved `e` on a directory lets the holder
+derive keys for every descendant. To withhold a file's key, remove `e` from
+the file and every approved directory covering it. Revocation cannot erase
+keys already delivered.
+
+SDK 0.20.0 confirms delivery to the relay. The signer can first discover the
+parent's ID through `list_grants` after a successful child exchange or
+reconnect. Each child has a `parent_id`. Revoking a child blocks that app
+under its parent until the parent app reconnects it. Revoking a parent
+revokes all its children. `list_grants` collects one JSON array, with limits
+of 1 MiB per page and 16 MiB total. On older homeservers the entire list
+must fit in 1 MiB. If one grant or the combined list exceeds the applicable
+limit, the call returns an error. The homeserver exposes individual pages
+through the [grant-list HTTP endpoint](https://github.com/pubky/pubky-homeserver/blob/v0.20.0/docs/delegated-grants.md#list-grants).
+
+```kotlin
+// The user approved storage under /pub/ and /priv/ and declined encryption keys.
+val approval = authWithCapabilities(requestUrl, secretKey, "/pub/:rw,/priv/:rw")
+
+// In grant management, use the child or parent grant_id selected by the user.
+val grants = listGrants(rootSessionSecret)
+val removal = revokeGrant(rootSessionSecret, selectedGrantId)
+```
 
 ## Building the SDK
 
@@ -140,9 +166,19 @@ ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$(cat .ndk-version)" \
 ./build.sh python
 ```
 
-## Run Tests:
+## Running tests
+
 ```
 cargo test -- --test-threads=1
+```
+
+To test the shipped Swift and Kotlin bindings on macOS, start the default
+[SDK 0.20 local testnet](https://github.com/pubky/pubky-homeserver/tree/v0.20.0/pubky-testnet)
+and run the following with Swift and Kotlin installed. Each run creates a
+fresh local account to test approval, key scopes, listing and revocation.
+
+```sh
+JNA_JAR=/path/to/jna.jar bash tests/native/run.sh
 ```
 
 ## iOS Integration
@@ -524,11 +560,10 @@ fun createRecoveryFile(secretKey: String, passphrase: String): String {
 ```
 
 ## Error Handling
-All methods return a `Vec<String>` where:
-- The first element ([0]) is the error flag: "true" if the call failed, "false" on success
-- The second element ([1]) contains either the result data or error message
 
-It's recommended to wrap all calls in try-catch blocks and handle errors appropriately in your application.
+String-vector methods return `["false", data]` on success and `["true", message]`
+on failure. Typed methods such as `grant_delegation_support` throw a
+`PubkyCoreError` on failure.
 
 ## Network Configuration
 

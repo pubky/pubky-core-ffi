@@ -1,6 +1,3 @@
-// Note: The authorize function has been moved inline into the auth() function in lib.rs
-// using the new approve_auth API from PubkySigner
-
 use crate::{Capability, PubkyAuthDetails, PubkyDeepLinkDetails};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use pubky::deep_links::{DeepLink, GrantApprovalFormat, GrantRelayChannel, XCallbackParams};
@@ -29,6 +26,7 @@ pub fn parse_pubky_auth_url(url_str: &str) -> Result<PubkyAuthDetails, String> {
                 signup_token: details.signup_token,
                 client_id: details.client_id,
                 client_public_key: details.client_public_key,
+                expected_signer: details.expected_signer,
                 approval_format: details.approval_format,
                 ephemeral_public_key: details.ephemeral_public_key,
                 x_source: details.x_source,
@@ -101,7 +99,7 @@ fn deep_link_details(deep_link: &DeepLink) -> PubkyDeepLinkDetails {
         }
         DeepLink::SigninGrant(link) => {
             let params = link.params();
-            auth_deep_link_details(
+            let mut details = auth_deep_link_details(
                 link.scheme().as_str(),
                 link.intent(),
                 link.to_string(),
@@ -115,7 +113,9 @@ fn deep_link_details(deep_link: &DeepLink) -> PubkyDeepLinkDetails {
                 Some(grant_approval_format(params.approval_format)),
                 grant_ephemeral_public_key(params.relay_channel),
                 callbacks,
-            )
+            );
+            details.expected_signer = params.expected_signer.as_ref().map(pubky::PublicKey::z32);
+            details
         }
         DeepLink::SignupGrant(link) => {
             let params = link.params();
@@ -198,6 +198,7 @@ fn auth_deep_link_details(
         signup_token,
         client_id,
         client_public_key,
+        expected_signer: None,
         approval_format,
         ephemeral_public_key,
         x_source: callbacks.x_source.clone(),
@@ -230,6 +231,7 @@ fn non_auth_deep_link_details(
         signup_token,
         client_id,
         client_public_key,
+        expected_signer: None,
         approval_format: None,
         ephemeral_public_key: None,
         x_source: callbacks.x_source.clone(),

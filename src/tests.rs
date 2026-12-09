@@ -330,6 +330,18 @@ mod tests {
         assert_eq!(json["client_public_key"], client_pubky);
         assert!(json.get("homeserver").is_none());
         assert_eq!(json["approval_format"], "bare_grant");
+        assert!(json.get("expected_signer").is_none());
+
+        let signer = generate_keypair().public_key().z32();
+        let bound_url = format!("{test_url}&spk={signer}");
+        for result in [
+            parse_auth_url(bound_url.clone()),
+            parse_deep_link(bound_url),
+        ] {
+            assert_eq!(result[0], "false", "{}", result[1]);
+            let json: serde_json::Value = serde_json::from_str(&result[1]).unwrap();
+            assert_eq!(json["expected_signer"], signer);
+        }
     }
 
     #[test]
@@ -408,7 +420,7 @@ mod tests {
 
     fn parent_grant_url(caps: &str, client_id: &str, extra: &str) -> String {
         format!(
-            "pubkyauth://parent_grant?caps={caps}&relay=https://httprelay.pubky.app/inbox&cid={client_id}&cpk={PARENT_CLIENT_KEY}&epk={PARENT_EPK}{extra}"
+            "pubkyauth://parent_grant?caps={caps}&relay=http://127.0.0.1:9/inbox&cid={client_id}&cpk={PARENT_CLIENT_KEY}&epk={PARENT_EPK}{extra}"
         )
     }
 
@@ -426,7 +438,7 @@ mod tests {
 
         for json in &parsed {
             assert_eq!(json["kind"], "parent_grant");
-            assert_eq!(json["relay"], "https://httprelay.pubky.app/inbox");
+            assert_eq!(json["relay"], "http://127.0.0.1:9/inbox");
             assert_eq!(json["client_id"], PARENT_CLIENT_ID);
             assert_eq!(json["client_public_key"], PARENT_CLIENT_KEY);
             assert_eq!(json["ephemeral_public_key"], PARENT_EPK);
@@ -439,7 +451,13 @@ mod tests {
             );
             assert_eq!(json["x_source"], "Accounts");
             assert_eq!(json["x_success"], "https://accounts.example/done");
-            for absent in ["secret", "homeserver", "signup_token", "approval_format"] {
+            for absent in [
+                "secret",
+                "homeserver",
+                "signup_token",
+                "approval_format",
+                "expected_signer",
+            ] {
                 assert!(json.get(absent).is_none(), "{absent} must be omitted");
             }
         }
@@ -482,9 +500,7 @@ mod tests {
     #[test]
     fn test_parent_grant_approval_rejects_capabilities_beyond_request() {
         let secret_key = hex::encode(generate_keypair().secret_key());
-        let url = format!(
-            "pubkyauth://parent_grant?caps=/pub/app/:rw&relay=http://127.0.0.1:9/inbox&cid={PARENT_CLIENT_ID}&cpk={PARENT_CLIENT_KEY}&epk={PARENT_EPK}"
-        );
+        let url = parent_grant_url("/pub/app/:rw", PARENT_CLIENT_ID, "");
 
         for approved in ["/pub/app/:rwe", "/pub/:rw", "/priv/app/:r"] {
             let result =
@@ -495,6 +511,26 @@ mod tests {
                 "{approved}: unexpected error: {}",
                 result[1]
             );
+        }
+    }
+
+    #[test]
+    fn test_parent_approvals_reject_empty_and_oversized_capabilities() {
+        let secret = hex::encode(generate_keypair().secret_key());
+        let oversized = vec!["/pub/app/:r"; 400].join(",");
+        let requested = parent_grant_url("/pub/:rw", PARENT_CLIENT_ID, "");
+        for (caps, error) in [
+            ("", "at least one capability"),
+            (oversized.as_str(), "4096 bytes"),
+        ] {
+            let url = parent_grant_url(caps, PARENT_CLIENT_ID, "");
+            for result in [
+                auth(url, secret.clone()),
+                auth_with_capabilities(requested.clone(), secret.clone(), caps.to_string()),
+            ] {
+                assert_eq!(result[0], "true");
+                assert!(result[1].contains(error), "{}", result[1]);
+            }
         }
     }
 
@@ -554,6 +590,10 @@ mod tests {
 
     #[test]
     fn test_grant_management_rejects_invalid_inputs() {
+        assert!(matches!(
+            grant_delegation_support("invalid-public-key".into()),
+            Err(PubkyCoreError::Validation { .. })
+        ));
         let list_result = list_grants("not-a-grant-secret".to_string());
         assert_eq!(list_result[0], "true");
         assert!(

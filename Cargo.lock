@@ -2126,6 +2126,7 @@ dependencies = [
  "jni",
  "once_cell",
  "pubky",
+ "pubky-common",
  "reqwest",
  "rustls-platform-verifier",
  "serde",

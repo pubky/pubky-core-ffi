@@ -445,6 +445,8 @@ internal interface _UniFFILib : Library {
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_get_signup_token(`homeserverPubky`: RustBuffer.ByValue,`adminPassword`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_pubkycore_fn_func_grant_delegation_support(`userPublicKey`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus,
+    ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_grant_encryption_key_scopes(`sessionSecret`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_grant_signed_approval(`sessionSecret`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
@@ -693,6 +695,8 @@ internal interface _UniFFILib : Library {
     ): Short
     fun uniffi_pubkycore_checksum_func_get_signup_token(
     ): Short
+    fun uniffi_pubkycore_checksum_func_grant_delegation_support(
+    ): Short
     fun uniffi_pubkycore_checksum_func_grant_encryption_key_scopes(
     ): Short
     fun uniffi_pubkycore_checksum_func_grant_signed_approval(
@@ -880,6 +884,9 @@ private fun uniffiCheckApiChecksums(lib: _UniFFILib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_get_signup_token() != 47927.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_func_grant_delegation_support() != 54637.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_grant_encryption_key_scopes() != 382.toShort()) {
@@ -3102,6 +3109,15 @@ fun `getSignupToken`(`homeserverPubky`: String, `adminPassword`: String): List<S
     return FfiConverterSequenceString.lift(
     rustCall() { _status ->
     _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_get_signup_token(FfiConverterString.lower(`homeserverPubky`),FfiConverterString.lower(`adminPassword`),_status)
+})
+}
+
+@Throws(PubkyCoreException::class)
+
+fun `grantDelegationSupport`(`userPublicKey`: String): String {
+    return FfiConverterString.lift(
+    rustCallWithError(PubkyCoreException) { _status ->
+    _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_grant_delegation_support(FfiConverterString.lower(`userPublicKey`),_status)
 })
 }
 

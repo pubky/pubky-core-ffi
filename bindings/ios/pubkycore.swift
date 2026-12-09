@@ -2397,6 +2397,16 @@ public func getSignupToken(homeserverPubky: String, adminPassword: String) -> [S
     )
 }
 
+public func grantDelegationSupport(userPublicKey: String) throws -> String {
+    return try FfiConverterString.lift(
+        rustCallWithError(FfiConverterTypePubkyCoreError.lift) {
+            uniffi_pubkycore_fn_func_grant_delegation_support(
+                FfiConverterString.lower(userPublicKey), $0
+            )
+        }
+    )
+}
+
 public func grantEncryptionKeyScopes(sessionSecret: String) throws -> [String]? {
     return try FfiConverterOptionSequenceString.lift(
         rustCallWithError(FfiConverterTypePubkyCoreError.lift) {
@@ -2960,6 +2970,9 @@ private var initializationResult: InitializationResult {
         return InitializationResult.apiChecksumMismatch
     }
     if uniffi_pubkycore_checksum_func_get_signup_token() != 47927 {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if uniffi_pubkycore_checksum_func_grant_delegation_support() != 54637 {
         return InitializationResult.apiChecksumMismatch
     }
     if uniffi_pubkycore_checksum_func_grant_encryption_key_scopes() != 382 {

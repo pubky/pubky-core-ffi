@@ -31,6 +31,7 @@ use base64::engine::general_purpose::STANDARD as base64_engine;
 use base64::Engine;
 use hex;
 use once_cell::sync::Lazy;
+use pubky::deep_links::ParentGrantDeepLink;
 use pubky::pkarr::dns::rdata::{RData, SVCParam, HTTPS, SVCB};
 use pubky::pkarr::dns::{Packet, ResourceRecord};
 use pubky::pkarr::ResolvePolicy;
@@ -1000,57 +1001,48 @@ fn full_error_chain<E: std::error::Error>(error: &E) -> String {
 
 #[uniffi::export]
 pub fn auth(url: String, secret_key: String) -> Vec<String> {
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let client = get_pubky_client();
-        let keypair = match get_keypair_from_secret_key(&secret_key) {
-            Ok(keypair) => keypair,
-            Err(error) => return create_response_vector(true, error),
-        };
-
-        let signer = client.signer(keypair);
-        match signer.approve_auth(&url).await {
-            Ok(_) => create_response_vector(false, "Authorization success".to_string()),
-            Err(error) => create_response_vector(
-                true,
-                format!("Authorization failure: {}", full_error_chain(&error)),
-            ),
-        }
-    })
+    approve_auth(url, secret_key, None)
 }
 
 /// Approve only the requested capabilities selected by the user.
 ///
 /// `approved_capabilities` uses Pubky's comma-separated `scope:actions`
-/// format. It may be empty to approve the authentication request without any
-/// capabilities. The upstream SDK rejects capabilities that exceed the
-/// original request.
+/// format. Parent grants require a nonempty selection of at most 4096 bytes.
 #[uniffi::export]
 pub fn auth_with_capabilities(
     url: String,
     secret_key: String,
     approved_capabilities: String,
 ) -> Vec<String> {
-    let capabilities = match Capabilities::try_from(approved_capabilities.as_str()) {
-        Ok(capabilities) => capabilities,
+    match Capabilities::try_from(approved_capabilities.as_str()) {
+        Ok(caps) => approve_auth(url, secret_key, Some(caps)),
         Err(error) => {
-            return create_response_vector(true, format!("Invalid approved capabilities: {error}"))
+            create_response_vector(true, format!("Invalid approved capabilities: {error}"))
         }
-    };
+    }
+}
 
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let client = get_pubky_client();
+fn approve_auth(url: String, secret_key: String, approved: Option<Capabilities>) -> Vec<String> {
+    TOKIO_RUNTIME.block_on(async {
         let keypair = match get_keypair_from_secret_key(&secret_key) {
             Ok(keypair) => keypair,
             Err(error) => return create_response_vector(true, error),
         };
 
-        let signer = client.signer(keypair);
-        match signer
-            .approve_auth_with_capabilities(&url, &capabilities)
-            .await
-        {
+        // SDK 0.20 signs parent grants without checking the homeserver's capability limits.
+        if let Ok(link) = url.parse::<ParentGrantDeepLink>() {
+            let caps = approved.as_ref().unwrap_or(&link.params().capabilities);
+            if let Err(error) = pubky_common::auth::grant::check_delegated_caps(caps.as_slice()) {
+                return create_response_vector(true, format!("Authorization failure: {error}"));
+            }
+        }
+
+        let signer = get_pubky_client().signer(keypair);
+        let result = match approved {
+            Some(caps) => signer.approve_auth_with_capabilities(&url, &caps).await,
+            None => signer.approve_auth(&url).await,
+        };
+        match result {
             Ok(_) => create_response_vector(false, "Authorization success".to_string()),
             Err(error) => create_response_vector(
                 true,

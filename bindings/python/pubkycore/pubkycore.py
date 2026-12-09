@@ -544,6 +544,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_get_signup_token() != 47927:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_grant_delegation_support() != 54637:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_grant_encryption_key_scopes() != 382:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_grant_signed_approval() != 2791:
@@ -812,6 +814,11 @@ _UniffiLib.uniffi_pubkycore_fn_func_get_signup_token.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_get_signup_token.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_grant_delegation_support.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_grant_delegation_support.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_grant_encryption_key_scopes.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1397,6 +1404,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_get_public_key_from_secret_key.restype
 _UniffiLib.uniffi_pubkycore_checksum_func_get_signup_token.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_get_signup_token.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_grant_delegation_support.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_grant_delegation_support.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_grant_encryption_key_scopes.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_grant_encryption_key_scopes.restype = ctypes.c_uint16
@@ -3273,6 +3283,12 @@ def get_signup_token(homeserver_pubky: "str",admin_password: "str") -> "typing.L
         _UniffiConverterString.lower(admin_password)))
 
 
+def grant_delegation_support(user_public_key: "str") -> "str":
+
+    return _UniffiConverterString.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_grant_delegation_support,
+        _UniffiConverterString.lower(user_public_key)))
+
+
 def grant_encryption_key_scopes(session_secret: "str") -> "typing.Optional[typing.List[str]]":
     
     return _UniffiConverterOptionalSequenceString.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_grant_encryption_key_scopes,
@@ -3654,6 +3670,7 @@ __all__ = [
     "get_homeserver",
     "get_public_key_from_secret_key",
     "get_signup_token",
+    "grant_delegation_support",
     "grant_encryption_key_scopes",
     "grant_signed_approval",
     "list",

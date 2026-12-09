@@ -22,7 +22,8 @@ the same UniFFI surface.
 | Signed/HPKE grant approvals | `GrantApprovalMode`, `GrantAuthFlowConfig.approval_format` |
 | User-selected auth approval | `auth_with_capabilities` |
 | Parent request inspection | `parse_auth_url`, `parse_deep_link` (`kind: "parent_grant"`) |
-| Parent approval with separate storage and encryption consent | `auth`, `auth_with_capabilities` |
+| Homeserver support for parent and child grants | `grant_delegation_support` |
+| Parent approval with separate storage and encryption consent | `auth_with_capabilities` |
 | Parent and child grouping | `list_grants` (`kind`, `parent_id`) |
 | Child removal and cascading parent removal | `revoke_grant` |
 | Scoped encryption-key recovery | `grant_encryption_key_scopes`, `derive_grant_encryption_key`, `grant_signed_approval` |
@@ -35,8 +36,8 @@ the same UniFFI surface.
 | Grant credential refresh failures | `PubkyCoreError::CredentialRefresh { status }` |
 | Response byte limits | `PubkyCoreError::Oversized { limit, details }` |
 
-The legacy string-vector APIs remain available unchanged for downstream
-compatibility.
+Existing string-vector APIs return `[error, data]`. For the cookie APIs removed
+in SDK 0.20, see [String Contracts](README.md#string-contracts).
 
 ## Intentionally internal Rust primitives
 
