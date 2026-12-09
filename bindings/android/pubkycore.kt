@@ -411,8 +411,6 @@ internal interface _UniFFILib : Library {
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_await_auth_approval(_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_pubkycore_fn_func_await_cookie_auth_approval(_uniffi_out_err: RustCallStatus, 
-    ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_await_grant_auth_approval(_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_await_grant_auth_flow(_uniffi_out_err: RustCallStatus, 
@@ -513,10 +511,6 @@ internal interface _UniFFILib : Library {
     ): Unit
     fun uniffi_pubkycore_fn_func_sign_in(`secretKey`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_pubkycore_fn_func_sign_in_cookie(`secretKey`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_pubkycore_fn_func_sign_in_cookie_blocking(`secretKey`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
-    ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_sign_in_grant(`secretKey`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_sign_in_grant_blocking(`secretKey`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
@@ -525,13 +519,9 @@ internal interface _UniFFILib : Library {
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_sign_up(`secretKey`: RustBuffer.ByValue,`homeserver`: RustBuffer.ByValue,`signupToken`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_pubkycore_fn_func_sign_up_cookie(`secretKey`: RustBuffer.ByValue,`homeserver`: RustBuffer.ByValue,`signupToken`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
-    ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_sign_up_grant(`secretKey`: RustBuffer.ByValue,`homeserver`: RustBuffer.ByValue,`signupToken`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_start_auth_flow(`capabilitiesStr`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_pubkycore_fn_func_start_cookie_auth_flow(`capabilitiesStr`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_start_event_stream(`config`: RustBuffer.ByValue,`listener`: Long,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
@@ -669,8 +659,6 @@ internal interface _UniFFILib : Library {
     ): Short
     fun uniffi_pubkycore_checksum_func_await_auth_approval(
     ): Short
-    fun uniffi_pubkycore_checksum_func_await_cookie_auth_approval(
-    ): Short
     fun uniffi_pubkycore_checksum_func_await_grant_auth_approval(
     ): Short
     fun uniffi_pubkycore_checksum_func_await_grant_auth_flow(
@@ -771,10 +759,6 @@ internal interface _UniFFILib : Library {
     ): Short
     fun uniffi_pubkycore_checksum_func_sign_in(
     ): Short
-    fun uniffi_pubkycore_checksum_func_sign_in_cookie(
-    ): Short
-    fun uniffi_pubkycore_checksum_func_sign_in_cookie_blocking(
-    ): Short
     fun uniffi_pubkycore_checksum_func_sign_in_grant(
     ): Short
     fun uniffi_pubkycore_checksum_func_sign_in_grant_blocking(
@@ -783,13 +767,9 @@ internal interface _UniFFILib : Library {
     ): Short
     fun uniffi_pubkycore_checksum_func_sign_up(
     ): Short
-    fun uniffi_pubkycore_checksum_func_sign_up_cookie(
-    ): Short
     fun uniffi_pubkycore_checksum_func_sign_up_grant(
     ): Short
     fun uniffi_pubkycore_checksum_func_start_auth_flow(
-    ): Short
-    fun uniffi_pubkycore_checksum_func_start_cookie_auth_flow(
     ): Short
     fun uniffi_pubkycore_checksum_func_start_event_stream(
     ): Short
@@ -849,9 +829,6 @@ private fun uniffiCheckApiChecksums(lib: _UniFFILib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_await_auth_approval() != 56488.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_pubkycore_checksum_func_await_cookie_auth_approval() != 44552.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_await_grant_auth_approval() != 15252.toShort()) {
@@ -1004,12 +981,6 @@ private fun uniffiCheckApiChecksums(lib: _UniFFILib) {
     if (lib.uniffi_pubkycore_checksum_func_sign_in() != 23529.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_sign_in_cookie() != 28058.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_pubkycore_checksum_func_sign_in_cookie_blocking() != 31194.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if (lib.uniffi_pubkycore_checksum_func_sign_in_grant() != 49219.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1022,16 +993,10 @@ private fun uniffiCheckApiChecksums(lib: _UniFFILib) {
     if (lib.uniffi_pubkycore_checksum_func_sign_up() != 6399.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_sign_up_cookie() != 55185.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if (lib.uniffi_pubkycore_checksum_func_sign_up_grant() != 65298.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_start_auth_flow() != 45230.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_pubkycore_checksum_func_start_cookie_auth_flow() != 49536.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_start_event_stream() != 33730.toShort()) {
@@ -2196,6 +2161,14 @@ sealed class PubkyCoreException: Exception() {
             get() = "status=${ `status` }"
     }
     
+    class Oversized(
+        val `limit`: ULong,
+        val `details`: String
+        ) : PubkyCoreException() {
+        override val message
+            get() = "limit=${ `limit` }, details=${ `details` }"
+    }
+
 
     companion object ErrorHandler : CallStatusErrorHandler<PubkyCoreException> {
         override fun lift(error_buf: RustBuffer.ByValue): PubkyCoreException = FfiConverterTypePubkyCoreError.lift(error_buf)
@@ -2241,6 +2214,10 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
                 )
             10 -> PubkyCoreException.CredentialRefresh(
                 FfiConverterOptionalUShort.read(buf),
+                )
+            11 -> PubkyCoreException.Oversized(
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
@@ -2301,6 +2278,12 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
                 4
                 + FfiConverterOptionalUShort.allocationSize(value.`status`)
             )
+            is PubkyCoreException.Oversized -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4
+                + FfiConverterULong.allocationSize(value.`limit`)
+                + FfiConverterString.allocationSize(value.`details`)
+            )
         }
     }
 
@@ -2357,6 +2340,12 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
             is PubkyCoreException.CredentialRefresh -> {
                 buf.putInt(10)
                 FfiConverterOptionalUShort.write(value.`status`, buf)
+                Unit
+            }
+            is PubkyCoreException.Oversized -> {
+                buf.putInt(11)
+                FfiConverterULong.write(value.`limit`, buf)
+                FfiConverterString.write(value.`details`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -2977,14 +2966,6 @@ fun `awaitAuthApproval`(): List<String> {
 }
 
 
-fun `awaitCookieAuthApproval`(): List<String> {
-    return FfiConverterSequenceString.lift(
-    rustCall() { _status ->
-    _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_await_cookie_auth_approval(_status)
-})
-}
-
-
 fun `awaitGrantAuthApproval`(): List<String> {
     return FfiConverterSequenceString.lift(
     rustCall() { _status ->
@@ -3405,23 +3386,6 @@ fun `signIn`(`secretKey`: String, `clientId`: String): List<String> {
 }
 
 
-fun `signInCookie`(`secretKey`: String): List<String> {
-    return FfiConverterSequenceString.lift(
-    rustCall() { _status ->
-    _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_sign_in_cookie(FfiConverterString.lower(`secretKey`),_status)
-})
-}
-
-@Throws(PubkyCoreException::class)
-
-fun `signInCookieBlocking`(`secretKey`: String): String {
-    return FfiConverterString.lift(
-    rustCallWithError(PubkyCoreException) { _status ->
-    _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_sign_in_cookie_blocking(FfiConverterString.lower(`secretKey`),_status)
-})
-}
-
-
 fun `signInGrant`(`secretKey`: String, `clientId`: String): List<String> {
     return FfiConverterSequenceString.lift(
     rustCall() { _status ->
@@ -3455,14 +3419,6 @@ fun `signUp`(`secretKey`: String, `homeserver`: String, `signupToken`: String?, 
 }
 
 
-fun `signUpCookie`(`secretKey`: String, `homeserver`: String, `signupToken`: String?): List<String> {
-    return FfiConverterSequenceString.lift(
-    rustCall() { _status ->
-    _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_sign_up_cookie(FfiConverterString.lower(`secretKey`),FfiConverterString.lower(`homeserver`),FfiConverterOptionalString.lower(`signupToken`),_status)
-})
-}
-
-
 fun `signUpGrant`(`secretKey`: String, `homeserver`: String, `signupToken`: String?, `clientId`: String): List<String> {
     return FfiConverterSequenceString.lift(
     rustCall() { _status ->
@@ -3475,14 +3431,6 @@ fun `startAuthFlow`(`capabilitiesStr`: String, `clientId`: String): List<String>
     return FfiConverterSequenceString.lift(
     rustCall() { _status ->
     _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_start_auth_flow(FfiConverterString.lower(`capabilitiesStr`),FfiConverterString.lower(`clientId`),_status)
-})
-}
-
-
-fun `startCookieAuthFlow`(`capabilitiesStr`: String): List<String> {
-    return FfiConverterSequenceString.lift(
-    rustCall() { _status ->
-    _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_start_cookie_auth_flow(FfiConverterString.lower(`capabilitiesStr`),_status)
 })
 }
 

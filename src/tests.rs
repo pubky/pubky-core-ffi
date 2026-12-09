@@ -401,7 +401,7 @@ mod tests {
         assert!(result[1].contains("cpk"), "unexpected error: {}", result[1]);
     }
 
-    const PARENT_CALLBACK: &str = "https://accounts.example/auth/callback";
+    const PARENT_CLIENT_ID: &str = "pubky-accounts";
     /// Any valid public key works as the holder's proof-of-possession key.
     const PARENT_CLIENT_KEY: &str = HOMESERVER;
     const PARENT_EPK: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
@@ -416,7 +416,7 @@ mod tests {
     fn test_parse_parent_grant() {
         let url = parent_grant_url(
             "/pub/:rwe,/priv/:rwe",
-            PARENT_CALLBACK,
+            PARENT_CLIENT_ID,
             "&x-source=Accounts&x-success=https%3A%2F%2Faccounts.example%2Fdone",
         );
         let parsed = [parse_auth_url(url.clone()), parse_deep_link(url)].map(|result| {
@@ -427,7 +427,7 @@ mod tests {
         for json in &parsed {
             assert_eq!(json["kind"], "parent_grant");
             assert_eq!(json["relay"], "https://httprelay.pubky.app/inbox");
-            assert_eq!(json["client_id"], PARENT_CALLBACK);
+            assert_eq!(json["client_id"], PARENT_CLIENT_ID);
             assert_eq!(json["client_public_key"], PARENT_CLIENT_KEY);
             assert_eq!(json["ephemeral_public_key"], PARENT_EPK);
             assert_eq!(
@@ -461,15 +461,12 @@ mod tests {
         let cases = [
             (
                 "caps outside ceiling",
-                parent_grant_url("/:rw", PARENT_CALLBACK, ""),
+                parent_grant_url("/:rw", PARENT_CLIENT_ID, ""),
             ),
-            (
-                "http callback",
-                parent_grant_url(valid_caps, "http://accounts.example/auth/callback", ""),
-            ),
+            ("empty client id", parent_grant_url(valid_caps, "", "")),
             (
                 "repeated cid",
-                parent_grant_url(valid_caps, PARENT_CALLBACK, "&cid=https://evil.example/cb"),
+                parent_grant_url(valid_caps, PARENT_CLIENT_ID, "&cid=https://evil.example/cb"),
             ),
         ];
 
@@ -486,7 +483,7 @@ mod tests {
     fn test_parent_grant_approval_rejects_capabilities_beyond_request() {
         let secret_key = hex::encode(generate_keypair().secret_key());
         let url = format!(
-            "pubkyauth://parent_grant?caps=/pub/app/:rw&relay=http://127.0.0.1:9/inbox&cid={PARENT_CALLBACK}&cpk={PARENT_CLIENT_KEY}&epk={PARENT_EPK}"
+            "pubkyauth://parent_grant?caps=/pub/app/:rw&relay=http://127.0.0.1:9/inbox&cid={PARENT_CLIENT_ID}&cpk={PARENT_CLIENT_KEY}&epk={PARENT_EPK}"
         );
 
         for approved in ["/pub/app/:rwe", "/pub/:rw", "/priv/app/:r"] {
@@ -549,11 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_strategy_entrypoints_are_explicit() {
-        let cookie_result = await_cookie_auth_approval();
-        assert_eq!(cookie_result[0], "true");
-        assert_eq!(cookie_result[1], "No auth flow in progress");
-
+    fn test_await_grant_auth_approval_requires_a_pending_flow() {
         let grant_result = await_grant_auth_approval();
         assert_eq!(grant_result[0], "true");
         assert_eq!(grant_result[1], "No auth flow in progress");

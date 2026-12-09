@@ -27,12 +27,13 @@ the same UniFFI surface.
 | Child removal and cascading parent removal | `revoke_grant` |
 | Scoped encryption-key recovery | `grant_encryption_key_scopes`, `derive_grant_encryption_key`, `grant_signed_approval` |
 | Custom Grant proofs | `create_custom_grant_proof`, `verify_custom_grant_proof` |
-| Blocking direct signin | `sign_in_grant_blocking`, `sign_in_cookie_blocking` |
+| Blocking direct signin | `sign_in_grant_blocking` |
 | Historical/live event streams | `start_event_stream`, `stop_event_stream`, `stop_all_event_streams` |
 | Private event streams | `EventStreamConfig.session_secret` |
 | WebDAV locks | `session_lock`, `PubkyStorageLock` methods |
 | Typed failures | `PubkyCoreError` |
 | Grant credential refresh failures | `PubkyCoreError::CredentialRefresh { status }` |
+| Response byte limits | `PubkyCoreError::Oversized { limit, details }` |
 
 The legacy string-vector APIs remain available unchanged for downstream
 compatibility.

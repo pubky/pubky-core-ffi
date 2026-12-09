@@ -37,10 +37,9 @@ use pubky::pkarr::ResolvePolicy;
 use pubky::pkarr::Timestamp;
 use pubky::pkarr::{dns, SignedPacket};
 use pubky::recovery_file;
-#[allow(deprecated)]
 use pubky::{
-    AuthFlowKind, Capabilities, ClientId, GrantId, GrantManager, Pubky, PubkyCookieAuthFlow,
-    PubkyGrantAuthFlow, PubkyHttpClient, PubkySession, PublicKey,
+    AuthFlowKind, Capabilities, ClientId, GrantId, GrantManager, Pubky, PubkyGrantAuthFlow,
+    PubkyHttpClient, PubkySession, PublicKey,
 };
 use serde_json::json;
 use std::str;
@@ -162,8 +161,6 @@ static TOKIO_RUNTIME: Lazy<Arc<Runtime>> =
     Lazy::new(|| Arc::new(Runtime::new().expect("Failed to create Tokio runtime")));
 
 static GRANT_AUTH_FLOW: Lazy<Mutex<Option<PubkyGrantAuthFlow>>> = Lazy::new(|| Mutex::new(None));
-#[allow(deprecated)]
-static COOKIE_AUTH_FLOW: Lazy<Mutex<Option<PubkyCookieAuthFlow>>> = Lazy::new(|| Mutex::new(None));
 
 fn parse_client_id(client_id: &str) -> Result<ClientId, String> {
     ClientId::new(client_id).map_err(|error| format!("Invalid client_id: {}", error))
@@ -440,8 +437,8 @@ pub fn resolve_https(public_key: String) -> Vec<String> {
                 let json_obj = json!({
                     "public_key": public_key.z32(),
                     "https_records": https_records,
-                    "last_seen": signed_packet.last_seen(),
-                    "timestamp": signed_packet.timestamp(),
+                    "last_seen": signed_packet.last_seen().as_u64().to_be_bytes(),
+                    "timestamp": signed_packet.timestamp().as_u64().to_be_bytes(),
                 });
 
                 let json_str = match serde_json::to_string(&json_obj) {
@@ -572,49 +569,6 @@ pub fn sign_up_grant(
 }
 
 #[uniffi::export]
-#[allow(deprecated)]
-pub fn sign_up_cookie(
-    secret_key: String,
-    homeserver: String,
-    signup_token: Option<String>,
-) -> Vec<String> {
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let client = get_pubky_client();
-        let keypair = match get_keypair_from_secret_key(&secret_key) {
-            Ok(keypair) => keypair,
-            Err(error) => return create_response_vector(true, error),
-        };
-
-        let homeserver_public_key = match PublicKey::try_from(homeserver.as_str()) {
-            Ok(key) => key,
-            Err(error) => {
-                return create_response_vector(
-                    true,
-                    format!("Invalid homeserver public key: {}", error),
-                )
-            }
-        };
-
-        let signer = client.signer(keypair);
-        match signer
-            .signup_cookie(&homeserver_public_key, signup_token.as_deref())
-            .await
-        {
-            Ok(session) => {
-                let session_secret = match export_cookie_session_secret(&session) {
-                    Ok(secret) => secret,
-                    Err(error) => return create_response_vector(true, error),
-                };
-                let session_data = session_to_json_with_cookie_secret(&session, &session_secret);
-                create_response_vector(false, session_data)
-            }
-            Err(error) => create_response_vector(true, format!("signup failure: {}", error)),
-        }
-    })
-}
-
-#[uniffi::export]
 pub fn republish_homeserver(secret_key: String, homeserver: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
@@ -680,31 +634,6 @@ pub fn sign_in_grant(secret_key: String, client_id: String) -> Vec<String> {
                         Ok(data) => data,
                         Err(error) => return create_response_vector(true, error),
                     };
-                create_response_vector(false, session_data)
-            }
-            Err(error) => create_response_vector(true, format!("Failed to sign in: {}", error)),
-        }
-    })
-}
-
-#[uniffi::export]
-#[allow(deprecated)]
-pub fn sign_in_cookie(secret_key: String) -> Vec<String> {
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let client = get_pubky_client();
-        let keypair = match get_keypair_from_secret_key(&secret_key) {
-            Ok(keypair) => keypair,
-            Err(error) => return create_response_vector(true, error),
-        };
-        let signer = client.signer(keypair);
-        match signer.signin_cookie().await {
-            Ok(session) => {
-                let session_secret = match export_cookie_session_secret(&session) {
-                    Ok(secret) => secret,
-                    Err(error) => return create_response_vector(true, error),
-                };
-                let session_data = session_to_json_with_cookie_secret(&session, &session_secret);
                 create_response_vector(false, session_data)
             }
             Err(error) => create_response_vector(true, format!("Failed to sign in: {}", error)),
@@ -935,7 +864,7 @@ pub fn resolve(public_key: String) -> Vec<String> {
                 let bytes = signed_packet.as_bytes();
                 let public_key = &bytes[..32];
                 let signature = &bytes[32..96];
-                let timestamp = signed_packet.timestamp();
+                let timestamp = signed_packet.timestamp().as_u64().to_be_bytes();
                 let dns_packet = &bytes[104..];
                 let hex: String = hex::encode(&bytes);
 
@@ -944,7 +873,7 @@ pub fn resolve(public_key: String) -> Vec<String> {
                     "public_key": base64_engine.encode(public_key),
                     "signature": base64_engine.encode(signature),
                     "timestamp": timestamp,
-                    "last_seen": signed_packet.last_seen(),
+                    "last_seen": signed_packet.last_seen().as_u64().to_be_bytes(),
                     "dns_packet": base64_engine.encode(dns_packet),
                     "records": json_records
                 });
@@ -1329,67 +1258,6 @@ pub fn await_grant_auth_approval() -> Vec<String> {
                         Ok(data) => data,
                         Err(error) => return create_response_vector(true, error),
                     };
-                create_response_vector(false, session_data)
-            }
-            Err(e) => create_response_vector(true, format!("Auth approval failed: {}", e)),
-        }
-    })
-}
-
-#[uniffi::export]
-#[allow(deprecated)]
-pub fn start_cookie_auth_flow(capabilities_str: String) -> Vec<String> {
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let caps = match Capabilities::try_from(capabilities_str.as_str()) {
-            Ok(caps) => caps,
-            Err(e) => return create_response_vector(true, format!("Invalid capabilities: {}", e)),
-        };
-
-        let pubky_client = get_pubky_client();
-        let http_client = pubky_client.client().clone();
-
-        let flow = match PubkyCookieAuthFlow::builder(&caps, AuthFlowKind::signin())
-            .client(http_client)
-            .start()
-        {
-            Ok(flow) => flow,
-            Err(e) => {
-                return create_response_vector(true, format!("Failed to start auth flow: {}", e))
-            }
-        };
-
-        let auth_url = flow.authorization_url().to_string();
-
-        let mut guard = COOKIE_AUTH_FLOW.lock().unwrap();
-        *guard = Some(flow);
-
-        create_response_vector(false, auth_url)
-    })
-}
-
-#[uniffi::export]
-#[allow(deprecated)]
-pub fn await_cookie_auth_approval() -> Vec<String> {
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let flow = {
-            let mut guard = COOKIE_AUTH_FLOW.lock().unwrap();
-            guard.take()
-        };
-
-        let flow = match flow {
-            Some(f) => f,
-            None => return create_response_vector(true, "No auth flow in progress".to_string()),
-        };
-
-        match flow.await_approval().await {
-            Ok(session) => {
-                let session_secret = match export_cookie_session_secret(&session) {
-                    Ok(secret) => secret,
-                    Err(error) => return create_response_vector(true, error),
-                };
-                let session_data = session_to_json_with_cookie_secret(&session, &session_secret);
                 create_response_vector(false, session_data)
             }
             Err(e) => create_response_vector(true, format!("Auth approval failed: {}", e)),

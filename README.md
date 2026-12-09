@@ -28,7 +28,7 @@ coordinating a migration across those apps.
   returns the same fields plus `scheme` and `url`. See
   [Parent and child grants](#parent-and-child-grants) for the
   `parent_grant` fields.
-- **Authentication mirrors pubky 0.16.** Grant auth is exposed through
+- **Authentication uses grants.** Grant auth is exposed through
   `sign_up_grant`, `sign_in_grant`, `start_grant_auth_flow`, and
   `await_grant_auth_approval`; these return `grant_secret` in session JSON.
   The unqualified `sign_up`, `sign_in`, `start_auth_flow`, and
@@ -37,11 +37,11 @@ coordinating a migration across those apps.
   auth request, while `auth_with_capabilities` accepts the user-approved
   comma-separated `scope:actions` subset. An empty string approves no
   capabilities; the SDK rejects approvals that exceed the request.
-- **Legacy cookie auth remains available** through `sign_up_cookie`,
-  `sign_in_cookie`, `start_cookie_auth_flow`, and
-  `await_cookie_auth_approval`; these return `session_secret` in session JSON.
-  Cookie auth is deprecated upstream, but it is still exposed here because this
-  crate is a low-level binding layer.
+- **Cookie session creation was removed in SDK 0.20.** The bindings no longer
+  expose `sign_up_cookie`, `sign_in_cookie`, `sign_in_cookie_blocking`,
+  `start_cookie_auth_flow`, or `await_cookie_auth_approval`. Use the Grant
+  entry points above. Parsing and signer approval of legacy auth links remain
+  supported, as does restoring existing cookie sessions.
 - **Session-token APIs accept either strategy.** `sign_out`,
   `revalidate_session`, `put_with_session`, and `delete_with_session` call
   `Pubky::restore_session`, so they accept a Grant `grant_secret` or a legacy
@@ -51,7 +51,7 @@ coordinating a migration across those apps.
   id, invalidating all sessions minted from it. Each listed grant has a
   `kind` (`direct`, `parent`, or `child`), and a child has the `parent_id` of
   its parent. Revoking a parent also revokes its children.
-- **New Pubky 0.16 APIs use typed native errors.** Existing functions keep the
+- **Typed APIs use native errors.** Existing string-vector functions keep the
   `[error, data]` vector contract. The additive storage, event, lock, client
   configuration, blocking-signin, and advanced Grant-flow APIs return native
   `Result` values with `PubkyCoreError` variants instead.
@@ -60,10 +60,14 @@ coordinating a migration across those apps.
   status; it's absent when no response arrived, such as after a transport
   failure. Native code that switches exhaustively over `PubkyCoreError` must
   handle this case.
+  `PubkyCoreError.Oversized` reports a response exceeding the SDK's byte limit,
+  including credential refresh responses; `limit` is the maximum byte count
+  and `details` identifies the response. Exhaustive error switches must also
+  handle this case.
 
-## Pubky 0.16 Client Bindings
+## Client bindings
 
-The high-level Pubky 0.16 client surface is available to generated Swift,
+The following Pubky client capabilities are available to generated Swift,
 Kotlin, and Python bindings:
 
 - Client configuration: request/read timeouts, connection pooling, bounded
@@ -89,13 +93,16 @@ small set of Rust-specific low-level primitives intentionally kept internal.
 A parent grant lets a trusted holder, such as Pubky Accounts, sign in
 first-party apps with child grants without asking the user to approve each app.
 `parse_auth_url` and `parse_deep_link` return `kind: "parent_grant"` with the
-holder's `client_id` (its HTTPS callback), `client_public_key`,
+holder's app-chosen `client_id` (for example, `pubky-accounts`), `client_public_key`,
 `ephemeral_public_key`, `relay`, and requested `capabilities`; a parent request
 has no `secret` or `approval_format`. `auth_with_capabilities` approves the
 permissions the user accepted, and removing `e` from a scope withholds that
 scope's encryption keys. `list_grants` marks each grant as `direct`, `parent`,
 or `child` and gives each child its `parent_id`, and `revoke_grant` removes one
 app or, for a parent, the parent and all its children.
+Removing an active child also blocks that app under
+its parent until the parent app reconnects it. The SDK handles grant-list
+pagination; `list_grants` still returns one JSON array.
 
 ## Building the SDK
 

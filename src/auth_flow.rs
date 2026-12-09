@@ -1,7 +1,6 @@
 use crate::{
-    export_cookie_session_secret, export_grant_session_secret, get_keypair_from_secret_key,
-    get_pubky_http_client, parse_client_id, session_to_json_with_cookie_secret,
-    session_to_json_with_grant_secret, GrantApprovalMode, GrantAuthFlowConfig,
+    export_grant_session_secret, get_keypair_from_secret_key, get_pubky_http_client,
+    parse_client_id, session_to_json_with_grant_secret, GrantApprovalMode, GrantAuthFlowConfig,
     GrantAuthFlowStateRecord, PubkyCoreError, GRANT_AUTH_FLOW, TOKIO_RUNTIME,
 };
 use pubky::deep_links::{GrantApprovalFormat, XCallbackParams};
@@ -196,22 +195,6 @@ pub fn sign_in_grant_blocking(
             .signin_blocking(client_id)
             .await?;
         session_json(&session).await
-    })
-}
-
-#[uniffi::export]
-#[allow(deprecated)]
-pub fn sign_in_cookie_blocking(secret_key: String) -> Result<String, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
-        let keypair = get_keypair_from_secret_key(&secret_key)
-            .map_err(|details| PubkyCoreError::Validation { details })?;
-        let session = crate::get_pubky_client()
-            .signer(keypair)
-            .signin_cookie_blocking()
-            .await?;
-        let secret = export_cookie_session_secret(&session)
-            .map_err(|details| PubkyCoreError::State { details })?;
-        Ok(session_to_json_with_cookie_secret(&session, &secret))
     })
 }
 

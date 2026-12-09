@@ -88,9 +88,6 @@ RustBuffer uniffi_pubkycore_fn_func_auth_with_capabilities(RustBuffer url, RustB
 RustBuffer uniffi_pubkycore_fn_func_await_auth_approval(RustCallStatus *_Nonnull out_status
     
 );
-RustBuffer uniffi_pubkycore_fn_func_await_cookie_auth_approval(RustCallStatus *_Nonnull out_status
-    
-);
 RustBuffer uniffi_pubkycore_fn_func_await_grant_auth_approval(RustCallStatus *_Nonnull out_status
     
 );
@@ -200,10 +197,6 @@ void uniffi_pubkycore_fn_func_set_event_listener(uint64_t listener, RustCallStat
 );
 RustBuffer uniffi_pubkycore_fn_func_sign_in(RustBuffer secret_key, RustBuffer client_id, RustCallStatus *_Nonnull out_status
 );
-RustBuffer uniffi_pubkycore_fn_func_sign_in_cookie(RustBuffer secret_key, RustCallStatus *_Nonnull out_status
-);
-RustBuffer uniffi_pubkycore_fn_func_sign_in_cookie_blocking(RustBuffer secret_key, RustCallStatus *_Nonnull out_status
-);
 RustBuffer uniffi_pubkycore_fn_func_sign_in_grant(RustBuffer secret_key, RustBuffer client_id, RustCallStatus *_Nonnull out_status
 );
 RustBuffer uniffi_pubkycore_fn_func_sign_in_grant_blocking(RustBuffer secret_key, RustBuffer client_id, RustCallStatus *_Nonnull out_status
@@ -212,13 +205,9 @@ RustBuffer uniffi_pubkycore_fn_func_sign_out(RustBuffer session_secret, RustCall
 );
 RustBuffer uniffi_pubkycore_fn_func_sign_up(RustBuffer secret_key, RustBuffer homeserver, RustBuffer signup_token, RustBuffer client_id, RustCallStatus *_Nonnull out_status
 );
-RustBuffer uniffi_pubkycore_fn_func_sign_up_cookie(RustBuffer secret_key, RustBuffer homeserver, RustBuffer signup_token, RustCallStatus *_Nonnull out_status
-);
 RustBuffer uniffi_pubkycore_fn_func_sign_up_grant(RustBuffer secret_key, RustBuffer homeserver, RustBuffer signup_token, RustBuffer client_id, RustCallStatus *_Nonnull out_status
 );
 RustBuffer uniffi_pubkycore_fn_func_start_auth_flow(RustBuffer capabilities_str, RustBuffer client_id, RustCallStatus *_Nonnull out_status
-);
-RustBuffer uniffi_pubkycore_fn_func_start_cookie_auth_flow(RustBuffer capabilities_str, RustCallStatus *_Nonnull out_status
 );
 RustBuffer uniffi_pubkycore_fn_func_start_event_stream(RustBuffer config, uint64_t listener, RustCallStatus *_Nonnull out_status
 );
@@ -358,9 +347,6 @@ uint16_t uniffi_pubkycore_checksum_func_auth_with_capabilities(void
     
 );
 uint16_t uniffi_pubkycore_checksum_func_await_auth_approval(void
-    
-);
-uint16_t uniffi_pubkycore_checksum_func_await_cookie_auth_approval(void
     
 );
 uint16_t uniffi_pubkycore_checksum_func_await_grant_auth_approval(void
@@ -513,12 +499,6 @@ uint16_t uniffi_pubkycore_checksum_func_set_event_listener(void
 uint16_t uniffi_pubkycore_checksum_func_sign_in(void
     
 );
-uint16_t uniffi_pubkycore_checksum_func_sign_in_cookie(void
-    
-);
-uint16_t uniffi_pubkycore_checksum_func_sign_in_cookie_blocking(void
-    
-);
 uint16_t uniffi_pubkycore_checksum_func_sign_in_grant(void
     
 );
@@ -531,16 +511,10 @@ uint16_t uniffi_pubkycore_checksum_func_sign_out(void
 uint16_t uniffi_pubkycore_checksum_func_sign_up(void
     
 );
-uint16_t uniffi_pubkycore_checksum_func_sign_up_cookie(void
-    
-);
 uint16_t uniffi_pubkycore_checksum_func_sign_up_grant(void
     
 );
 uint16_t uniffi_pubkycore_checksum_func_start_auth_flow(void
-    
-);
-uint16_t uniffi_pubkycore_checksum_func_start_cookie_auth_flow(void
     
 );
 uint16_t uniffi_pubkycore_checksum_func_start_event_stream(void

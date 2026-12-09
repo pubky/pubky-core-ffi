@@ -1739,21 +1739,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ntimestamp"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c50f94c405726d3e0095e89e72f75ce7f6587b94a8bd8dc8054b73f65c0fd68c"
-dependencies = [
- "base32",
- "document-features",
- "getrandom 0.2.15",
- "httpdate",
- "js-sys",
- "once_cell",
- "serde",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1933,9 +1918,9 @@ checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
 
 [[package]]
 name = "pkarr"
-version = "8.1.0"
+version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fa6e085dac5eb00b309bfafd0fa0db088a7d3aaad4b5de75db4732e7c7f7595"
+checksum = "c5e60e8b1fb1417698295416b1b1b1bd457b425deab835d6871422012ab3a50b"
 dependencies = [
  "async-compat",
  "base32",
@@ -1950,10 +1935,11 @@ dependencies = [
  "genawaiter",
  "getrandom 0.4.2",
  "heed",
+ "httpdate",
+ "js-sys",
  "log",
- "lru 0.18.5",
+ "lru 0.19.0",
  "mainline",
- "ntimestamp",
  "page_size",
  "reqwest",
  "rustls",
@@ -2057,12 +2043,12 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "pubky"
-version = "0.18.0"
-source = "git+https://github.com/pubky/pubky-homeserver?rev=573169b03b7e1a96accdafe3bd5948914a9d01ca#573169b03b7e1a96accdafe3bd5948914a9d01ca"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6dcfb6be70957f964c213a9ae63104a1bf6361c2734b88cd5ff168a9ccdeb73"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "cookie",
  "flume",
  "futures-lite",
  "futures-util",
@@ -2090,8 +2076,9 @@ dependencies = [
 
 [[package]]
 name = "pubky-common"
-version = "0.18.0"
-source = "git+https://github.com/pubky/pubky-homeserver?rev=573169b03b7e1a96accdafe3bd5948914a9d01ca#573169b03b7e1a96accdafe3bd5948914a9d01ca"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "267dd78f9720de70b39d70c9953020536a27bba3cbe030c2eb250bc2bb38209c"
 dependencies = [
  "argon2",
  "base64 0.23.1",
