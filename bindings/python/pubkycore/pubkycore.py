@@ -510,8 +510,6 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_await_auth_approval() != 56488:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_await_cookie_auth_approval() != 44552:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_await_grant_auth_approval() != 15252:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_await_grant_auth_flow() != 25430:
@@ -545,6 +543,8 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_pubkycore_checksum_func_get_public_key_from_secret_key() != 40316:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_get_signup_token() != 47927:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_grant_delegation_support() != 54637:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_grant_encryption_key_scopes() != 382:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -612,10 +612,6 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_sign_in() != 23529:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_sign_in_cookie() != 28058:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_sign_in_cookie_blocking() != 31194:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_sign_in_grant() != 49219:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_sign_in_grant_blocking() != 6356:
@@ -624,13 +620,9 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_sign_up() != 6399:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_sign_up_cookie() != 55185:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_sign_up_grant() != 65298:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_start_auth_flow() != 45230:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_start_cookie_auth_flow() != 49536:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_start_event_stream() != 33730:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -735,10 +727,6 @@ _UniffiLib.uniffi_pubkycore_fn_func_await_auth_approval.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_await_auth_approval.restype = _UniffiRustBuffer
-_UniffiLib.uniffi_pubkycore_fn_func_await_cookie_auth_approval.argtypes = (
-    ctypes.POINTER(_UniffiRustCallStatus),
-)
-_UniffiLib.uniffi_pubkycore_fn_func_await_cookie_auth_approval.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_await_grant_auth_approval.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -826,6 +814,11 @@ _UniffiLib.uniffi_pubkycore_fn_func_get_signup_token.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_get_signup_token.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_grant_delegation_support.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_grant_delegation_support.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_grant_encryption_key_scopes.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1011,16 +1004,6 @@ _UniffiLib.uniffi_pubkycore_fn_func_sign_in.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_sign_in.restype = _UniffiRustBuffer
-_UniffiLib.uniffi_pubkycore_fn_func_sign_in_cookie.argtypes = (
-    _UniffiRustBuffer,
-    ctypes.POINTER(_UniffiRustCallStatus),
-)
-_UniffiLib.uniffi_pubkycore_fn_func_sign_in_cookie.restype = _UniffiRustBuffer
-_UniffiLib.uniffi_pubkycore_fn_func_sign_in_cookie_blocking.argtypes = (
-    _UniffiRustBuffer,
-    ctypes.POINTER(_UniffiRustCallStatus),
-)
-_UniffiLib.uniffi_pubkycore_fn_func_sign_in_cookie_blocking.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_sign_in_grant.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1046,13 +1029,6 @@ _UniffiLib.uniffi_pubkycore_fn_func_sign_up.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_sign_up.restype = _UniffiRustBuffer
-_UniffiLib.uniffi_pubkycore_fn_func_sign_up_cookie.argtypes = (
-    _UniffiRustBuffer,
-    _UniffiRustBuffer,
-    _UniffiRustBuffer,
-    ctypes.POINTER(_UniffiRustCallStatus),
-)
-_UniffiLib.uniffi_pubkycore_fn_func_sign_up_cookie.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_sign_up_grant.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1067,11 +1043,6 @@ _UniffiLib.uniffi_pubkycore_fn_func_start_auth_flow.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_start_auth_flow.restype = _UniffiRustBuffer
-_UniffiLib.uniffi_pubkycore_fn_func_start_cookie_auth_flow.argtypes = (
-    _UniffiRustBuffer,
-    ctypes.POINTER(_UniffiRustCallStatus),
-)
-_UniffiLib.uniffi_pubkycore_fn_func_start_cookie_auth_flow.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_start_event_stream.argtypes = (
     _UniffiRustBuffer,
     ctypes.c_uint64,
@@ -1382,9 +1353,6 @@ _UniffiLib.uniffi_pubkycore_checksum_func_auth_with_capabilities.restype = ctype
 _UniffiLib.uniffi_pubkycore_checksum_func_await_auth_approval.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_await_auth_approval.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_await_cookie_auth_approval.argtypes = (
-)
-_UniffiLib.uniffi_pubkycore_checksum_func_await_cookie_auth_approval.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_await_grant_auth_approval.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_await_grant_auth_approval.restype = ctypes.c_uint16
@@ -1436,6 +1404,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_get_public_key_from_secret_key.restype
 _UniffiLib.uniffi_pubkycore_checksum_func_get_signup_token.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_get_signup_token.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_grant_delegation_support.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_grant_delegation_support.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_grant_encryption_key_scopes.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_grant_encryption_key_scopes.restype = ctypes.c_uint16
@@ -1535,12 +1506,6 @@ _UniffiLib.uniffi_pubkycore_checksum_func_set_event_listener.restype = ctypes.c_
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_in.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_in.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_sign_in_cookie.argtypes = (
-)
-_UniffiLib.uniffi_pubkycore_checksum_func_sign_in_cookie.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_sign_in_cookie_blocking.argtypes = (
-)
-_UniffiLib.uniffi_pubkycore_checksum_func_sign_in_cookie_blocking.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_in_grant.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_in_grant.restype = ctypes.c_uint16
@@ -1553,18 +1518,12 @@ _UniffiLib.uniffi_pubkycore_checksum_func_sign_out.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_up.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_up.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_sign_up_cookie.argtypes = (
-)
-_UniffiLib.uniffi_pubkycore_checksum_func_sign_up_cookie.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_up_grant.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_sign_up_grant.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_start_auth_flow.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_start_auth_flow.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_start_cookie_auth_flow.argtypes = (
-)
-_UniffiLib.uniffi_pubkycore_checksum_func_start_cookie_auth_flow.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_start_event_stream.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_start_event_stream.restype = ctypes.c_uint16
@@ -2592,6 +2551,26 @@ class PubkyCoreError:  # type: ignore
         def __repr__(self):
             return "PubkyCoreError.State({})".format(str(self))
     _UniffiTempPubkyCoreError.State = State # type: ignore
+    class CredentialRefresh(_UniffiTempPubkyCoreError):
+        def __init__(self, status):
+            super().__init__(", ".join([
+                "status={!r}".format(status),
+            ]))
+            self.status = status
+        def __repr__(self):
+            return "PubkyCoreError.CredentialRefresh({})".format(str(self))
+    _UniffiTempPubkyCoreError.CredentialRefresh = CredentialRefresh # type: ignore
+    class Oversized(_UniffiTempPubkyCoreError):
+        def __init__(self, limit, details):
+            super().__init__(", ".join([
+                "limit={!r}".format(limit),
+                "details={!r}".format(details),
+            ]))
+            self.limit = limit
+            self.details = details
+        def __repr__(self):
+            return "PubkyCoreError.Oversized({})".format(str(self))
+    _UniffiTempPubkyCoreError.Oversized = Oversized # type: ignore
 
 PubkyCoreError = _UniffiTempPubkyCoreError # type: ignore
 del _UniffiTempPubkyCoreError
@@ -2640,6 +2619,15 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
             return PubkyCoreError.State(
                 details=_UniffiConverterString.read(buf),
             )
+        if variant == 10:
+            return PubkyCoreError.CredentialRefresh(
+                status=_UniffiConverterOptionalUInt16.read(buf),
+            )
+        if variant == 11:
+            return PubkyCoreError.Oversized(
+                limit=_UniffiConverterUInt64.read(buf),
+                details=_UniffiConverterString.read(buf),
+            )
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -2673,6 +2661,13 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
             _UniffiConverterString.write(value.details, buf)
         if isinstance(value, PubkyCoreError.State):
             buf.write_i32(9)
+            _UniffiConverterString.write(value.details, buf)
+        if isinstance(value, PubkyCoreError.CredentialRefresh):
+            buf.write_i32(10)
+            _UniffiConverterOptionalUInt16.write(value.status, buf)
+        if isinstance(value, PubkyCoreError.Oversized):
+            buf.write_i32(11)
+            _UniffiConverterUInt64.write(value.limit, buf)
             _UniffiConverterString.write(value.details, buf)
 
 
@@ -3182,10 +3177,6 @@ def await_auth_approval() -> "typing.List[str]":
     return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_await_auth_approval,))
 
 
-def await_cookie_auth_approval() -> "typing.List[str]":
-    return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_await_cookie_auth_approval,))
-
-
 def await_grant_auth_approval() -> "typing.List[str]":
     return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_await_grant_auth_approval,))
 
@@ -3290,6 +3281,12 @@ def get_signup_token(homeserver_pubky: "str",admin_password: "str") -> "typing.L
     return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_get_signup_token,
         _UniffiConverterString.lower(homeserver_pubky),
         _UniffiConverterString.lower(admin_password)))
+
+
+def grant_delegation_support(user_public_key: "str") -> "str":
+
+    return _UniffiConverterString.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_grant_delegation_support,
+        _UniffiConverterString.lower(user_public_key)))
 
 
 def grant_encryption_key_scopes(session_secret: "str") -> "typing.Optional[typing.List[str]]":
@@ -3530,18 +3527,6 @@ def sign_in(secret_key: "str",client_id: "str") -> "typing.List[str]":
         _UniffiConverterString.lower(client_id)))
 
 
-def sign_in_cookie(secret_key: "str") -> "typing.List[str]":
-    
-    return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_sign_in_cookie,
-        _UniffiConverterString.lower(secret_key)))
-
-
-def sign_in_cookie_blocking(secret_key: "str") -> "str":
-    
-    return _UniffiConverterString.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_sign_in_cookie_blocking,
-        _UniffiConverterString.lower(secret_key)))
-
-
 def sign_in_grant(secret_key: "str",client_id: "str") -> "typing.List[str]":
     
     
@@ -3576,16 +3561,6 @@ def sign_up(secret_key: "str",homeserver: "str",signup_token: "typing.Optional[s
         _UniffiConverterString.lower(client_id)))
 
 
-def sign_up_cookie(secret_key: "str",homeserver: "str",signup_token: "typing.Optional[str]") -> "typing.List[str]":
-    
-    
-    
-    return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_sign_up_cookie,
-        _UniffiConverterString.lower(secret_key),
-        _UniffiConverterString.lower(homeserver),
-        _UniffiConverterOptionalString.lower(signup_token)))
-
-
 def sign_up_grant(secret_key: "str",homeserver: "str",signup_token: "typing.Optional[str]",client_id: "str") -> "typing.List[str]":
     
     
@@ -3604,12 +3579,6 @@ def start_auth_flow(capabilities_str: "str",client_id: "str") -> "typing.List[st
     return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_start_auth_flow,
         _UniffiConverterString.lower(capabilities_str),
         _UniffiConverterString.lower(client_id)))
-
-
-def start_cookie_auth_flow(capabilities_str: "str") -> "typing.List[str]":
-    
-    return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_start_cookie_auth_flow,
-        _UniffiConverterString.lower(capabilities_str)))
 
 
 def start_event_stream(config: "EventStreamConfig",listener: "PubkyEventStreamListener") -> "str":
@@ -3684,7 +3653,6 @@ __all__ = [
     "auth",
     "auth_with_capabilities",
     "await_auth_approval",
-    "await_cookie_auth_approval",
     "await_grant_auth_approval",
     "await_grant_auth_flow",
     "cancel_grant_auth_flow",
@@ -3702,6 +3670,7 @@ __all__ = [
     "get_homeserver",
     "get_public_key_from_secret_key",
     "get_signup_token",
+    "grant_delegation_support",
     "grant_encryption_key_scopes",
     "grant_signed_approval",
     "list",
@@ -3735,16 +3704,12 @@ __all__ = [
     "session_stats",
     "set_event_listener",
     "sign_in",
-    "sign_in_cookie",
-    "sign_in_cookie_blocking",
     "sign_in_grant",
     "sign_in_grant_blocking",
     "sign_out",
     "sign_up",
-    "sign_up_cookie",
     "sign_up_grant",
     "start_auth_flow",
-    "start_cookie_auth_flow",
     "start_event_stream",
     "start_grant_auth_flow",
     "start_grant_auth_flow_with_config",

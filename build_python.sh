@@ -33,7 +33,13 @@ fi
 
 # Build release
 echo "Building release version..."
-cargo build --release
+if [[ "$OSTYPE" == "darwin"* ]]; then
+    # Avoid unloadable Mach-O dylibs from rustc's stripping step.
+    # https://github.com/rust-lang/rust/issues/157750
+    cargo rustc --release --lib -- -C strip=none
+else
+    cargo build --release
+fi
 
 # Generate Python bindings
 echo "Generating Python bindings..."

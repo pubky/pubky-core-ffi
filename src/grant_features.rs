@@ -1,9 +1,9 @@
 use crate::{
-    get_pubky_http_client, Capability, CustomGrantProof, PubkyCoreError, VerifiedCustomGrantProof,
-    TOKIO_RUNTIME,
+    get_pubky_client, get_pubky_http_client, Capability, CustomGrantProof, PubkyCoreError,
+    VerifiedCustomGrantProof, TOKIO_RUNTIME,
 };
 use pubky::custom_pop::{verify_custom_grant_pop, CustomPop};
-use pubky::{GrantCredential, PubkySession, StoragePath};
+use pubky::{FeatureSupport, GrantCredential, PubkySession, PublicKey, StoragePath};
 use std::time::Duration;
 
 fn validation_error(details: impl ToString) -> PubkyCoreError {
@@ -29,6 +29,21 @@ fn local_grant_session(secret: &str) -> Result<PubkySession, PubkyCoreError> {
         get_pubky_http_client(),
         credential,
     ))
+}
+
+/// Check whether the user's homeserver supports parent and child grants.
+/// Returns `supported`, `unsupported`, or `unknown` when the check can be retried.
+#[uniffi::export]
+pub fn grant_delegation_support(user_public_key: String) -> Result<String, PubkyCoreError> {
+    let key = PublicKey::try_from(user_public_key.as_str()).map_err(validation_error)?;
+    let support =
+        TOKIO_RUNTIME.block_on(async { get_pubky_client().grant_delegation_support(&key).await });
+    let status = match support {
+        FeatureSupport::Supported => "supported",
+        FeatureSupport::Unsupported => "unsupported",
+        FeatureSupport::Unknown => "unknown",
+    };
+    Ok(status.to_owned())
 }
 
 /// Create an application-defined proof using a Grant session's proof-of-possession key.
