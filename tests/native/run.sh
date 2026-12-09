@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+: "${JNA_JAR:?Set JNA_JAR to the JNA jar used by the Kotlin bindings}"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+lib="$PWD/bindings/python/pubkycore"
+
+swiftc -I bindings/ios -L "$lib" -lpubkycore bindings/ios/pubkycore.swift tests/native/main.swift -o "$out/swift-grants"
+kotlinc -classpath "$JNA_JAR" bindings/android/pubkycore.kt tests/native/Grants.kt -d "$out/grants.jar"
+
+DYLD_LIBRARY_PATH="$lib" cargo run --locked --example native-grant-test -- "$out/swift-grants"
+cargo run --locked --example native-grant-test -- kotlin \
+    "-J-Duniffi.component.pubkycore.libraryOverride=$lib/libpubkycore.dylib" \
+    -classpath "$out/grants.jar:$JNA_JAR" GrantsKt

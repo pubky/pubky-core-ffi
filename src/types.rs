@@ -163,6 +163,9 @@ pub struct PubkyAuthDetails {
     /// Grant client public key from the `cpk` param of grant auth links.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_public_key: Option<String>,
+    /// Account requested by the `spk` parameter of a grant sign-in link (bare z32).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_signer: Option<String>,
     /// Grant approval format (`bare_grant` or `signed_approval_v1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_format: Option<String>,
@@ -202,6 +205,8 @@ pub struct PubkyDeepLinkDetails {
     pub client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_signer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

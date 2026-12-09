@@ -49,7 +49,7 @@ mod tests {
             return;
         }
 
-        let inner_url = url.clone();
+        let folder = format!("pubky://{}/pub/test.com/", public_key);
 
         let put_result = put(
             url.clone(),
@@ -66,7 +66,7 @@ mod tests {
         assert_eq!(get_result[0], "false");
         assert_eq!(get_result[1], content);
 
-        let list_result = list(inner_url);
+        let list_result = list(folder);
         println!("List result: {:?}", list_result);
         assert_eq!(list_result[0], "false");
 
@@ -263,14 +263,11 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_secs(2));
 
-        // Verify deletion by checking for empty content
+        // The deleted file is no longer found.
         let get_result = get(url.clone());
         println!("Get result after delete: {:?}", get_result);
-        assert_eq!(
-            get_result[1], "",
-            "File should be empty after deletion at URL: {}",
-            url
-        );
+        assert_eq!(get_result[0], "true", "{url} still exists: {get_result:?}");
+        assert!(get_result[1].contains("404"), "{}", get_result[1]);
     }
 
     // Test network switching
@@ -333,6 +330,18 @@ mod tests {
         assert_eq!(json["client_public_key"], client_pubky);
         assert!(json.get("homeserver").is_none());
         assert_eq!(json["approval_format"], "bare_grant");
+        assert!(json.get("expected_signer").is_none());
+
+        let signer = generate_keypair().public_key().z32();
+        let bound_url = format!("{test_url}&spk={signer}");
+        for result in [
+            parse_auth_url(bound_url.clone()),
+            parse_deep_link(bound_url),
+        ] {
+            assert_eq!(result[0], "false", "{}", result[1]);
+            let json: serde_json::Value = serde_json::from_str(&result[1]).unwrap();
+            assert_eq!(json["expected_signer"], signer);
+        }
     }
 
     #[test]
@@ -404,6 +413,127 @@ mod tests {
         assert!(result[1].contains("cpk"), "unexpected error: {}", result[1]);
     }
 
+    const PARENT_CLIENT_ID: &str = "pubky-accounts";
+    /// Any valid public key works as the holder's proof-of-possession key.
+    const PARENT_CLIENT_KEY: &str = HOMESERVER;
+    const PARENT_EPK: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
+    fn parent_grant_url(caps: &str, client_id: &str, extra: &str) -> String {
+        format!(
+            "pubkyauth://parent_grant?caps={caps}&relay=http://127.0.0.1:9/inbox&cid={client_id}&cpk={PARENT_CLIENT_KEY}&epk={PARENT_EPK}{extra}"
+        )
+    }
+
+    #[test]
+    fn test_parse_parent_grant() {
+        let url = parent_grant_url(
+            "/pub/:rwe,/priv/:rwe",
+            PARENT_CLIENT_ID,
+            "&x-source=Accounts&x-success=https%3A%2F%2Faccounts.example%2Fdone",
+        );
+        let parsed = [parse_auth_url(url.clone()), parse_deep_link(url)].map(|result| {
+            assert_eq!(result[0], "false", "unexpected error: {}", result[1]);
+            serde_json::from_str::<serde_json::Value>(&result[1]).unwrap()
+        });
+
+        for json in &parsed {
+            assert_eq!(json["kind"], "parent_grant");
+            assert_eq!(json["relay"], "http://127.0.0.1:9/inbox");
+            assert_eq!(json["client_id"], PARENT_CLIENT_ID);
+            assert_eq!(json["client_public_key"], PARENT_CLIENT_KEY);
+            assert_eq!(json["ephemeral_public_key"], PARENT_EPK);
+            assert_eq!(
+                json["capabilities"],
+                serde_json::json!([
+                    { "path": "/pub/", "permission": "rwe" },
+                    { "path": "/priv/", "permission": "rwe" },
+                ])
+            );
+            assert_eq!(json["x_source"], "Accounts");
+            assert_eq!(json["x_success"], "https://accounts.example/done");
+            for absent in [
+                "secret",
+                "homeserver",
+                "signup_token",
+                "approval_format",
+                "expected_signer",
+            ] {
+                assert!(json.get(absent).is_none(), "{absent} must be omitted");
+            }
+        }
+
+        // The deep link's canonical URL parses back to the same request.
+        let [_, deep_link] = parsed;
+        assert_eq!(deep_link["scheme"], "pubkyauth");
+        let reparsed = parse_deep_link(deep_link["url"].as_str().unwrap().to_string());
+        assert_eq!(reparsed[0], "false", "unexpected error: {}", reparsed[1]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reparsed[1]).unwrap(),
+            deep_link
+        );
+    }
+
+    #[test]
+    fn test_parse_parent_grant_rejects_invalid_requests() {
+        let valid_caps = "/pub/:rwe,/priv/:rwe";
+        let cases = [
+            (
+                "caps outside ceiling",
+                parent_grant_url("/:rw", PARENT_CLIENT_ID, ""),
+            ),
+            ("empty client id", parent_grant_url(valid_caps, "", "")),
+            (
+                "repeated cid",
+                parent_grant_url(valid_caps, PARENT_CLIENT_ID, "&cid=https://evil.example/cb"),
+            ),
+        ];
+
+        for (name, url) in cases {
+            for result in [parse_auth_url(url.clone()), parse_deep_link(url.clone())] {
+                assert_eq!(result[0], "true", "{name} was accepted: {}", result[1]);
+            }
+        }
+    }
+
+    // Exceeding the request must fail before anything is signed or delivered.
+    // The relay is unreachable, so reaching it would produce a transport error.
+    #[test]
+    fn test_parent_grant_approval_rejects_capabilities_beyond_request() {
+        let secret_key = hex::encode(generate_keypair().secret_key());
+        let url = parent_grant_url("/pub/app/:rw", PARENT_CLIENT_ID, "");
+
+        for approved in ["/pub/app/:rwe", "/pub/:rw", "/priv/app/:r"] {
+            let result =
+                auth_with_capabilities(url.clone(), secret_key.clone(), approved.to_string());
+            assert_eq!(result[0], "true", "{approved} was approved");
+            assert!(
+                result[1].contains("approved capabilities exceed the pending request"),
+                "{approved}: unexpected error: {}",
+                result[1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_parent_approvals_reject_empty_and_oversized_capabilities() {
+        let secret = hex::encode(generate_keypair().secret_key());
+        let oversized = vec!["/pub/app/:r"; 400].join(",");
+        let requested = parent_grant_url("/pub/:rw", PARENT_CLIENT_ID, "");
+        for (caps, error) in [
+            ("", "at least one capability"),
+            (oversized.as_str(), "4096 bytes"),
+        ] {
+            let url = parent_grant_url(caps, PARENT_CLIENT_ID, "");
+            for result in [
+                auth(url, secret.clone()),
+                auth_with_capabilities(requested.clone(), secret.clone(), caps.to_string()),
+            ] {
+                assert_eq!(result[0], "true");
+                assert!(result[1].contains(error), "{}", result[1]);
+            }
+        }
+    }
+
     #[test]
     fn test_parse_deep_link_direct_signup() {
         let test_url =
@@ -452,11 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_strategy_entrypoints_are_explicit() {
-        let cookie_result = await_cookie_auth_approval();
-        assert_eq!(cookie_result[0], "true");
-        assert_eq!(cookie_result[1], "No auth flow in progress");
-
+    fn test_await_grant_auth_approval_requires_a_pending_flow() {
         let grant_result = await_grant_auth_approval();
         assert_eq!(grant_result[0], "true");
         assert_eq!(grant_result[1], "No auth flow in progress");
@@ -464,6 +590,10 @@ mod tests {
 
     #[test]
     fn test_grant_management_rejects_invalid_inputs() {
+        assert!(matches!(
+            grant_delegation_support("invalid-public-key".into()),
+            Err(PubkyCoreError::Validation { .. })
+        ));
         let list_result = list_grants("not-a-grant-secret".to_string());
         assert_eq!(list_result[0], "true");
         assert!(
