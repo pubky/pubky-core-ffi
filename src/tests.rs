@@ -477,6 +477,7 @@ mod tests {
     fn test_parse_parent_grant_rejects_invalid_requests() {
         let valid_caps = "/pub/:rwe,/priv/:rwe";
         let cases = [
+            ("empty caps", parent_grant_url("", PARENT_CLIENT_ID, "")),
             (
                 "caps outside ceiling",
                 parent_grant_url("/:rw", PARENT_CLIENT_ID, ""),

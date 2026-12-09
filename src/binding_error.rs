@@ -58,7 +58,7 @@ impl From<pubky::Error> for PubkyCoreError {
                     details: "Grant credential refresh response".to_string(),
                 }
             }
-            // ponytail: the upstream enum is non-exhaustive; unknown variants carry no status.
+            // The upstream enum is non-exhaustive. Report no status for unknown variants.
             pubky::Error::CredentialRefresh(_) => Self::CredentialRefresh { status: None },
             pubky::Error::Pkarr(error) => error.into(),
             pubky::Error::Parse(error) => Self::Parse {
