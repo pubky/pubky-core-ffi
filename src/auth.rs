@@ -2,6 +2,7 @@ use crate::{Capability, PubkyAuthDetails, PubkyDeepLinkDetails};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use pubky::deep_links::{DeepLink, GrantApprovalFormat, GrantRelayChannel, XCallbackParams};
 use pubky::Capabilities;
+use pubky_common::auth::grant::DelegatedCapsError;
 use serde_json;
 use std::str::FromStr;
 
@@ -41,6 +42,10 @@ pub fn parse_pubky_auth_url(url_str: &str) -> Result<PubkyAuthDetails, String> {
 
 pub fn parse_pubky_deep_link(url_str: &str) -> Result<PubkyDeepLinkDetails, String> {
     let deep_link = DeepLink::from_str(url_str).map_err(|error| error.to_string())?;
+    // The size limit applies at approval so the user can narrow an oversized parent request.
+    if matches!(&deep_link, DeepLink::ParentGrant(link) if link.params().capabilities.is_empty()) {
+        return Err(DelegatedCapsError::Empty.to_string());
+    }
     Ok(deep_link_details(&deep_link))
 }
 
