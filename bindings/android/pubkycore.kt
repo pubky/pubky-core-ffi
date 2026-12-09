@@ -447,7 +447,7 @@ internal interface _UniFFILib : Library {
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_get_signup_token(`homeserverPubky`: RustBuffer.ByValue,`adminPassword`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_pubkycore_fn_func_grant_delegation_support(`userPublicKey`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus,
+    fun uniffi_pubkycore_fn_func_grant_delegation_support(`userPublicKey`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_grant_encryption_key_scopes(`sessionSecret`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
@@ -2190,13 +2190,13 @@ sealed class PubkyCoreException: Exception() {
     }
     
     class Oversized(
-        val `limit`: ULong,
+        val `limit`: ULong, 
         val `details`: String
         ) : PubkyCoreException() {
         override val message
             get() = "limit=${ `limit` }, details=${ `details` }"
     }
-
+    
 
     companion object ErrorHandler : CallStatusErrorHandler<PubkyCoreException> {
         override fun lift(error_buf: RustBuffer.ByValue): PubkyCoreException = FfiConverterTypePubkyCoreError.lift(error_buf)
