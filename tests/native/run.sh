@@ -4,7 +4,9 @@ cd "$(dirname "$0")/../.."
 : "${JNA_JAR:?Set JNA_JAR to the JNA jar used by the Kotlin bindings}"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-lib="$PWD/bindings/python/pubkycore"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+cargo build --locked --lib
+lib="$(cd "$CARGO_TARGET_DIR/debug" && pwd)"
 
 swiftc -I bindings/ios -L "$lib" -lpubkycore bindings/ios/pubkycore.swift tests/native/main.swift -o "$out/swift-grants"
 kotlinc -classpath "$JNA_JAR" bindings/android/pubkycore.kt tests/native/Grants.kt -d "$out/grants.jar"

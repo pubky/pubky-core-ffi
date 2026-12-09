@@ -474,6 +474,30 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_empty_capabilities_by_intent() {
+        let query = "caps=&secret=U55XnoH6vsMCpx1pxHtt8fReVg4Brvu9C0gUBuw-Jkw&relay=http://127.0.0.1:9/inbox";
+        let grant_query = format!("{query}&cid={CLIENT_ID}&cpk={PARENT_CLIENT_KEY}");
+
+        for parse in [parse_auth_url, parse_deep_link] {
+            for (kind, query) in [("signin", query), ("signin_grant", grant_query.as_str())] {
+                let result = parse(format!("pubkyauth://{kind}?{query}"));
+                assert_eq!(result[0], "false", "{kind}: {}", result[1]);
+                let json: serde_json::Value = serde_json::from_str(&result[1]).unwrap();
+                assert_eq!(json["kind"], kind);
+                assert_eq!(json["capabilities"], serde_json::json!([]), "{kind}");
+            }
+
+            let result = parse(parent_grant_url("", PARENT_CLIENT_ID, ""));
+            assert_eq!(result[0], "true", "empty parent grant was accepted");
+            assert!(
+                result[1].contains("at least one capability"),
+                "{}",
+                result[1]
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_parent_grant_rejects_invalid_requests() {
         let valid_caps = "/pub/:rwe,/priv/:rwe";
         let cases = [
