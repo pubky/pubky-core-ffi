@@ -101,14 +101,14 @@ pub fn start_grant_auth_flow_with_config(
 
     let flow = builder.start()?;
     let state = state_record(&flow)?;
-    *GRANT_AUTH_FLOW.lock().unwrap() = Some(flow);
+    GRANT_AUTH_FLOW.lock().unwrap().replace(Some(flow));
     Ok(state)
 }
 
 #[uniffi::export]
 pub fn save_grant_auth_flow() -> Result<GrantAuthFlowStateRecord, PubkyCoreError> {
     let guard = GRANT_AUTH_FLOW.lock().unwrap();
-    let flow = guard.as_ref().ok_or_else(|| PubkyCoreError::State {
+    let flow = guard.flow.as_ref().ok_or_else(|| PubkyCoreError::State {
         details: "No Grant auth flow is in progress".to_string(),
     })?;
     state_record(flow)
@@ -127,7 +127,7 @@ pub fn restore_grant_auth_flow(state: GrantAuthFlowStateRecord) -> Result<String
     };
     let flow = PubkyGrantAuthFlow::restore(state, get_pubky_http_client())?;
     let authorization_url = flow.authorization_url().to_string();
-    *GRANT_AUTH_FLOW.lock().unwrap() = Some(flow);
+    GRANT_AUTH_FLOW.lock().unwrap().replace(Some(flow));
     Ok(authorization_url)
 }
 
@@ -135,27 +135,23 @@ pub fn restore_grant_auth_flow(state: GrantAuthFlowStateRecord) -> Result<String
 #[uniffi::export]
 pub fn poll_grant_auth_flow() -> Result<Option<String>, PubkyCoreError> {
     TOKIO_RUNTIME.block_on(async {
-        let flow = GRANT_AUTH_FLOW
+        let (generation, flow) =
+            GRANT_AUTH_FLOW
+                .lock()
+                .unwrap()
+                .take_for_poll()
+                .ok_or_else(|| PubkyCoreError::State {
+                    details: "No Grant auth flow is in progress".to_string(),
+                })?;
+
+        let result = flow.try_poll_once().await;
+        GRANT_AUTH_FLOW
             .lock()
             .unwrap()
-            .take()
-            .ok_or_else(|| PubkyCoreError::State {
-                details: "No Grant auth flow is in progress".to_string(),
-            })?;
-
-        match flow.try_poll_once().await {
-            Ok(Some(session)) => {
-                let json = session_json(&session).await?;
-                Ok(Some(json))
-            }
-            Ok(None) => {
-                *GRANT_AUTH_FLOW.lock().unwrap() = Some(flow);
-                Ok(None)
-            }
-            Err(error) => {
-                *GRANT_AUTH_FLOW.lock().unwrap() = Some(flow);
-                Err(error.into())
-            }
+            .finish_poll(generation, flow, &result);
+        match result? {
+            Some(session) => session_json(&session).await.map(Some),
+            None => Ok(None),
         }
     })
 }
@@ -163,13 +159,15 @@ pub fn poll_grant_auth_flow() -> Result<Option<String>, PubkyCoreError> {
 #[uniffi::export]
 pub fn await_grant_auth_flow() -> Result<String, PubkyCoreError> {
     TOKIO_RUNTIME.block_on(async {
-        let flow = GRANT_AUTH_FLOW
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| PubkyCoreError::State {
-                details: "No Grant auth flow is in progress".to_string(),
-            })?;
+        let flow =
+            GRANT_AUTH_FLOW
+                .lock()
+                .unwrap()
+                .flow
+                .take()
+                .ok_or_else(|| PubkyCoreError::State {
+                    details: "No Grant auth flow is in progress".to_string(),
+                })?;
         let session = flow.await_approval().await?;
         session_json(&session).await
     })
@@ -177,7 +175,7 @@ pub fn await_grant_auth_flow() -> Result<String, PubkyCoreError> {
 
 #[uniffi::export]
 pub fn cancel_grant_auth_flow() {
-    *GRANT_AUTH_FLOW.lock().unwrap() = None;
+    GRANT_AUTH_FLOW.lock().unwrap().replace(None);
 }
 
 #[uniffi::export]
@@ -201,6 +199,48 @@ pub fn sign_in_grant_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_and_failed_polls_only_restore_the_current_flow() {
+        let _runtime = TOKIO_RUNTIME.enter();
+        let new_flow = || {
+            PubkyGrantAuthFlow::builder(
+                &Capabilities::default(),
+                AuthFlowKind::signin(),
+                parse_client_id("example.app").unwrap(),
+            )
+            .relay(Url::parse("http://127.0.0.1:9/inbox").unwrap())
+            .client(get_pubky_http_client())
+            .start()
+            .unwrap()
+        };
+
+        for result in [
+            Ok(None),
+            Err(pubky::errors::AuthError::RequestExpired.into()),
+        ] {
+            let mut slot = crate::GrantAuthFlowSlot::default();
+            slot.replace(Some(new_flow()));
+            let (generation, flow) = slot.take_for_poll().unwrap();
+            slot.finish_poll(generation, flow, &result);
+
+            let (old_generation, old_flow) =
+                slot.take_for_poll().expect("flow can be polled again");
+            let newer_flow = new_flow();
+            let newer_url = newer_flow.authorization_url();
+            slot.replace(Some(newer_flow));
+            slot.finish_poll(old_generation, old_flow, &result);
+
+            let (generation, flow) = slot.take_for_poll().unwrap();
+            assert!(
+                flow.authorization_url() == newer_url,
+                "old poll replaced the newer request"
+            );
+            slot.replace(None);
+            slot.finish_poll(generation, flow, &result);
+            assert!(slot.flow.is_none(), "old poll restored a cancelled request");
+        }
+    }
 
     #[test]
     fn validates_fixed_length_flow_secrets() {

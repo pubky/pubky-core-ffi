@@ -161,7 +161,36 @@ pub fn switch_network(use_testnet: bool) -> Vec<String> {
 static TOKIO_RUNTIME: Lazy<Arc<Runtime>> =
     Lazy::new(|| Arc::new(Runtime::new().expect("Failed to create Tokio runtime")));
 
-static GRANT_AUTH_FLOW: Lazy<Mutex<Option<PubkyGrantAuthFlow>>> = Lazy::new(|| Mutex::new(None));
+#[derive(Default)]
+struct GrantAuthFlowSlot {
+    flow: Option<PubkyGrantAuthFlow>,
+    generation: u64,
+}
+
+impl GrantAuthFlowSlot {
+    fn replace(&mut self, flow: Option<PubkyGrantAuthFlow>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.flow = flow;
+    }
+
+    fn take_for_poll(&mut self) -> Option<(u64, PubkyGrantAuthFlow)> {
+        self.flow.take().map(|flow| (self.generation, flow))
+    }
+
+    fn finish_poll(
+        &mut self,
+        generation: u64,
+        flow: PubkyGrantAuthFlow,
+        result: &pubky::Result<Option<PubkySession>>,
+    ) {
+        // Starting, restoring, or cancelling a request invalidates the previous poll.
+        if self.generation == generation && matches!(result, Ok(None) | Err(_)) {
+            self.flow = Some(flow);
+        }
+    }
+}
+
+static GRANT_AUTH_FLOW: Lazy<Mutex<GrantAuthFlowSlot>> = Lazy::new(Default::default);
 
 fn parse_client_id(client_id: &str) -> Result<ClientId, String> {
     ClientId::new(client_id).map_err(|error| format!("Invalid client_id: {}", error))
@@ -666,26 +695,11 @@ pub fn sign_out(session_secret: String) -> Vec<String> {
 }
 
 #[uniffi::export]
-pub fn list_grants(session_secret: String) -> Vec<String> {
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let pubky_client = get_pubky_client();
-        let session = match pubky_client.restore_session(&session_secret).await {
-            Ok(session) => session,
-            Err(error) => {
-                return create_response_vector(true, format!("Failed to import session: {}", error))
-            }
-        };
-
-        match GrantManager::new(&session).list().await {
-            Ok(grants) => match serde_json::to_string(&grants) {
-                Ok(json) => create_response_vector(false, json),
-                Err(error) => {
-                    create_response_vector(true, format!("Failed to serialize grants: {}", error))
-                }
-            },
-            Err(error) => create_response_vector(true, format!("Failed to list grants: {}", error)),
-        }
+pub fn list_grants(session_secret: String) -> Result<String, PubkyCoreError> {
+    TOKIO_RUNTIME.block_on(async {
+        let session = get_pubky_client().restore_session(&session_secret).await?;
+        let grants = GrantManager::new(&session).list().await?;
+        Ok(serde_json::to_string(&grants)?)
     })
 }
 
@@ -1213,8 +1227,7 @@ pub fn start_grant_auth_flow(capabilities_str: String, client_id: String) -> Vec
 
         let auth_url = flow.authorization_url().to_string();
 
-        let mut guard = GRANT_AUTH_FLOW.lock().unwrap();
-        *guard = Some(flow);
+        GRANT_AUTH_FLOW.lock().unwrap().replace(Some(flow));
 
         create_response_vector(false, auth_url)
     })
@@ -1231,7 +1244,7 @@ pub fn await_grant_auth_approval() -> Vec<String> {
     runtime.block_on(async {
         let flow = {
             let mut guard = GRANT_AUTH_FLOW.lock().unwrap();
-            guard.take()
+            guard.flow.take()
         };
 
         let flow = match flow {

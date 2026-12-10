@@ -7,7 +7,7 @@ fun main(args: Array<String>) {
         "parse" -> parseAuthUrl(args[1])
         "approve-all" -> auth(args[1], args[2])
         "approve" -> authWithCapabilities(args[1], args[2], args[3])
-        "list" -> listGrants(args[1])
+        "list" -> try { listOf("false", listGrants(args[1])) } catch (e: PubkyCoreException) { listOf("true", e.toString()) }
         "revoke" -> revokeGrant(args[1], args[2])
         "revalidate" -> revalidateSession(args[1])
         else -> error("Unknown grant test operation")
