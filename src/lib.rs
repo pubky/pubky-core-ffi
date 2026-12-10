@@ -666,26 +666,11 @@ pub fn sign_out(session_secret: String) -> Vec<String> {
 }
 
 #[uniffi::export]
-pub fn list_grants(session_secret: String) -> Vec<String> {
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.block_on(async {
-        let pubky_client = get_pubky_client();
-        let session = match pubky_client.restore_session(&session_secret).await {
-            Ok(session) => session,
-            Err(error) => {
-                return create_response_vector(true, format!("Failed to import session: {}", error))
-            }
-        };
-
-        match GrantManager::new(&session).list().await {
-            Ok(grants) => match serde_json::to_string(&grants) {
-                Ok(json) => create_response_vector(false, json),
-                Err(error) => {
-                    create_response_vector(true, format!("Failed to serialize grants: {}", error))
-                }
-            },
-            Err(error) => create_response_vector(true, format!("Failed to list grants: {}", error)),
-        }
+pub fn list_grants(session_secret: String) -> Result<String, PubkyCoreError> {
+    TOKIO_RUNTIME.block_on(async {
+        let session = get_pubky_client().restore_session(&session_secret).await?;
+        let grants = GrantManager::new(&session).list().await?;
+        Ok(serde_json::to_string(&grants)?)
     })
 }
 

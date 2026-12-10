@@ -552,7 +552,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_list() != 43198:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_list_grants() != 59792:
+    if lib.uniffi_pubkycore_checksum_func_list_grants() != 63175:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair() != 45784:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -654,7 +654,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_event() != 590:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_error() != 13809:
+    if lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_error() != 2030:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_complete() != 17264:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -2826,7 +2826,7 @@ class PubkyEventStreamListener:
     def on_event(self, event: "PubkyStorageEvent"):
         raise NotImplementedError
 
-    def on_error(self, message: "str"):
+    def on_error(self, error: "PubkyCoreError"):
         raise NotImplementedError
 
     def on_complete(self, ):
@@ -2849,7 +2849,7 @@ def py_foreignCallbackCallbackInterfacePubkyEventStreamListener(handle, method, 
     
     def invoke_on_error(python_callback, args_stream, buf_ptr):
         def makeCall():return python_callback.on_error(
-                _UniffiConverterString.read(args_stream)
+                _UniffiConverterTypePubkyCoreError.read(args_stream)
                 )
 
         def makeCallAndHandleReturn():
@@ -3284,7 +3284,7 @@ def get_signup_token(homeserver_pubky: "str",admin_password: "str") -> "typing.L
 
 
 def grant_delegation_support(user_public_key: "str") -> "str":
-
+    
     return _UniffiConverterString.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_grant_delegation_support,
         _UniffiConverterString.lower(user_public_key)))
 
@@ -3307,9 +3307,9 @@ def list(url: "str") -> "typing.List[str]":
         _UniffiConverterString.lower(url)))
 
 
-def list_grants(session_secret: "str") -> "typing.List[str]":
+def list_grants(session_secret: "str") -> "str":
     
-    return _UniffiConverterSequenceString.lift(_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_list_grants,
+    return _UniffiConverterString.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_list_grants,
         _UniffiConverterString.lower(session_secret)))
 
 

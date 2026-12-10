@@ -618,13 +618,7 @@ mod tests {
             grant_delegation_support("invalid-public-key".into()),
             Err(PubkyCoreError::Validation { .. })
         ));
-        let list_result = list_grants("not-a-grant-secret".to_string());
-        assert_eq!(list_result[0], "true");
-        assert!(
-            list_result[1].contains("Failed to import session"),
-            "unexpected error: {}",
-            list_result[1]
-        );
+        assert!(list_grants("not-a-grant-secret".to_string()).is_err());
 
         let revoke_result = revoke_grant(
             "not-a-grant-secret".to_string(),
