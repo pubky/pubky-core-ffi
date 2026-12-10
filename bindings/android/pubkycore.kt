@@ -913,7 +913,7 @@ private fun uniffiCheckApiChecksums(lib: _UniFFILib) {
     if (lib.uniffi_pubkycore_checksum_func_list() != 43198.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_list_grants() != 59792.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_list_grants() != 63175.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair() != 45784.toShort()) {
@@ -1072,7 +1072,7 @@ private fun uniffiCheckApiChecksums(lib: _UniFFILib) {
     if (lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_event() != 590.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_error() != 13809.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_error() != 2030.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_method_pubkyeventstreamlistener_on_complete() != 17264.toShort()) {
@@ -2553,7 +2553,7 @@ public object FfiConverterTypeEventListener: FfiConverterCallbackInterface<Event
 
 public interface PubkyEventStreamListener {
     fun `onEvent`(`event`: PubkyStorageEvent)
-    fun `onError`(`message`: String)
+    fun `onError`(`error`: PubkyCoreException)
     fun `onComplete`()
     
     companion object
@@ -2658,7 +2658,7 @@ internal class ForeignCallbackTypePubkyEventStreamListener : ForeignCallback {
         }
         fun makeCall() : Int {
             kotlinCallbackInterface.`onError`(
-                FfiConverterString.read(argsBuf)
+                FfiConverterTypePubkyCoreError.read(argsBuf)
             )
             return UNIFFI_CALLBACK_SUCCESS
         }
@@ -3176,10 +3176,11 @@ fun `list`(`url`: String): List<String> {
 })
 }
 
+@Throws(PubkyCoreException::class)
 
-fun `listGrants`(`sessionSecret`: String): List<String> {
-    return FfiConverterSequenceString.lift(
-    rustCall() { _status ->
+fun `listGrants`(`sessionSecret`: String): String {
+    return FfiConverterString.lift(
+    rustCallWithError(PubkyCoreException) { _status ->
     _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_list_grants(FfiConverterString.lower(`sessionSecret`),_status)
 })
 }

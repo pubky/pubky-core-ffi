@@ -17,7 +17,7 @@ static EVENT_STREAM_TASKS: Lazy<Mutex<HashMap<String, JoinHandle<()>>>> =
 #[uniffi::export(callback_interface)]
 pub trait PubkyEventStreamListener: Send + Sync {
     fn on_event(&self, event: PubkyStorageEvent);
-    fn on_error(&self, message: String);
+    fn on_error(&self, error: PubkyCoreError);
     fn on_complete(&self);
 }
 
@@ -113,7 +113,7 @@ pub fn start_event_stream(
                             .map(|hash| hash.to_hex().to_string()),
                     }),
                     Err(error) => {
-                        task_listener.on_error(error.to_string());
+                        task_listener.on_error(error.into());
                         EVENT_STREAM_TASKS.lock().unwrap().remove(&task_id);
                         return;
                     }
