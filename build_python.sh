@@ -116,7 +116,7 @@ setup(
         "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
     ],
-    python_requires=">=3.6",
+    python_requires=">=3.8",
 )
 EOL
 
@@ -163,6 +163,10 @@ esac
 # Let account and quota values compare with None and other types instead of
 # raising. Runs once the package is complete, so a failure leaves it usable.
 python3 ./scripts/patch_python_eq.py "$PACKAGE_DIR/pubkycore.py"
+
+# Accept record fields positionally as well as by keyword, as bindings before
+# UniFFI 0.29 did.
+python3 ./scripts/patch_python_record_init.py "$PACKAGE_DIR/pubkycore.py"
 
 echo "Python build process completed successfully!"
 echo "To install the package, cd into $BASE_DIR and run: pip install ."

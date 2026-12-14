@@ -138,7 +138,15 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 
 Ship each native library with the generated bindings from the same build:
 `PubkyCore.xcframework` with `pubkycore.swift`, the `jniLibs` with
-`pubkycore.kt`, and `libpubkycore.dylib` with `pubkycore.py`. UniFFI's startup
+`pubkycore.kt`, and `libpubkycore.dylib` with `pubkycore.py`.
+
+The bindings are generated with UniFFI 0.29.5, whose native interface differs
+from the UniFFI 0.25 releases before it. A wrapper and a library from opposite
+sides of that change fail before any call reaches Rust: the Python module fails
+to import, Kotlin throws `UniFFI contract version mismatch` on its first call,
+and Swift fails to link against, or launch with, the mismatched library.
+
+Builds on the same UniFFI version still load together, but UniFFI's startup
 checks compare function signatures only, not the fields of error and record
 types. A wrapper from an older build therefore loads against a newer library,
 but it cannot decode a changed type. For example, an older wrapper reports a
@@ -178,6 +186,8 @@ ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$(cat .ndk-version)" \
 ```
 ./build.sh python
 ```
+
+The generated Python package requires Python 3.8 or newer.
 
 ## Running tests
 
