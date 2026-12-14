@@ -282,6 +282,21 @@ def _uniffi_rust_call(fn, *args):
     # Call a rust function
     return _uniffi_rust_call_with_error(None, fn, *args)
 
+class _UniffiClonedHandleCall:
+    # Clones the object's handle after its method arguments are lowered, and
+    # frees the clone if ctypes rejects an argument before Rust receives it.
+    def __init__(self, fn, obj):
+        self._fn = fn
+        self._obj = obj
+
+    def __call__(self, *args):
+        pointer = self._obj._uniffi_clone_pointer()
+        try:
+            return self._fn(pointer, *args)
+        except ctypes.ArgumentError:
+            type(self._obj)._make_instance_(pointer)
+            raise
+
 def _uniffi_rust_call_with_error(error_ffi_converter, fn, *args):
     # Call a rust function and handle any errors
     #
@@ -4105,7 +4120,7 @@ class PubkyStorageLock():
 
 
     def delete(self, ) -> None:
-        _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_delete,self._uniffi_clone_pointer(),)
+        _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_delete, self),)
 
 
 
@@ -4114,7 +4129,7 @@ class PubkyStorageLock():
 
     def info(self, ) -> "StorageLockInfo":
         return _UniffiConverterTypeStorageLockInfo.lift(
-            _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_info,self._uniffi_clone_pointer(),)
+            _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_info, self),)
         )
 
 
@@ -4124,7 +4139,7 @@ class PubkyStorageLock():
     def put(self, content: "bytes") -> None:
         _UniffiConverterBytes.check_lower(content)
         
-        _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_put,self._uniffi_clone_pointer(),
+        _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_put, self),
         _UniffiConverterBytes.lower(content))
 
 
@@ -4136,7 +4151,7 @@ class PubkyStorageLock():
         _UniffiConverterUInt64.check_lower(timeout_seconds)
         
         return _UniffiConverterTypeStorageLockInfo.lift(
-            _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_refresh,self._uniffi_clone_pointer(),
+            _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_refresh, self),
         _UniffiConverterUInt64.lower(timeout_seconds))
         )
 
@@ -4145,7 +4160,7 @@ class PubkyStorageLock():
 
 
     def unlock(self, ) -> None:
-        _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_unlock,self._uniffi_clone_pointer(),)
+        _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_pubkystoragelock_unlock, self),)
 
 
 

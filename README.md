@@ -153,6 +153,14 @@ but it cannot decode a changed type. For example, an older wrapper reports a
 binding error in place of a typed `Transport` or `Server` error from a newer
 library.
 
+`pubkycoreFFI.h` refuses to compile in a C or Objective-C file that also
+includes a UniFFI header older than 0.26, whose `RustBuffer` has a different
+layout. Headers from UniFFI 0.26 or newer can be combined with it.
+
+The Kotlin bindings use `com.sun.jna.internal.Cleaner`, which older JNA releases
+lack. They are tested with JNA 5.18.1 (`net.java.dev.jna:jna:5.18.1@aar` on
+Android). JNA 5.6.0 cannot compile them.
+
 ### To build both iOS and Android bindings:
 ```
 ./build.sh all
@@ -195,13 +203,21 @@ The generated Python package requires Python 3.8 or newer.
 cargo test -- --test-threads=1
 ```
 
+To check the generated bindings offline, without a homeserver:
+
+```sh
+bash tests/bindings/check_header_layouts.sh
+python3 tests/bindings/test_python_patches.py
+python3 tests/bindings/test_python_bindings.py bindings/python
+```
+
 To test the shipped Swift and Kotlin bindings on macOS, start the default
 [SDK 0.20 local testnet](https://github.com/pubky/pubky-homeserver/tree/v0.20.0/pubky-testnet)
 and run the following with Swift and Kotlin installed. Each run creates a
 fresh local account to test approval, key scopes, listing and revocation.
 
 ```sh
-JNA_JAR=/path/to/jna.jar bash tests/native/run.sh
+JNA_JAR=/path/to/jna-5.18.1.jar bash tests/native/run.sh
 ```
 
 ## iOS Integration
@@ -334,6 +350,10 @@ class ViewController: UIViewController {
 2. Add the Kotlin bindings:
 
    - Copy bindings/android/pubkycore.kt to your project's source directory
+
+3. Add JNA 5.18.1 or a compatible newer release:
+
+   - `implementation("net.java.dev.jna:jna:5.18.1@aar")`
 
 ### Basic Usage
 ```kotlin

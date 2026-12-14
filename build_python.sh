@@ -82,14 +82,6 @@ cargo run --bin uniffi-bindgen generate \
     --language python \
     --out-dir "$PACKAGE_DIR"
 
-# Format Python code if yapf is available
-if command -v yapf >/dev/null 2>&1; then
-    echo "Formatting Python code with yapf..."
-    yapf -i "$PACKAGE_DIR"/*.py
-else
-    echo "Note: yapf not found. Skipping Python code formatting."
-fi
-
 # Create __init__.py
 touch "$PACKAGE_DIR/__init__.py"
 
@@ -167,6 +159,19 @@ python3 ./scripts/patch_python_eq.py "$PACKAGE_DIR/pubkycore.py"
 # Accept record fields positionally as well as by keyword, as bindings before
 # UniFFI 0.29 did.
 python3 ./scripts/patch_python_record_init.py "$PACKAGE_DIR/pubkycore.py"
+
+# Clone an object's handle only after its method arguments are lowered, so a
+# rejected argument cannot leave a native reference behind.
+python3 ./scripts/patch_python_object_calls.py "$PACKAGE_DIR/pubkycore.py"
+
+# Format after patching, so the patches see the generated layout. The patches
+# also accept output that uniffi-bindgen already formatted with yapf.
+if command -v yapf >/dev/null 2>&1; then
+    echo "Formatting Python code with yapf..."
+    yapf -i "$PACKAGE_DIR"/*.py
+else
+    echo "Note: yapf not found. Skipping Python code formatting."
+fi
 
 echo "Python build process completed successfully!"
 echo "To install the package, cd into $BASE_DIR and run: pip install ."

@@ -44,6 +44,24 @@ typedef struct RustCallStatus {
 // ⚠️ Attention: If you change this #else block (ending in `#endif // def UNIFFI_SHARED_H`) you *must* ⚠️
 // ⚠️ increment the version suffix in all instances of UNIFFI_SHARED_HEADER_V4 in this file.           ⚠️
 #endif // def UNIFFI_SHARED_H
+// pubkycore: reject UniFFI headers with a different RustBuffer layout.
+// UniFFI 0.25 headers use the same UNIFFI_SHARED_HEADER_V4 guard with 32-bit
+// RustBuffer fields. Mixing them with this header in one C or Objective-C file
+// would silently pass buffers with the wrong layout, so it fails to compile.
+#ifdef __cplusplus
+static_assert(
+#else
+_Static_assert(
+#endif
+    sizeof(((RustBuffer *)0)->capacity) == sizeof(uint64_t) &&
+        sizeof(((RustBuffer *)0)->len) == sizeof(uint64_t),
+    "RustBuffer comes from a UniFFI header older than 0.26, which cannot be "
+    "combined with pubkycoreFFI.h (UniFFI 0.29.5)");
+// UniFFI 0.25 headers declare UniFfiRustFutureContinuation as a function
+// pointer. A "typedef redefinition with different types" error that points
+// here means such a header was included after this one.
+typedef struct pubkycore_requires_uniffi_0_26_or_newer_headers
+    *UniFfiRustFutureContinuation;
 #ifndef UNIFFI_FFIDEF_RUST_FUTURE_CONTINUATION_CALLBACK
 #define UNIFFI_FFIDEF_RUST_FUTURE_CONTINUATION_CALLBACK
 typedef void (*UniffiRustFutureContinuationCallback)(uint64_t, int8_t
