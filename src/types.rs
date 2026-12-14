@@ -240,10 +240,13 @@ pub struct AccountInfo {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AccountQuota {
     /// Per-user overrides merged with the homeserver defaults. `storage_quota_mb`,
-    /// `rate_read` and `rate_write` are always present. Bursts and
-    /// `allowed_write_paths` are not merged: they appear only when set for the user.
+    /// `rate_read` and `rate_write` are always present. A burst is the user's
+    /// burst, or else the homeserver's default burst while the matching rate
+    /// also uses the homeserver default. `allowed_write_paths` appears only when
+    /// set for the user.
     pub effective: QuotaLimits,
     /// Only the per-user overrides. An absent limit uses the homeserver default.
+    /// A burst here means one was set for the user.
     pub overrides: QuotaLimits,
 }
 
@@ -254,13 +257,15 @@ pub struct QuotaLimits {
     pub rate_read: Option<RateQuotaLimit>,
     /// Write bandwidth limit, e.g. `50mb/s`.
     pub rate_write: Option<RateQuotaLimit>,
-    /// Per-user read burst allowance, in the rate's unit. Set only when the user
-    /// has a burst override, in `effective` as well as `overrides`. When absent,
-    /// the homeserver applies its own default burst if it has one, which
-    /// `/account` does not report, and otherwise a burst equal to the rate.
+    /// Read burst allowance, in the rate's unit. In `overrides`, present only
+    /// when set for the user. In `effective`, the user's burst, or else the
+    /// homeserver's default burst while `rate_read` uses the homeserver default.
+    /// When absent from `effective`, the homeserver still applies its default
+    /// burst if it has one, even to a per-user rate; otherwise the burst equals
+    /// the rate.
     pub rate_read_burst: Option<u32>,
-    /// Per-user write burst allowance, in the rate's unit. Absent works as for
-    /// `rate_read_burst`.
+    /// Write burst allowance, in the rate's unit, reported as for
+    /// `rate_read_burst` with `rate_write`.
     pub rate_write_burst: Option<u32>,
     /// Path prefixes the user may write to. Absent means unrestricted; an empty
     /// list means read-only.

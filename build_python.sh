@@ -82,9 +82,6 @@ cargo run --bin uniffi-bindgen generate \
     --language python \
     --out-dir "$PACKAGE_DIR"
 
-# Let enum variants compare with None and other types instead of raising.
-python3 ./scripts/patch_python_enum_eq.py "$PACKAGE_DIR/pubkycore.py"
-
 # Format Python code if yapf is available
 if command -v yapf >/dev/null 2>&1; then
     echo "Formatting Python code with yapf..."
@@ -162,6 +159,10 @@ case "$(uname)" in
         cp "./target/release/pubkycore.dll" "$PACKAGE_DIR/"
         ;;
 esac
+
+# Let account and quota values compare with None and other types instead of
+# raising. Runs once the package is complete, so a failure leaves it usable.
+python3 ./scripts/patch_python_eq.py "$PACKAGE_DIR/pubkycore.py"
 
 echo "Python build process completed successfully!"
 echo "To install the package, cd into $BASE_DIR and run: pip install ."
