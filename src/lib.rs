@@ -676,7 +676,9 @@ pub fn sign_in_grant(secret_key: String, client_id: String) -> Vec<String> {
 pub fn sign_out(session_secret: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
+        // A fresh session, as an open lock or stream may hold an expired bearer
+        // that older homeservers accept without revoking the Grant.
+        let lease = SessionLease::acquire_fresh(&session_secret);
 
         let session = match lease.session().await {
             Ok(session) => session,

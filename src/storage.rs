@@ -30,7 +30,8 @@ struct SharedSessionEntry {
 /// invalidate each other's bearer. Overlapping calls share one restored session
 /// instead, whose credential serializes its refreshes. An entry exists only
 /// while a call holds it, and a client change through `configure_client` or
-/// `switch_network` starts a separate entry.
+/// `switch_network` starts a separate entry. Sign-out replaces the entry with a
+/// fresh restore, which calls starting after it share.
 static SHARED_SESSIONS: Lazy<Mutex<HashMap<SharedSessionKey, SharedSessionEntry>>> =
     Lazy::new(Default::default);
 
@@ -50,6 +51,22 @@ impl SessionLease {
     }
 
     pub(crate) fn acquire_with(client: Arc<Pubky>, secret: &str) -> Self {
+        Self::acquire_entry(client, secret, false)
+    }
+
+    /// A lease on a newly restored session that calls starting after it join.
+    /// Holders of the earlier session, such as an open lock or stream, keep
+    /// theirs. For sign-out, which must send a fresh bearer: one kept alive by
+    /// a long-lived holder may have expired.
+    pub(crate) fn acquire_fresh(secret: &str) -> Self {
+        Self::acquire_fresh_with(get_pubky_client(), secret)
+    }
+
+    pub(crate) fn acquire_fresh_with(client: Arc<Pubky>, secret: &str) -> Self {
+        Self::acquire_entry(client, secret, true)
+    }
+
+    fn acquire_entry(client: Arc<Pubky>, secret: &str, fresh: bool) -> Self {
         let key = (Arc::as_ptr(&client) as usize, secret.to_owned());
         if !secret.starts_with(GRANT_SECRET_PREFIX) {
             return Self {
@@ -67,6 +84,9 @@ impl SessionLease {
                 client,
                 session: Default::default(),
             });
+        if fresh {
+            entry.session = Default::default();
+        }
         Self {
             key,
             // The entry's client: the one this key's address refers to.
@@ -89,6 +109,16 @@ impl SessionLease {
 }
 
 #[cfg(test)]
+impl SessionLease {
+    fn shares_with(&self, other: &SessionLease) -> bool {
+        match (&self.shared, &other.shared) {
+            (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn is_shared(client: &Arc<Pubky>, secret: &str) -> bool {
     let key = (Arc::as_ptr(client) as usize, secret.to_owned());
     SHARED_SESSIONS.lock().unwrap().contains_key(&key)
@@ -102,12 +132,20 @@ impl Drop for SessionLease {
         let mut sessions = SHARED_SESSIONS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Release this hold under the lock, so the last call always sees only
-        // the map's own reference and removes the entry.
-        drop(self.shared.take());
-        if sessions
+        // Release this hold under the lock, so the last holder always sees
+        // only the map's own reference and removes the entry. A holder of a
+        // session that sign-out has since replaced leaves the newer entry.
+        let Some(mine) = self.shared.take() else {
+            return;
+        };
+        let is_current = sessions
             .get(&self.key)
-            .is_some_and(|entry| Arc::strong_count(&entry.session) == 1)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.session, &mine));
+        drop(mine);
+        if is_current
+            && sessions
+                .get(&self.key)
+                .is_some_and(|entry| Arc::strong_count(&entry.session) == 1)
         {
             sessions.remove(&self.key);
         }
@@ -346,10 +384,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sign_out_uses_a_new_session_that_later_calls_join() {
+        let (client, secret) = (client(), "pubky-grant-credential-v1:sign-out-join-test");
+        let lock = SessionLease::acquire_with(client.clone(), secret);
+        let sign_out = SessionLease::acquire_fresh_with(client.clone(), secret);
+        assert!(!sign_out.shares_with(&lock));
+        let overlapping = SessionLease::acquire_with(client.clone(), secret);
+        assert!(overlapping.shares_with(&sign_out));
+
+        // The earlier holder ending leaves the sign-out's session in place.
+        drop(lock);
+        assert!(is_shared(&client, secret));
+        drop(sign_out);
+        assert!(is_shared(&client, secret));
+        drop(overlapping);
+        assert!(!is_shared(&client, secret));
+    }
+
+    #[test]
+    fn a_holder_outliving_sign_out_is_not_rejoined() {
+        let (client, secret) = (client(), "pubky-grant-credential-v1:sign-out-outlive-test");
+        let stream = SessionLease::acquire_with(client.clone(), secret);
+        drop(SessionLease::acquire_fresh_with(client.clone(), secret));
+        assert!(!is_shared(&client, secret));
+
+        // Calls after sign-out restore again instead of reusing the stream's.
+        let later = SessionLease::acquire_with(client.clone(), secret);
+        assert!(!later.shares_with(&stream));
+        drop(stream);
+        assert!(is_shared(&client, secret));
+        drop(later);
+        assert!(!is_shared(&client, secret));
+    }
+
+    #[test]
     fn cookie_secrets_are_not_shared() {
         let client = client();
         let secret = "o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo:c29va2ll";
         let lease = SessionLease::acquire_with(client.clone(), secret);
+        let fresh = SessionLease::acquire_fresh_with(client.clone(), secret);
+        assert!(fresh.shared.is_none());
         assert!(lease.shared.is_none());
         assert!(!is_shared(&client, secret));
     }
