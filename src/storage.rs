@@ -9,10 +9,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 use tokio::sync::OnceCell;
 
-pub(crate) async fn restore_session(secret: &str) -> Result<PubkySession, PubkyCoreError> {
-    Ok(get_pubky_client().restore_session(secret).await?)
-}
-
 /// Prefix shared by every exported Grant session secret. The SDK routes secrets
 /// with this prefix to Grant restore and all others to cookie restore
 /// (`GrantCredential::is_secret_token`, which is crate-private).
@@ -38,8 +34,9 @@ struct SharedSessionEntry {
 static SHARED_SESSIONS: Lazy<Mutex<HashMap<SharedSessionKey, SharedSessionEntry>>> =
     Lazy::new(Default::default);
 
-/// One call's use of a restored session. Hold it until the call's requests are
-/// done, so calls that overlap with it share the same session.
+/// One holder's use of a restored session: a call until its requests are done,
+/// a storage lock until it is released, or an event stream until it stops.
+/// Everything that overlaps with it shares the same session.
 pub(crate) struct SessionLease {
     key: SharedSessionKey,
     client: Arc<Pubky>,
@@ -52,7 +49,7 @@ impl SessionLease {
         Self::acquire_with(get_pubky_client(), secret)
     }
 
-    fn acquire_with(client: Arc<Pubky>, secret: &str) -> Self {
+    pub(crate) fn acquire_with(client: Arc<Pubky>, secret: &str) -> Self {
         let key = (Arc::as_ptr(&client) as usize, secret.to_owned());
         if !secret.starts_with(GRANT_SECRET_PREFIX) {
             return Self {
@@ -89,6 +86,12 @@ impl SessionLease {
             None => self.client.restore_session(&self.key.1).await,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn is_shared(client: &Arc<Pubky>, secret: &str) -> bool {
+    let key = (Arc::as_ptr(client) as usize, secret.to_owned());
+    SHARED_SESSIONS.lock().unwrap().contains_key(&key)
 }
 
 impl Drop for SessionLease {
@@ -294,17 +297,12 @@ pub fn session_delete(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pubky::PublicKey;
 
-    fn client() -> Arc<Pubky> {
+    pub(crate) fn client() -> Arc<Pubky> {
         Arc::new(Pubky::with_client(pubky::PubkyHttpClient::new().unwrap()))
-    }
-
-    fn is_shared(client: &Arc<Pubky>, secret: &str) -> bool {
-        let key = (Arc::as_ptr(client) as usize, secret.to_owned());
-        SHARED_SESSIONS.lock().unwrap().contains_key(&key)
     }
 
     #[test]
