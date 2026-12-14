@@ -3,9 +3,13 @@ use crate::{
     get_pubky_client, get_pubky_http_client, AccountInfo, Capability, CustomGrantProof,
     PubkyCoreError, VerifiedCustomGrantProof, TOKIO_RUNTIME,
 };
+use once_cell::sync::Lazy;
 use pubky::custom_pop::{verify_custom_grant_pop, CustomPop};
 use pubky::{FeatureSupport, GrantCredential, PubkySession, PublicKey, StoragePath};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 fn validation_error(details: impl ToString) -> PubkyCoreError {
     PubkyCoreError::Validation {
@@ -128,16 +132,83 @@ pub fn derive_grant_encryption_key(
     Ok(Some(key.to_vec()))
 }
 
+/// Prefix shared by every exported Grant session secret. The SDK routes secrets
+/// with this prefix to Grant restore and all others to cookie restore
+/// (`GrantCredential::is_secret_token`, which is crate-private).
+const GRANT_SECRET_PREFIX: &str = "pubky-grant-credential-";
+
+/// Sessions restored for `session_account`, shared by calls for the same secret
+/// that overlap. Restoring mints a new bearer that replaces the previous one on
+/// the homeserver, so two independently restored sessions can invalidate each
+/// other. A shared session serializes its refreshes instead. An entry is
+/// removed when its last call returns, so no secret outlives its calls.
+static ACCOUNT_SESSIONS: Lazy<Mutex<HashMap<String, Arc<OnceCell<PubkySession>>>>> =
+    Lazy::new(Default::default);
+
+/// One call's hold on a shared account session.
+struct AccountSessionLease<'a> {
+    secret: &'a str,
+    cell: Option<Arc<OnceCell<PubkySession>>>,
+}
+
+impl<'a> AccountSessionLease<'a> {
+    fn acquire(secret: &'a str) -> Self {
+        let mut sessions = ACCOUNT_SESSIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cell = sessions.entry(secret.to_owned()).or_default().clone();
+        Self {
+            secret,
+            cell: Some(cell),
+        }
+    }
+
+    async fn session(&self) -> Result<&PubkySession, PubkyCoreError> {
+        let cell = self
+            .cell
+            .as_ref()
+            .expect("lease holds its session until dropped");
+        // Overlapping calls wait for one restore. If it fails, the next waiting
+        // call restores again.
+        cell.get_or_try_init(|| restore_session(self.secret)).await
+    }
+}
+
+impl Drop for AccountSessionLease<'_> {
+    fn drop(&mut self) {
+        let mut sessions = ACCOUNT_SESSIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Release this hold under the lock, so the last call always sees only
+        // the map's own reference and removes the entry.
+        drop(self.cell.take());
+        if sessions
+            .get(self.secret)
+            .is_some_and(|cell| Arc::strong_count(cell) == 1)
+        {
+            sessions.remove(self.secret);
+        }
+    }
+}
+
 /// Fetch the account behind a Grant session: storage used, whether it is
 /// disabled, and the quota that applies.
 ///
 /// The session needs read permission on the root scope (`/:r`, `/:rw`, ...);
 /// the homeserver answers path-scoped sessions with `403`. Cookie sessions fail
-/// with `Validation`, because the homeserver only serves this to Grant sessions.
+/// with `Validation` before any network request, because the homeserver only
+/// serves this to Grant sessions. Overlapping calls with the same secret share
+/// one restored session.
 #[uniffi::export]
 pub fn session_account(session_secret: String) -> Result<AccountInfo, PubkyCoreError> {
+    if !session_secret.starts_with(GRANT_SECRET_PREFIX) {
+        return Err(validation_error(
+            "Account info requires a Grant session, not a cookie session",
+        ));
+    }
     TOKIO_RUNTIME.block_on(async {
-        let session = restore_session(&session_secret).await?;
+        let lease = AccountSessionLease::acquire(&session_secret);
+        let session = lease.session().await?;
         let grant = session.as_grant().ok_or_else(|| {
             validation_error("Account info requires a Grant session, not a cookie session")
         })?;
@@ -155,6 +226,49 @@ pub fn grant_signed_approval(session_secret: String) -> Result<Option<String>, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_grant_account_secrets_before_network_work() {
+        // A cookie session secret is `<pubky>:<cookie>`; neither input below
+        // reaches the network, and neither leaves a shared session behind.
+        for secret in [
+            "o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo:c29tZS1jb29raWU",
+            "not-a-session-secret",
+        ] {
+            let error = session_account(secret.into()).expect_err("non-Grant secret must fail");
+            assert!(
+                matches!(error, PubkyCoreError::Validation { ref details } if details.contains("cookie")),
+                "{error:?}"
+            );
+            assert!(!ACCOUNT_SESSIONS.lock().unwrap().contains_key(secret));
+        }
+    }
+
+    #[test]
+    fn overlapping_account_calls_share_one_session_until_the_last_returns() {
+        let secret = "pubky-grant-credential-v1:lease-test";
+        let first = AccountSessionLease::acquire(secret);
+        let second = AccountSessionLease::acquire(secret);
+        assert!(Arc::ptr_eq(
+            first.cell.as_ref().unwrap(),
+            second.cell.as_ref().unwrap()
+        ));
+        let other = AccountSessionLease::acquire("pubky-grant-credential-v1:other-test");
+        assert!(!Arc::ptr_eq(
+            first.cell.as_ref().unwrap(),
+            other.cell.as_ref().unwrap()
+        ));
+
+        drop(first);
+        assert!(ACCOUNT_SESSIONS.lock().unwrap().contains_key(secret));
+        drop(second);
+        assert!(!ACCOUNT_SESSIONS.lock().unwrap().contains_key(secret));
+        drop(other);
+        assert!(!ACCOUNT_SESSIONS
+            .lock()
+            .unwrap()
+            .contains_key("pubky-grant-credential-v1:other-test"));
+    }
 
     #[test]
     fn rejects_non_json_custom_proof_data_before_using_credentials() {

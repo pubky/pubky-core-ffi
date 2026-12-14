@@ -136,6 +136,15 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 
 ## Building the SDK
 
+Ship each native library with the generated bindings from the same build:
+`PubkyCore.xcframework` with `pubkycore.swift`, the `jniLibs` with
+`pubkycore.kt`, and `libpubkycore.dylib` with `pubkycore.py`. UniFFI's startup
+checks compare function signatures only, not the fields of error and record
+types. A wrapper from an older build therefore loads against a newer library,
+but it cannot decode a changed type. For example, an older wrapper reports a
+binding error in place of a typed `Transport` or `Server` error from a newer
+library.
+
 ### To build both iOS and Android bindings:
 ```
 ./build.sh all

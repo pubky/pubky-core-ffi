@@ -248,10 +248,22 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        // Port 9 (discard) on loopback is closed on test machines, so the
-        // connection is refused without leaving the host.
+        // Reserve an ephemeral loopback port and close it, so the connection is
+        // refused without leaving the host. Proxies are off so none can answer.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
         let error = runtime
-            .block_on(reqwest::Client::new().get("http://127.0.0.1:9/").send())
+            .block_on(async {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .unwrap()
+                    .get(format!("http://{address}/"))
+                    .send()
+                    .await
+            })
             .expect_err("closed port must fail");
         let error = PubkyCoreError::from(pubky::Error::Request(RequestError::Transport(error)));
         assert!(

@@ -82,6 +82,9 @@ cargo run --bin uniffi-bindgen generate \
     --language python \
     --out-dir "$PACKAGE_DIR"
 
+# Let enum variants compare with None and other types instead of raising.
+python3 ./scripts/patch_python_enum_eq.py "$PACKAGE_DIR/pubkycore.py"
+
 # Format Python code if yapf is available
 if command -v yapf >/dev/null 2>&1; then
     echo "Formatting Python code with yapf..."

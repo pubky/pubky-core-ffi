@@ -2854,7 +2854,7 @@ class RateQuotaLimit:
             return "RateQuotaLimit.UNLIMITED()".format()
 
         def __eq__(self, other):
-            if not other.is_unlimited():
+            if not isinstance(other, RateQuotaLimit) or not other.is_unlimited():
                 return False
             return True
     class RATE:
@@ -2870,7 +2870,7 @@ class RateQuotaLimit:
             return "RateQuotaLimit.RATE(value={})".format(self.value)
 
         def __eq__(self, other):
-            if not other.is_rate():
+            if not isinstance(other, RateQuotaLimit) or not other.is_rate():
                 return False
             if self.value != other.value:
                 return False
@@ -2938,7 +2938,7 @@ class StorageQuotaLimit:
             return "StorageQuotaLimit.UNLIMITED()".format()
 
         def __eq__(self, other):
-            if not other.is_unlimited():
+            if not isinstance(other, StorageQuotaLimit) or not other.is_unlimited():
                 return False
             return True
     class MEGABYTES:
@@ -2954,7 +2954,7 @@ class StorageQuotaLimit:
             return "StorageQuotaLimit.MEGABYTES(value={})".format(self.value)
 
         def __eq__(self, other):
-            if not other.is_megabytes():
+            if not isinstance(other, StorageQuotaLimit) or not other.is_megabytes():
                 return False
             if self.value != other.value:
                 return False
