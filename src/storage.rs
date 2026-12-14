@@ -2,17 +2,22 @@ use crate::{
     get_pubky_client, PubkyCoreError, StorageListOptions, StorageListPage, StorageResourceStats,
     TOKIO_RUNTIME,
 };
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use once_cell::sync::Lazy;
 use pubky::{Pubky, PubkyResource, PubkySession, ResourcePath, ResourceStats};
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
-use tokio::sync::OnceCell;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Prefix shared by every exported Grant session secret. The SDK routes secrets
 /// with this prefix to Grant restore and all others to cookie restore
 /// (`GrantCredential::is_secret_token`, which is crate-private).
 pub(crate) const GRANT_SECRET_PREFIX: &str = "pubky-grant-credential-";
+
+/// How long before a bearer expires the SDK refreshes it before a request
+/// (`REFRESH_SLACK_SECS` in pubky 0.20, which is crate-private).
+const SDK_REFRESH_SLACK_SECS: u64 = 300;
 
 /// The client a session was restored with, by address, and the secret.
 type SharedSessionKey = (usize, String);
@@ -20,7 +25,7 @@ type SharedSessionKey = (usize, String);
 struct SharedSessionEntry {
     /// Keeps the client alive, so its address in the key cannot be reused.
     client: Arc<Pubky>,
-    session: Arc<OnceCell<PubkySession>>,
+    session: Arc<SharedRestore<PubkySession>>,
 }
 
 /// Grant sessions restored for calls that are running at the same time.
@@ -35,6 +40,107 @@ struct SharedSessionEntry {
 static SHARED_SESSIONS: Lazy<Mutex<HashMap<SharedSessionKey, SharedSessionEntry>>> =
     Lazy::new(Default::default);
 
+/// A failed restore, given to every call that waited for it. Displays and
+/// converts exactly as the SDK error it came from.
+#[derive(Clone, Debug)]
+pub(crate) struct RestoreError {
+    message: String,
+    error: PubkyCoreError,
+}
+
+impl From<pubky::Error> for RestoreError {
+    fn from(error: pubky::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            error: error.into(),
+        }
+    }
+}
+
+impl fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<RestoreError> for PubkyCoreError {
+    fn from(error: RestoreError) -> Self {
+        error.error
+    }
+}
+
+/// A restored value and, for a Grant, when the SDK would first refresh its
+/// bearer. `None` means it never needs one before it ends.
+#[derive(Clone)]
+struct Restored<T> {
+    value: T,
+    refresh_at: Option<u64>,
+}
+
+type RestoreFuture<T> = Shared<BoxFuture<'static, Result<Restored<T>, RestoreError>>>;
+
+/// One restore at a time, shared by every call that overlaps it.
+///
+/// Calls that arrive while a restore runs wait for that restore and get its
+/// result, so a stalled exchange delays each of them by at most one exchange.
+/// A call that arrives after a failure, or once the bearer is due for a
+/// refresh, starts a new restore instead of queueing behind the SDK's refresh
+/// of the earlier one. Holders of the earlier value keep using it.
+pub(crate) struct SharedRestore<T> {
+    current: Mutex<Option<RestoreFuture<T>>>,
+}
+
+impl<T> Default for SharedRestore<T> {
+    fn default() -> Self {
+        Self {
+            current: Mutex::new(None),
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> SharedRestore<T> {
+    async fn get_or_restore<F>(&self, now: u64, restore: F) -> Result<T, RestoreError>
+    where
+        F: FnOnce() -> BoxFuture<'static, Result<Restored<T>, RestoreError>>,
+    {
+        let attempt = {
+            let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+            let reusable = match current.as_ref().map(|attempt| attempt.peek()) {
+                Some(None) => true,
+                Some(Some(Ok(restored))) => restored.refresh_at.is_none_or(|at| now < at),
+                Some(Some(Err(_))) | None => false,
+            };
+            if !reusable {
+                *current = Some(restore().shared());
+            }
+            current.clone().expect("a restore was just set")
+        };
+        attempt.await.map(|restored| restored.value)
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// When the SDK would first refresh this session's bearer before a request.
+async fn refresh_at(session: &PubkySession) -> Option<u64> {
+    let info = session.as_grant()?.session_info().await;
+    Some(refresh_due(info.token_expires_at, info.grant_expires_at))
+}
+
+/// The SDK's rule: within the slack of expiry, unless the bearer already lasts
+/// until the Grant expires, in which case only once it has expired.
+fn refresh_due(token_expires_at: u64, grant_expires_at: u64) -> u64 {
+    if token_expires_at < grant_expires_at {
+        token_expires_at.saturating_sub(SDK_REFRESH_SLACK_SECS)
+    } else {
+        token_expires_at
+    }
+}
+
 /// One holder's use of a restored session: a call until its requests are done,
 /// a storage lock until it is released, or an event stream until it stops.
 /// Everything that overlaps with it shares the same session.
@@ -42,7 +148,7 @@ pub(crate) struct SessionLease {
     key: SharedSessionKey,
     client: Arc<Pubky>,
     /// `None` for cookie secrets, which are restored per call as before.
-    shared: Option<Arc<OnceCell<PubkySession>>>,
+    shared: Option<Arc<SharedRestore<PubkySession>>>,
 }
 
 impl SessionLease {
@@ -95,16 +201,27 @@ impl SessionLease {
         }
     }
 
-    /// The restored session. Overlapping calls wait for one restore; if it
-    /// fails, the next waiting call restores again.
-    pub(crate) async fn session(&self) -> Result<PubkySession, pubky::Error> {
-        match &self.shared {
-            Some(cell) => cell
-                .get_or_try_init(|| self.client.restore_session(&self.key.1))
-                .await
-                .cloned(),
-            None => self.client.restore_session(&self.key.1).await,
-        }
+    /// The restored session: the one overlapping calls share, or a new one if
+    /// there is none, the last restore failed, or its bearer is due for a
+    /// refresh.
+    pub(crate) async fn session(&self) -> Result<PubkySession, RestoreError> {
+        let Some(shared) = &self.shared else {
+            return Ok(self.client.restore_session(&self.key.1).await?);
+        };
+        let (client, secret) = (self.client.clone(), self.key.1.clone());
+        shared
+            .get_or_restore(now_unix(), move || {
+                async move {
+                    let session = client.restore_session(&secret).await?;
+                    let refresh_at = refresh_at(&session).await;
+                    Ok(Restored {
+                        value: session,
+                        refresh_at,
+                    })
+                }
+                .boxed()
+            })
+            .await
     }
 }
 
@@ -415,6 +532,122 @@ pub(crate) mod tests {
         assert!(is_shared(&client, secret));
         drop(later);
         assert!(!is_shared(&client, secret));
+    }
+
+    fn failed() -> RestoreError {
+        pubky::Error::Parse(url::ParseError::EmptyHost).into()
+    }
+
+    /// A restore that counts its starts and stalls until `gate` opens.
+    fn stalled_restore(
+        starts: &Arc<std::sync::atomic::AtomicUsize>,
+        gate: &tokio::sync::watch::Receiver<bool>,
+        result: Result<Restored<&'static str>, RestoreError>,
+    ) -> impl FnOnce() -> BoxFuture<'static, Result<Restored<&'static str>, RestoreError>> {
+        let (starts, mut gate) = (starts.clone(), gate.clone());
+        move || {
+            async move {
+                starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = gate.wait_for(|open| *open).await;
+                result
+            }
+            .boxed()
+        }
+    }
+
+    fn ready(
+        value: &'static str,
+        refresh_at: Option<u64>,
+    ) -> Result<Restored<&'static str>, RestoreError> {
+        Ok(Restored { value, refresh_at })
+    }
+
+    #[test]
+    fn overlapping_calls_wait_for_one_stalled_restore_and_share_its_failure() {
+        let shared = SharedRestore::default();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let calls = (0..4)
+            .map(|_| shared.get_or_restore(0, stalled_restore(&starts, &gate, Err(failed()))));
+        let results = TOKIO_RUNTIME.block_on(async {
+            let release = async {
+                // Every call has joined by now: `join_all` polls them in order first.
+                tokio::task::yield_now().await;
+                open.send(true).unwrap();
+            };
+            futures_util::join!(futures_util::future::join_all(calls), release).0
+        });
+
+        // One exchange ran; each call failed with it instead of starting its own.
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(results.len(), 4);
+        let expected = pubky::Error::Parse(url::ParseError::EmptyHost).to_string();
+        for result in results {
+            let error = result.expect_err("the stalled restore failed");
+            assert_eq!(error.to_string(), expected);
+            assert!(matches!(
+                PubkyCoreError::from(error),
+                PubkyCoreError::Parse { .. }
+            ));
+        }
+
+        // A call after the failure restores again.
+        let after = TOKIO_RUNTIME.block_on(
+            shared.get_or_restore(0, stalled_restore(&starts, &gate, ready("retried", None))),
+        );
+        assert_eq!(after.unwrap(), "retried");
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_bearer_due_for_refresh_is_not_shared_with_new_calls() {
+        let shared = SharedRestore::default();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_open, gate) = tokio::sync::watch::channel(true);
+        // Each simulated restore's bearer is due for refresh 90s after it.
+        let get = |now, value| {
+            TOKIO_RUNTIME
+                .block_on(shared.get_or_restore(
+                    now,
+                    stalled_restore(&starts, &gate, ready(value, Some(now + 90))),
+                ))
+                .unwrap()
+        };
+
+        // A holder such as a lock keeps "first"; calls before its refresh share it.
+        let holder = get(10, "first");
+        assert_eq!(get(99, "unused"), "first");
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // From the refresh point, new calls restore instead of waiting behind
+        // the holder's refresh, and later calls share that new session.
+        assert_eq!(get(100, "second"), "second");
+        assert_eq!(get(189, "unused"), "second");
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(holder, "first");
+    }
+
+    #[test]
+    fn a_bearer_that_never_needs_a_refresh_stays_shared() {
+        let shared = SharedRestore::default();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_open, gate) = tokio::sync::watch::channel(true);
+        for now in [0, u64::MAX] {
+            let value = TOKIO_RUNTIME.block_on(
+                shared.get_or_restore(now, stalled_restore(&starts, &gate, ready("cookie", None))),
+            );
+            assert_eq!(value.unwrap(), "cookie");
+        }
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn refresh_due_mirrors_the_sdk_rule() {
+        // A bearer ending before its Grant is refreshed within the slack.
+        assert_eq!(refresh_due(10_000, 20_000), 10_000 - SDK_REFRESH_SLACK_SECS);
+        assert_eq!(refresh_due(100, 20_000), 0);
+        // One that lasts until the Grant ends is only replaced once expired.
+        assert_eq!(refresh_due(20_000, 20_000), 20_000);
     }
 
     #[test]

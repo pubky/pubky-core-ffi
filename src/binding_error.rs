@@ -6,7 +6,7 @@ use pubky::CredentialRefreshError;
 /// Legacy functions keep returning `[error, data]` string vectors for backwards
 /// compatibility. New APIs return `Result<T, PubkyCoreError>` so native callers
 /// can branch on an error category and, for server errors, the HTTP status.
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Clone, Debug, thiserror::Error, uniffi::Error)]
 pub enum PubkyCoreError {
     /// The request failed before an HTTP status arrived. `kind` says how, as far
     /// as the transport can tell. A timeout or connection failure does not prove
