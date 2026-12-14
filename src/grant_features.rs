@@ -1,6 +1,7 @@
+use crate::storage::restore_session;
 use crate::{
-    get_pubky_client, get_pubky_http_client, Capability, CustomGrantProof, PubkyCoreError,
-    VerifiedCustomGrantProof, TOKIO_RUNTIME,
+    get_pubky_client, get_pubky_http_client, AccountInfo, Capability, CustomGrantProof,
+    PubkyCoreError, VerifiedCustomGrantProof, TOKIO_RUNTIME,
 };
 use pubky::custom_pop::{verify_custom_grant_pop, CustomPop};
 use pubky::{FeatureSupport, GrantCredential, PubkySession, PublicKey, StoragePath};
@@ -125,6 +126,23 @@ pub fn derive_grant_encryption_key(
     };
     let key = keys.derive_for_path(&path).map_err(validation_error)?;
     Ok(Some(key.to_vec()))
+}
+
+/// Fetch the account behind a Grant session: storage used, whether it is
+/// disabled, and the quota that applies.
+///
+/// The session needs read permission on the root scope (`/:r`, `/:rw`, ...);
+/// the homeserver answers path-scoped sessions with `403`. Cookie sessions fail
+/// with `Validation`, because the homeserver only serves this to Grant sessions.
+#[uniffi::export]
+pub fn session_account(session_secret: String) -> Result<AccountInfo, PubkyCoreError> {
+    TOKIO_RUNTIME.block_on(async {
+        let session = restore_session(&session_secret).await?;
+        let grant = session.as_grant().ok_or_else(|| {
+            validation_error("Account info requires a Grant session, not a cookie session")
+        })?;
+        Ok(grant.account().await?.into())
+    })
 }
 
 /// Return the confidential signed approval embedded in a V2 Grant credential.

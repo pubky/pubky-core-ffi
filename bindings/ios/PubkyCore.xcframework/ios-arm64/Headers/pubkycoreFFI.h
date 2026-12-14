@@ -181,6 +181,8 @@ RustBuffer uniffi_pubkycore_fn_func_revoke_grant(RustBuffer session_secret, Rust
 RustBuffer uniffi_pubkycore_fn_func_save_grant_auth_flow(RustCallStatus *_Nonnull out_status
     
 );
+RustBuffer uniffi_pubkycore_fn_func_session_account(RustBuffer session_secret, RustCallStatus *_Nonnull out_status
+);
 void uniffi_pubkycore_fn_func_session_delete(RustBuffer path_or_address, RustBuffer session_secret, RustCallStatus *_Nonnull out_status
 );
 int8_t uniffi_pubkycore_fn_func_session_exists(RustBuffer path_or_address, RustBuffer session_secret, RustCallStatus *_Nonnull out_status
@@ -475,6 +477,9 @@ uint16_t uniffi_pubkycore_checksum_func_revoke_grant(void
     
 );
 uint16_t uniffi_pubkycore_checksum_func_save_grant_auth_flow(void
+    
+);
+uint16_t uniffi_pubkycore_checksum_func_session_account(void
     
 );
 uint16_t uniffi_pubkycore_checksum_func_session_delete(void

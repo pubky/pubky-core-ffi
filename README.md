@@ -87,8 +87,12 @@ Kotlin, and Python bindings:
 - Events: historical and live streams, multiple users, cursors, path filters,
   private authenticated streams, reverse order, limits, and cancellation.
 - Locks: acquire, inspect, refresh, write, delete, and unlock.
-- Structured failures: transport, server status, validation, JSON decoding,
-  PKARR retryability, parsing, authentication expiry, build, binding-state,
+- Account: storage used, disabled state, and effective and overridden quotas
+  for a Grant session (`session_account`).
+- Structured failures: transport errors with a cause (timeout, connection, TLS
+  certificate rejection, upload body, decoding, invalid request), server status
+  with the `Retry-After` wait, validation, JSON decoding, PKARR retryability,
+  parsing, authentication expiry, build, binding-state, response size limits,
   and Grant credential refresh errors.
 
 See [BINDING_PARITY.md](BINDING_PARITY.md) for the SDK-to-FFI mapping and the

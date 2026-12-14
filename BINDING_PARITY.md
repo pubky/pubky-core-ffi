@@ -32,7 +32,10 @@ the same UniFFI surface.
 | Historical/live event streams | `start_event_stream`, `stop_event_stream`, `stop_all_event_streams` |
 | Private event streams | `EventStreamConfig.session_secret` |
 | WebDAV locks | `session_lock`, `PubkyStorageLock` methods |
+| Account usage and quota (`GET /account`) | `session_account`, `AccountInfo` |
 | Typed failures | `PubkyCoreError` |
+| Request failure categories (`RequestError::kind`) | `PubkyCoreError::Transport { kind }`, `TransportErrorKind` |
+| Server `Retry-After` (`RequestError::retry_after`) | `PubkyCoreError::Server { retry_after_secs }` |
 | Grant credential refresh failures | `PubkyCoreError::CredentialRefresh { status }` |
 | Response byte limits | `PubkyCoreError::Oversized { limit, details }` |
 

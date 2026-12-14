@@ -495,6 +495,8 @@ internal interface _UniFFILib : Library {
     ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_save_grant_auth_flow(_uniffi_out_err: RustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_pubkycore_fn_func_session_account(`sessionSecret`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_pubkycore_fn_func_session_delete(`pathOrAddress`: RustBuffer.ByValue,`sessionSecret`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
     ): Unit
     fun uniffi_pubkycore_fn_func_session_exists(`pathOrAddress`: RustBuffer.ByValue,`sessionSecret`: RustBuffer.ByValue,_uniffi_out_err: RustCallStatus, 
@@ -745,6 +747,8 @@ internal interface _UniFFILib : Library {
     ): Short
     fun uniffi_pubkycore_checksum_func_save_grant_auth_flow(
     ): Short
+    fun uniffi_pubkycore_checksum_func_session_account(
+    ): Short
     fun uniffi_pubkycore_checksum_func_session_delete(
     ): Short
     fun uniffi_pubkycore_checksum_func_session_exists(
@@ -961,6 +965,9 @@ private fun uniffiCheckApiChecksums(lib: _UniFFILib) {
     if (lib.uniffi_pubkycore_checksum_func_save_grant_auth_flow() != 63609.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_func_session_account() != 19749.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_func_session_delete() != 42303.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1081,6 +1088,26 @@ public object FfiConverterUShort: FfiConverter<UShort, Short> {
 
     override fun write(value: UShort, buf: ByteBuffer) {
         buf.putShort(value.toShort())
+    }
+}
+
+public object FfiConverterUInt: FfiConverter<UInt, Int> {
+    override fun lift(value: Int): UInt {
+        return value.toUInt()
+    }
+
+    override fun read(buf: ByteBuffer): UInt {
+        return lift(buf.getInt())
+    }
+
+    override fun lower(value: UInt): Int {
+        return value.toInt()
+    }
+
+    override fun allocationSize(value: UInt) = 4
+
+    override fun write(value: UInt, buf: ByteBuffer) {
+        buf.putInt(value.toInt())
     }
 }
 
@@ -1529,6 +1556,78 @@ public object FfiConverterTypePubkyStorageLock: FfiConverter<PubkyStorageLock, P
 
 
 
+data class AccountInfo (
+    var `pubky`: String, 
+    var `createdAt`: String, 
+    var `disabled`: Boolean, 
+    var `usedBytes`: ULong, 
+    var `quota`: AccountQuota
+) {
+    
+    companion object
+}
+
+public object FfiConverterTypeAccountInfo: FfiConverterRustBuffer<AccountInfo> {
+    override fun read(buf: ByteBuffer): AccountInfo {
+        return AccountInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeAccountQuota.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AccountInfo) = (
+            FfiConverterString.allocationSize(value.`pubky`) +
+            FfiConverterString.allocationSize(value.`createdAt`) +
+            FfiConverterBoolean.allocationSize(value.`disabled`) +
+            FfiConverterULong.allocationSize(value.`usedBytes`) +
+            FfiConverterTypeAccountQuota.allocationSize(value.`quota`)
+    )
+
+    override fun write(value: AccountInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pubky`, buf)
+            FfiConverterString.write(value.`createdAt`, buf)
+            FfiConverterBoolean.write(value.`disabled`, buf)
+            FfiConverterULong.write(value.`usedBytes`, buf)
+            FfiConverterTypeAccountQuota.write(value.`quota`, buf)
+    }
+}
+
+
+
+
+data class AccountQuota (
+    var `effective`: QuotaLimits, 
+    var `overrides`: QuotaLimits
+) {
+    
+    companion object
+}
+
+public object FfiConverterTypeAccountQuota: FfiConverterRustBuffer<AccountQuota> {
+    override fun read(buf: ByteBuffer): AccountQuota {
+        return AccountQuota(
+            FfiConverterTypeQuotaLimits.read(buf),
+            FfiConverterTypeQuotaLimits.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AccountQuota) = (
+            FfiConverterTypeQuotaLimits.allocationSize(value.`effective`) +
+            FfiConverterTypeQuotaLimits.allocationSize(value.`overrides`)
+    )
+
+    override fun write(value: AccountQuota, buf: ByteBuffer) {
+            FfiConverterTypeQuotaLimits.write(value.`effective`, buf)
+            FfiConverterTypeQuotaLimits.write(value.`overrides`, buf)
+    }
+}
+
+
+
+
 data class Capability (
     var `path`: String, 
     var `permission`: String
@@ -1865,6 +1964,52 @@ public object FfiConverterTypePubkyStorageEvent: FfiConverterRustBuffer<PubkySto
 
 
 
+data class QuotaLimits (
+    var `storageQuotaMb`: StorageQuotaLimit?, 
+    var `rateRead`: RateQuotaLimit?, 
+    var `rateWrite`: RateQuotaLimit?, 
+    var `rateReadBurst`: UInt?, 
+    var `rateWriteBurst`: UInt?, 
+    var `allowedWritePaths`: List<String>?
+) {
+    
+    companion object
+}
+
+public object FfiConverterTypeQuotaLimits: FfiConverterRustBuffer<QuotaLimits> {
+    override fun read(buf: ByteBuffer): QuotaLimits {
+        return QuotaLimits(
+            FfiConverterOptionalTypeStorageQuotaLimit.read(buf),
+            FfiConverterOptionalTypeRateQuotaLimit.read(buf),
+            FfiConverterOptionalTypeRateQuotaLimit.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: QuotaLimits) = (
+            FfiConverterOptionalTypeStorageQuotaLimit.allocationSize(value.`storageQuotaMb`) +
+            FfiConverterOptionalTypeRateQuotaLimit.allocationSize(value.`rateRead`) +
+            FfiConverterOptionalTypeRateQuotaLimit.allocationSize(value.`rateWrite`) +
+            FfiConverterOptionalUInt.allocationSize(value.`rateReadBurst`) +
+            FfiConverterOptionalUInt.allocationSize(value.`rateWriteBurst`) +
+            FfiConverterOptionalSequenceString.allocationSize(value.`allowedWritePaths`)
+    )
+
+    override fun write(value: QuotaLimits, buf: ByteBuffer) {
+            FfiConverterOptionalTypeStorageQuotaLimit.write(value.`storageQuotaMb`, buf)
+            FfiConverterOptionalTypeRateQuotaLimit.write(value.`rateRead`, buf)
+            FfiConverterOptionalTypeRateQuotaLimit.write(value.`rateWrite`, buf)
+            FfiConverterOptionalUInt.write(value.`rateReadBurst`, buf)
+            FfiConverterOptionalUInt.write(value.`rateWriteBurst`, buf)
+            FfiConverterOptionalSequenceString.write(value.`allowedWritePaths`, buf)
+    }
+}
+
+
+
+
 data class StorageListOptions (
     var `reverse`: Boolean, 
     var `shallow`: Boolean, 
@@ -2096,18 +2241,20 @@ sealed class PubkyCoreException: Exception() {
     // Each variant is a nested class
     
     class Transport(
-        val `details`: String
+        val `details`: String, 
+        val `kind`: TransportErrorKind
         ) : PubkyCoreException() {
         override val message
-            get() = "details=${ `details` }"
+            get() = "details=${ `details` }, kind=${ `kind` }"
     }
     
     class Server(
         val `status`: UShort, 
-        val `details`: String
+        val `details`: String, 
+        val `retryAfterSecs`: ULong?
         ) : PubkyCoreException() {
         override val message
-            get() = "status=${ `status` }, details=${ `details` }"
+            get() = "status=${ `status` }, details=${ `details` }, retryAfterSecs=${ `retryAfterSecs` }"
     }
     
     class Validation(
@@ -2191,10 +2338,12 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
         return when(buf.getInt()) {
             1 -> PubkyCoreException.Transport(
                 FfiConverterString.read(buf),
+                FfiConverterTypeTransportErrorKind.read(buf),
                 )
             2 -> PubkyCoreException.Server(
                 FfiConverterUShort.read(buf),
                 FfiConverterString.read(buf),
+                FfiConverterOptionalULong.read(buf),
                 )
             3 -> PubkyCoreException.Validation(
                 FfiConverterString.read(buf),
@@ -2236,12 +2385,14 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4
                 + FfiConverterString.allocationSize(value.`details`)
+                + FfiConverterTypeTransportErrorKind.allocationSize(value.`kind`)
             )
             is PubkyCoreException.Server -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4
                 + FfiConverterUShort.allocationSize(value.`status`)
                 + FfiConverterString.allocationSize(value.`details`)
+                + FfiConverterOptionalULong.allocationSize(value.`retryAfterSecs`)
             )
             is PubkyCoreException.Validation -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
@@ -2299,12 +2450,14 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
             is PubkyCoreException.Transport -> {
                 buf.putInt(1)
                 FfiConverterString.write(value.`details`, buf)
+                FfiConverterTypeTransportErrorKind.write(value.`kind`, buf)
                 Unit
             }
             is PubkyCoreException.Server -> {
                 buf.putInt(2)
                 FfiConverterUShort.write(value.`status`, buf)
                 FfiConverterString.write(value.`details`, buf)
+                FfiConverterOptionalULong.write(value.`retryAfterSecs`, buf)
                 Unit
             }
             is PubkyCoreException.Validation -> {
@@ -2359,6 +2512,152 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
     }
 
 }
+
+
+
+
+sealed class RateQuotaLimit {
+    object Unlimited : RateQuotaLimit()
+    
+    data class Rate(
+        val `value`: String
+        ) : RateQuotaLimit() {
+        companion object
+    }
+    
+
+    
+    companion object
+}
+
+public object FfiConverterTypeRateQuotaLimit : FfiConverterRustBuffer<RateQuotaLimit>{
+    override fun read(buf: ByteBuffer): RateQuotaLimit {
+        return when(buf.getInt()) {
+            1 -> RateQuotaLimit.Unlimited
+            2 -> RateQuotaLimit.Rate(
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: RateQuotaLimit) = when(value) {
+        is RateQuotaLimit.Unlimited -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4
+            )
+        }
+        is RateQuotaLimit.Rate -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4
+                + FfiConverterString.allocationSize(value.`value`)
+            )
+        }
+    }
+
+    override fun write(value: RateQuotaLimit, buf: ByteBuffer) {
+        when(value) {
+            is RateQuotaLimit.Unlimited -> {
+                buf.putInt(1)
+                Unit
+            }
+            is RateQuotaLimit.Rate -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`value`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+sealed class StorageQuotaLimit {
+    object Unlimited : StorageQuotaLimit()
+    
+    data class Megabytes(
+        val `value`: ULong
+        ) : StorageQuotaLimit() {
+        companion object
+    }
+    
+
+    
+    companion object
+}
+
+public object FfiConverterTypeStorageQuotaLimit : FfiConverterRustBuffer<StorageQuotaLimit>{
+    override fun read(buf: ByteBuffer): StorageQuotaLimit {
+        return when(buf.getInt()) {
+            1 -> StorageQuotaLimit.Unlimited
+            2 -> StorageQuotaLimit.Megabytes(
+                FfiConverterULong.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: StorageQuotaLimit) = when(value) {
+        is StorageQuotaLimit.Unlimited -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4
+            )
+        }
+        is StorageQuotaLimit.Megabytes -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4
+                + FfiConverterULong.allocationSize(value.`value`)
+            )
+        }
+    }
+
+    override fun write(value: StorageQuotaLimit, buf: ByteBuffer) {
+        when(value) {
+            is StorageQuotaLimit.Unlimited -> {
+                buf.putInt(1)
+                Unit
+            }
+            is StorageQuotaLimit.Megabytes -> {
+                buf.putInt(2)
+                FfiConverterULong.write(value.`value`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class TransportErrorKind {
+    TIMEOUT,CONNECTION,TLS_VERIFICATION,BODY,DECODE,INVALID_REQUEST,OTHER;
+    companion object
+}
+
+public object FfiConverterTypeTransportErrorKind: FfiConverterRustBuffer<TransportErrorKind> {
+    override fun read(buf: ByteBuffer) = try {
+        TransportErrorKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: TransportErrorKind) = 4
+
+    override fun write(value: TransportErrorKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 
@@ -2703,6 +3002,35 @@ public object FfiConverterOptionalUShort: FfiConverterRustBuffer<UShort?> {
 
 
 
+public object FfiConverterOptionalUInt: FfiConverterRustBuffer<UInt?> {
+    override fun read(buf: ByteBuffer): UInt? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUInt.read(buf)
+    }
+
+    override fun allocationSize(value: UInt?): Int {
+        if (value == null) {
+            return 1
+        } else {
+            return 1 + FfiConverterUInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: UInt?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUInt.write(value, buf)
+        }
+    }
+}
+
+
+
+
 public object FfiConverterOptionalULong: FfiConverterRustBuffer<ULong?> {
     override fun read(buf: ByteBuffer): ULong? {
         if (buf.get().toInt() == 0) {
@@ -2841,6 +3169,64 @@ public object FfiConverterOptionalTypeGrantApprovalMode: FfiConverterRustBuffer<
         } else {
             buf.put(1)
             FfiConverterTypeGrantApprovalMode.write(value, buf)
+        }
+    }
+}
+
+
+
+
+public object FfiConverterOptionalTypeRateQuotaLimit: FfiConverterRustBuffer<RateQuotaLimit?> {
+    override fun read(buf: ByteBuffer): RateQuotaLimit? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeRateQuotaLimit.read(buf)
+    }
+
+    override fun allocationSize(value: RateQuotaLimit?): Int {
+        if (value == null) {
+            return 1
+        } else {
+            return 1 + FfiConverterTypeRateQuotaLimit.allocationSize(value)
+        }
+    }
+
+    override fun write(value: RateQuotaLimit?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeRateQuotaLimit.write(value, buf)
+        }
+    }
+}
+
+
+
+
+public object FfiConverterOptionalTypeStorageQuotaLimit: FfiConverterRustBuffer<StorageQuotaLimit?> {
+    override fun read(buf: ByteBuffer): StorageQuotaLimit? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeStorageQuotaLimit.read(buf)
+    }
+
+    override fun allocationSize(value: StorageQuotaLimit?): Int {
+        if (value == null) {
+            return 1
+        } else {
+            return 1 + FfiConverterTypeStorageQuotaLimit.allocationSize(value)
+        }
+    }
+
+    override fun write(value: StorageQuotaLimit?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeStorageQuotaLimit.write(value, buf)
         }
     }
 }
@@ -3320,6 +3706,15 @@ fun `saveGrantAuthFlow`(): GrantAuthFlowStateRecord {
     return FfiConverterTypeGrantAuthFlowStateRecord.lift(
     rustCallWithError(PubkyCoreException) { _status ->
     _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_save_grant_auth_flow(_status)
+})
+}
+
+@Throws(PubkyCoreException::class)
+
+fun `sessionAccount`(`sessionSecret`: String): AccountInfo {
+    return FfiConverterTypeAccountInfo.lift(
+    rustCallWithError(PubkyCoreException) { _status ->
+    _UniFFILib.INSTANCE.uniffi_pubkycore_fn_func_session_account(FfiConverterString.lower(`sessionSecret`),_status)
 })
 }
 

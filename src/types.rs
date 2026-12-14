@@ -220,3 +220,144 @@ pub struct PubkyDeepLinkDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_cancel: Option<String>,
 }
+
+/// A user's account as the homeserver reports it from `GET /account`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AccountInfo {
+    /// The account's public key as bare z32.
+    pub pubky: String,
+    /// When the user signed up, as an ISO 8601 date and time without a UTC
+    /// offset, e.g. `2026-10-22T10:11:12.123456`.
+    pub created_at: String,
+    /// Disabled accounts can read and delete but not write.
+    pub disabled: bool,
+    /// Bytes of storage currently used.
+    pub used_bytes: u64,
+    pub quota: AccountQuota,
+}
+
+/// A user's quota, as it applies and as it was customised for them.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AccountQuota {
+    /// Per-user overrides merged with the homeserver defaults. `storage_quota_mb`,
+    /// `rate_read` and `rate_write` are always present.
+    pub effective: QuotaLimits,
+    /// Only the per-user overrides. An absent limit uses the homeserver default.
+    pub overrides: QuotaLimits,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct QuotaLimits {
+    pub storage_quota_mb: Option<StorageQuotaLimit>,
+    /// Read bandwidth limit, e.g. `100mb/m`.
+    pub rate_read: Option<RateQuotaLimit>,
+    /// Write bandwidth limit, e.g. `50mb/s`.
+    pub rate_write: Option<RateQuotaLimit>,
+    /// Burst allowance in the rate's unit. Absent means burst equals rate.
+    pub rate_read_burst: Option<u32>,
+    pub rate_write_burst: Option<u32>,
+    /// Path prefixes the user may write to. Absent means unrestricted; an empty
+    /// list means read-only.
+    pub allowed_write_paths: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum StorageQuotaLimit {
+    Unlimited,
+    Megabytes { value: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RateQuotaLimit {
+    Unlimited,
+    Rate { value: String },
+}
+
+impl From<pubky::AccountInfo> for AccountInfo {
+    fn from(info: pubky::AccountInfo) -> Self {
+        Self {
+            pubky: info.pubky.z32(),
+            created_at: info.created_at,
+            disabled: info.disabled,
+            used_bytes: info.used_bytes,
+            quota: AccountQuota {
+                effective: info.quota.effective.into(),
+                overrides: info.quota.overrides.into(),
+            },
+        }
+    }
+}
+
+impl From<pubky::QuotaLimits> for QuotaLimits {
+    fn from(limits: pubky::QuotaLimits) -> Self {
+        Self {
+            storage_quota_mb: limits.storage_quota_mb.map(|limit| match limit {
+                pubky::QuotaLimit::Unlimited => StorageQuotaLimit::Unlimited,
+                pubky::QuotaLimit::Value(value) => StorageQuotaLimit::Megabytes { value },
+            }),
+            rate_read: limits.rate_read.map(rate_limit),
+            rate_write: limits.rate_write.map(rate_limit),
+            rate_read_burst: limits.rate_read_burst,
+            rate_write_burst: limits.rate_write_burst,
+            allowed_write_paths: limits
+                .allowed_write_paths
+                .map(|paths| paths.iter().map(ToString::to_string).collect()),
+        }
+    }
+}
+
+fn rate_limit(limit: pubky::QuotaLimit<String>) -> RateQuotaLimit {
+    match limit {
+        pubky::QuotaLimit::Unlimited => RateQuotaLimit::Unlimited,
+        pubky::QuotaLimit::Value(value) => RateQuotaLimit::Rate { value },
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn converts_account_info() {
+        let pubky = "o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo";
+        let info: pubky::AccountInfo = serde_json::from_value(serde_json::json!({
+            "pubky": pubky,
+            "created_at": "2026-10-22T11:03:41.120394",
+            "disabled": false,
+            "used_bytes": 134217728,
+            "quota": {
+                "effective": {
+                    "storage_quota_mb": 500,
+                    "rate_read": "100mb/m",
+                    "rate_write": "unlimited",
+                    "rate_read_burst": 50,
+                    "allowed_write_paths": ["/pub/tokens/"]
+                },
+                "overrides": { "storage_quota_mb": "unlimited" }
+            }
+        }))
+        .unwrap();
+
+        let account = AccountInfo::from(info);
+        assert_eq!(account.pubky, pubky);
+        assert_eq!(account.used_bytes, 134_217_728);
+        assert_eq!(
+            account.quota.effective,
+            QuotaLimits {
+                storage_quota_mb: Some(StorageQuotaLimit::Megabytes { value: 500 }),
+                rate_read: Some(RateQuotaLimit::Rate {
+                    value: "100mb/m".into()
+                }),
+                rate_write: Some(RateQuotaLimit::Unlimited),
+                rate_read_burst: Some(50),
+                rate_write_burst: None,
+                allowed_write_paths: Some(vec!["/pub/tokens/".into()]),
+            }
+        );
+        assert_eq!(
+            account.quota.overrides.storage_quota_mb,
+            Some(StorageQuotaLimit::Unlimited)
+        );
+        assert_eq!(account.quota.overrides.rate_read, None);
+    }
+}

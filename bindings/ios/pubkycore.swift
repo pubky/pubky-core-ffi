@@ -311,6 +311,19 @@ private struct FfiConverterUInt16: FfiConverterPrimitive {
     }
 }
 
+private struct FfiConverterUInt32: FfiConverterPrimitive {
+    typealias FfiType = UInt32
+    typealias SwiftType = UInt32
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt32 {
+        return try lift(readInt(&buf))
+    }
+
+    static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
 private struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -551,6 +564,132 @@ public func FfiConverterTypePubkyStorageLock_lift(_ pointer: UnsafeMutableRawPoi
 
 public func FfiConverterTypePubkyStorageLock_lower(_ value: PubkyStorageLock) -> UnsafeMutableRawPointer {
     return FfiConverterTypePubkyStorageLock.lower(value)
+}
+
+public struct AccountInfo {
+    public var pubky: String
+    public var createdAt: String
+    public var disabled: Bool
+    public var usedBytes: UInt64
+    public var quota: AccountQuota
+
+    /// Default memberwise initializers are never public by default, so we
+    /// declare one manually.
+    public init(pubky: String, createdAt: String, disabled: Bool, usedBytes: UInt64, quota: AccountQuota) {
+        self.pubky = pubky
+        self.createdAt = createdAt
+        self.disabled = disabled
+        self.usedBytes = usedBytes
+        self.quota = quota
+    }
+}
+
+extension AccountInfo: Equatable, Hashable {
+    public static func == (lhs: AccountInfo, rhs: AccountInfo) -> Bool {
+        if lhs.pubky != rhs.pubky {
+            return false
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return false
+        }
+        if lhs.disabled != rhs.disabled {
+            return false
+        }
+        if lhs.usedBytes != rhs.usedBytes {
+            return false
+        }
+        if lhs.quota != rhs.quota {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(pubky)
+        hasher.combine(createdAt)
+        hasher.combine(disabled)
+        hasher.combine(usedBytes)
+        hasher.combine(quota)
+    }
+}
+
+public struct FfiConverterTypeAccountInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountInfo {
+        return try AccountInfo(
+            pubky: FfiConverterString.read(from: &buf),
+            createdAt: FfiConverterString.read(from: &buf),
+            disabled: FfiConverterBool.read(from: &buf),
+            usedBytes: FfiConverterUInt64.read(from: &buf),
+            quota: FfiConverterTypeAccountQuota.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pubky, into: &buf)
+        FfiConverterString.write(value.createdAt, into: &buf)
+        FfiConverterBool.write(value.disabled, into: &buf)
+        FfiConverterUInt64.write(value.usedBytes, into: &buf)
+        FfiConverterTypeAccountQuota.write(value.quota, into: &buf)
+    }
+}
+
+public func FfiConverterTypeAccountInfo_lift(_ buf: RustBuffer) throws -> AccountInfo {
+    return try FfiConverterTypeAccountInfo.lift(buf)
+}
+
+public func FfiConverterTypeAccountInfo_lower(_ value: AccountInfo) -> RustBuffer {
+    return FfiConverterTypeAccountInfo.lower(value)
+}
+
+public struct AccountQuota {
+    public var effective: QuotaLimits
+    public var overrides: QuotaLimits
+
+    /// Default memberwise initializers are never public by default, so we
+    /// declare one manually.
+    public init(effective: QuotaLimits, overrides: QuotaLimits) {
+        self.effective = effective
+        self.overrides = overrides
+    }
+}
+
+extension AccountQuota: Equatable, Hashable {
+    public static func == (lhs: AccountQuota, rhs: AccountQuota) -> Bool {
+        if lhs.effective != rhs.effective {
+            return false
+        }
+        if lhs.overrides != rhs.overrides {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(effective)
+        hasher.combine(overrides)
+    }
+}
+
+public struct FfiConverterTypeAccountQuota: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountQuota {
+        return try AccountQuota(
+            effective: FfiConverterTypeQuotaLimits.read(from: &buf),
+            overrides: FfiConverterTypeQuotaLimits.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountQuota, into buf: inout [UInt8]) {
+        FfiConverterTypeQuotaLimits.write(value.effective, into: &buf)
+        FfiConverterTypeQuotaLimits.write(value.overrides, into: &buf)
+    }
+}
+
+public func FfiConverterTypeAccountQuota_lift(_ buf: RustBuffer) throws -> AccountQuota {
+    return try FfiConverterTypeAccountQuota.lift(buf)
+}
+
+public func FfiConverterTypeAccountQuota_lower(_ value: AccountQuota) -> RustBuffer {
+    return FfiConverterTypeAccountQuota.lower(value)
 }
 
 public struct Capability {
@@ -1153,6 +1292,89 @@ public func FfiConverterTypePubkyStorageEvent_lower(_ value: PubkyStorageEvent) 
     return FfiConverterTypePubkyStorageEvent.lower(value)
 }
 
+public struct QuotaLimits {
+    public var storageQuotaMb: StorageQuotaLimit?
+    public var rateRead: RateQuotaLimit?
+    public var rateWrite: RateQuotaLimit?
+    public var rateReadBurst: UInt32?
+    public var rateWriteBurst: UInt32?
+    public var allowedWritePaths: [String]?
+
+    /// Default memberwise initializers are never public by default, so we
+    /// declare one manually.
+    public init(storageQuotaMb: StorageQuotaLimit?, rateRead: RateQuotaLimit?, rateWrite: RateQuotaLimit?, rateReadBurst: UInt32?, rateWriteBurst: UInt32?, allowedWritePaths: [String]?) {
+        self.storageQuotaMb = storageQuotaMb
+        self.rateRead = rateRead
+        self.rateWrite = rateWrite
+        self.rateReadBurst = rateReadBurst
+        self.rateWriteBurst = rateWriteBurst
+        self.allowedWritePaths = allowedWritePaths
+    }
+}
+
+extension QuotaLimits: Equatable, Hashable {
+    public static func == (lhs: QuotaLimits, rhs: QuotaLimits) -> Bool {
+        if lhs.storageQuotaMb != rhs.storageQuotaMb {
+            return false
+        }
+        if lhs.rateRead != rhs.rateRead {
+            return false
+        }
+        if lhs.rateWrite != rhs.rateWrite {
+            return false
+        }
+        if lhs.rateReadBurst != rhs.rateReadBurst {
+            return false
+        }
+        if lhs.rateWriteBurst != rhs.rateWriteBurst {
+            return false
+        }
+        if lhs.allowedWritePaths != rhs.allowedWritePaths {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(storageQuotaMb)
+        hasher.combine(rateRead)
+        hasher.combine(rateWrite)
+        hasher.combine(rateReadBurst)
+        hasher.combine(rateWriteBurst)
+        hasher.combine(allowedWritePaths)
+    }
+}
+
+public struct FfiConverterTypeQuotaLimits: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> QuotaLimits {
+        return try QuotaLimits(
+            storageQuotaMb: FfiConverterOptionTypeStorageQuotaLimit.read(from: &buf),
+            rateRead: FfiConverterOptionTypeRateQuotaLimit.read(from: &buf),
+            rateWrite: FfiConverterOptionTypeRateQuotaLimit.read(from: &buf),
+            rateReadBurst: FfiConverterOptionUInt32.read(from: &buf),
+            rateWriteBurst: FfiConverterOptionUInt32.read(from: &buf),
+            allowedWritePaths: FfiConverterOptionSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: QuotaLimits, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeStorageQuotaLimit.write(value.storageQuotaMb, into: &buf)
+        FfiConverterOptionTypeRateQuotaLimit.write(value.rateRead, into: &buf)
+        FfiConverterOptionTypeRateQuotaLimit.write(value.rateWrite, into: &buf)
+        FfiConverterOptionUInt32.write(value.rateReadBurst, into: &buf)
+        FfiConverterOptionUInt32.write(value.rateWriteBurst, into: &buf)
+        FfiConverterOptionSequenceString.write(value.allowedWritePaths, into: &buf)
+    }
+}
+
+public func FfiConverterTypeQuotaLimits_lift(_ buf: RustBuffer) throws -> QuotaLimits {
+    return try FfiConverterTypeQuotaLimits.lift(buf)
+}
+
+public func FfiConverterTypeQuotaLimits_lower(_ value: QuotaLimits) -> RustBuffer {
+    return FfiConverterTypeQuotaLimits.lower(value)
+}
+
 public struct StorageListOptions {
     public var reverse: Bool
     public var shallow: Bool
@@ -1555,8 +1777,8 @@ public func FfiConverterTypeGrantApprovalMode_lower(_ value: GrantApprovalMode) 
 extension GrantApprovalMode: Equatable, Hashable {}
 
 public enum PubkyCoreError {
-    case Transport(details: String)
-    case Server(status: UInt16, details: String)
+    case Transport(details: String, kind: TransportErrorKind)
+    case Server(status: UInt16, details: String, retryAfterSecs: UInt64?)
     case Validation(details: String)
     case DecodeJson(details: String)
     case Pkarr(details: String, retryable: Bool)
@@ -1579,11 +1801,13 @@ public struct FfiConverterTypePubkyCoreError: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         case 1: return try .Transport(
-                details: FfiConverterString.read(from: &buf)
+                details: FfiConverterString.read(from: &buf),
+                kind: FfiConverterTypeTransportErrorKind.read(from: &buf)
             )
         case 2: return try .Server(
                 status: FfiConverterUInt16.read(from: &buf),
-                details: FfiConverterString.read(from: &buf)
+                details: FfiConverterString.read(from: &buf),
+                retryAfterSecs: FfiConverterOptionUInt64.read(from: &buf)
             )
         case 3: return try .Validation(
                 details: FfiConverterString.read(from: &buf)
@@ -1621,14 +1845,16 @@ public struct FfiConverterTypePubkyCoreError: FfiConverterRustBuffer {
 
     public static func write(_ value: PubkyCoreError, into buf: inout [UInt8]) {
         switch value {
-        case let .Transport(details):
+        case let .Transport(details, kind):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(details, into: &buf)
+            FfiConverterTypeTransportErrorKind.write(kind, into: &buf)
 
-        case let .Server(status, details):
+        case let .Server(status, details, retryAfterSecs):
             writeInt(&buf, Int32(2))
             FfiConverterUInt16.write(status, into: &buf)
             FfiConverterString.write(details, into: &buf)
+            FfiConverterOptionUInt64.write(retryAfterSecs, into: &buf)
 
         case let .Validation(details):
             writeInt(&buf, Int32(3))
@@ -1675,6 +1901,168 @@ public struct FfiConverterTypePubkyCoreError: FfiConverterRustBuffer {
 extension PubkyCoreError: Equatable, Hashable {}
 
 extension PubkyCoreError: Error {}
+
+/// Note that we don't yet support `indirect` for enums.
+/// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+public enum RateQuotaLimit {
+    case unlimited
+    case rate(value: String)
+}
+
+public struct FfiConverterTypeRateQuotaLimit: FfiConverterRustBuffer {
+    typealias SwiftType = RateQuotaLimit
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RateQuotaLimit {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        case 1: return .unlimited
+
+        case 2: return try .rate(
+                value: FfiConverterString.read(from: &buf)
+            )
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RateQuotaLimit, into buf: inout [UInt8]) {
+        switch value {
+        case .unlimited:
+            writeInt(&buf, Int32(1))
+
+        case let .rate(value):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(value, into: &buf)
+        }
+    }
+}
+
+public func FfiConverterTypeRateQuotaLimit_lift(_ buf: RustBuffer) throws -> RateQuotaLimit {
+    return try FfiConverterTypeRateQuotaLimit.lift(buf)
+}
+
+public func FfiConverterTypeRateQuotaLimit_lower(_ value: RateQuotaLimit) -> RustBuffer {
+    return FfiConverterTypeRateQuotaLimit.lower(value)
+}
+
+extension RateQuotaLimit: Equatable, Hashable {}
+
+/// Note that we don't yet support `indirect` for enums.
+/// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+public enum StorageQuotaLimit {
+    case unlimited
+    case megabytes(value: UInt64)
+}
+
+public struct FfiConverterTypeStorageQuotaLimit: FfiConverterRustBuffer {
+    typealias SwiftType = StorageQuotaLimit
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StorageQuotaLimit {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        case 1: return .unlimited
+
+        case 2: return try .megabytes(
+                value: FfiConverterUInt64.read(from: &buf)
+            )
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: StorageQuotaLimit, into buf: inout [UInt8]) {
+        switch value {
+        case .unlimited:
+            writeInt(&buf, Int32(1))
+
+        case let .megabytes(value):
+            writeInt(&buf, Int32(2))
+            FfiConverterUInt64.write(value, into: &buf)
+        }
+    }
+}
+
+public func FfiConverterTypeStorageQuotaLimit_lift(_ buf: RustBuffer) throws -> StorageQuotaLimit {
+    return try FfiConverterTypeStorageQuotaLimit.lift(buf)
+}
+
+public func FfiConverterTypeStorageQuotaLimit_lower(_ value: StorageQuotaLimit) -> RustBuffer {
+    return FfiConverterTypeStorageQuotaLimit.lower(value)
+}
+
+extension StorageQuotaLimit: Equatable, Hashable {}
+
+/// Note that we don't yet support `indirect` for enums.
+/// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+public enum TransportErrorKind {
+    case timeout
+    case connection
+    case tlsVerification
+    case body
+    case decode
+    case invalidRequest
+    case other
+}
+
+public struct FfiConverterTypeTransportErrorKind: FfiConverterRustBuffer {
+    typealias SwiftType = TransportErrorKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransportErrorKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        case 1: return .timeout
+
+        case 2: return .connection
+
+        case 3: return .tlsVerification
+
+        case 4: return .body
+
+        case 5: return .decode
+
+        case 6: return .invalidRequest
+
+        case 7: return .other
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransportErrorKind, into buf: inout [UInt8]) {
+        switch value {
+        case .timeout:
+            writeInt(&buf, Int32(1))
+
+        case .connection:
+            writeInt(&buf, Int32(2))
+
+        case .tlsVerification:
+            writeInt(&buf, Int32(3))
+
+        case .body:
+            writeInt(&buf, Int32(4))
+
+        case .decode:
+            writeInt(&buf, Int32(5))
+
+        case .invalidRequest:
+            writeInt(&buf, Int32(6))
+
+        case .other:
+            writeInt(&buf, Int32(7))
+        }
+    }
+}
+
+public func FfiConverterTypeTransportErrorKind_lift(_ buf: RustBuffer) throws -> TransportErrorKind {
+    return try FfiConverterTypeTransportErrorKind.lift(buf)
+}
+
+public func FfiConverterTypeTransportErrorKind_lower(_ value: TransportErrorKind) -> RustBuffer {
+    return FfiConverterTypeTransportErrorKind.lower(value)
+}
+
+extension TransportErrorKind: Equatable, Hashable {}
 
 private extension NSLock {
     func withLock<T>(f: () throws -> T) rethrows -> T {
@@ -2012,6 +2400,27 @@ private struct FfiConverterOptionUInt16: FfiConverterRustBuffer {
     }
 }
 
+private struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
 private struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
     typealias SwiftType = UInt64?
 
@@ -2112,6 +2521,48 @@ private struct FfiConverterOptionTypeGrantApprovalMode: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeGrantApprovalMode.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+private struct FfiConverterOptionTypeRateQuotaLimit: FfiConverterRustBuffer {
+    typealias SwiftType = RateQuotaLimit?
+
+    static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRateQuotaLimit.write(value, into: &buf)
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRateQuotaLimit.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+private struct FfiConverterOptionTypeStorageQuotaLimit: FfiConverterRustBuffer {
+    typealias SwiftType = StorageQuotaLimit?
+
+    static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeStorageQuotaLimit.write(value, into: &buf)
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeStorageQuotaLimit.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2651,6 +3102,16 @@ public func saveGrantAuthFlow() throws -> GrantAuthFlowStateRecord {
     )
 }
 
+public func sessionAccount(sessionSecret: String) throws -> AccountInfo {
+    return try FfiConverterTypeAccountInfo.lift(
+        rustCallWithError(FfiConverterTypePubkyCoreError.lift) {
+            uniffi_pubkycore_fn_func_session_account(
+                FfiConverterString.lower(sessionSecret), $0
+            )
+        }
+    )
+}
+
 public func sessionDelete(pathOrAddress: String, sessionSecret: String) throws {
     try rustCallWithError(FfiConverterTypePubkyCoreError.lift) {
         uniffi_pubkycore_fn_func_session_delete(
@@ -3045,6 +3506,9 @@ private var initializationResult: InitializationResult {
         return InitializationResult.apiChecksumMismatch
     }
     if uniffi_pubkycore_checksum_func_save_grant_auth_flow() != 63609 {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if uniffi_pubkycore_checksum_func_session_account() != 19749 {
         return InitializationResult.apiChecksumMismatch
     }
     if uniffi_pubkycore_checksum_func_session_delete() != 42303 {

@@ -594,6 +594,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_save_grant_auth_flow() != 63609:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_session_account() != 19749:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_session_delete() != 42303:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_session_exists() != 49208:
@@ -948,6 +950,11 @@ _UniffiLib.uniffi_pubkycore_fn_func_save_grant_auth_flow.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_save_grant_auth_flow.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_session_account.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_session_account.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_session_delete.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1479,6 +1486,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_revoke_grant.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_save_grant_auth_flow.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_save_grant_auth_flow.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_session_account.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_session_account.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_session_delete.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_session_delete.restype = ctypes.c_uint16
@@ -1598,6 +1608,19 @@ class _UniffiConverterUInt16(_UniffiConverterPrimitiveInt):
     @staticmethod
     def write_unchecked(value, buf):
         buf.write_u16(value)
+
+class _UniffiConverterUInt32(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u32"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**32
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u32()
+
+    @staticmethod
+    def write_unchecked(value, buf):
+        buf.write_u32(value)
 
 class _UniffiConverterUInt64(_UniffiConverterPrimitiveInt):
     CLASS_NAME = "u64"
@@ -1821,6 +1844,85 @@ class _UniffiConverterTypePubkyStorageLock:
     @staticmethod
     def lower(value):
         return value._pointer
+
+
+class AccountInfo:
+    pubky: "str";created_at: "str";disabled: "bool";used_bytes: "int";quota: "AccountQuota";
+
+    @typing.no_type_check
+    def __init__(self, pubky: "str", created_at: "str", disabled: "bool", used_bytes: "int", quota: "AccountQuota"):
+        self.pubky = pubky
+        self.created_at = created_at
+        self.disabled = disabled
+        self.used_bytes = used_bytes
+        self.quota = quota
+
+    def __str__(self):
+        return "AccountInfo(pubky={}, created_at={}, disabled={}, used_bytes={}, quota={})".format(self.pubky, self.created_at, self.disabled, self.used_bytes, self.quota)
+
+    def __eq__(self, other):
+        if self.pubky != other.pubky:
+            return False
+        if self.created_at != other.created_at:
+            return False
+        if self.disabled != other.disabled:
+            return False
+        if self.used_bytes != other.used_bytes:
+            return False
+        if self.quota != other.quota:
+            return False
+        return True
+
+class _UniffiConverterTypeAccountInfo(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return AccountInfo(
+            pubky=_UniffiConverterString.read(buf),
+            created_at=_UniffiConverterString.read(buf),
+            disabled=_UniffiConverterBool.read(buf),
+            used_bytes=_UniffiConverterUInt64.read(buf),
+            quota=_UniffiConverterTypeAccountQuota.read(buf),
+        )
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiConverterString.write(value.pubky, buf)
+        _UniffiConverterString.write(value.created_at, buf)
+        _UniffiConverterBool.write(value.disabled, buf)
+        _UniffiConverterUInt64.write(value.used_bytes, buf)
+        _UniffiConverterTypeAccountQuota.write(value.quota, buf)
+
+
+class AccountQuota:
+    effective: "QuotaLimits";overrides: "QuotaLimits";
+
+    @typing.no_type_check
+    def __init__(self, effective: "QuotaLimits", overrides: "QuotaLimits"):
+        self.effective = effective
+        self.overrides = overrides
+
+    def __str__(self):
+        return "AccountQuota(effective={}, overrides={})".format(self.effective, self.overrides)
+
+    def __eq__(self, other):
+        if self.effective != other.effective:
+            return False
+        if self.overrides != other.overrides:
+            return False
+        return True
+
+class _UniffiConverterTypeAccountQuota(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return AccountQuota(
+            effective=_UniffiConverterTypeQuotaLimits.read(buf),
+            overrides=_UniffiConverterTypeQuotaLimits.read(buf),
+        )
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiConverterTypeQuotaLimits.write(value.effective, buf)
+        _UniffiConverterTypeQuotaLimits.write(value.overrides, buf)
 
 
 class Capability:
@@ -2199,6 +2301,58 @@ class _UniffiConverterTypePubkyStorageEvent(_UniffiConverterRustBuffer):
         _UniffiConverterOptionalString.write(value.content_hash, buf)
 
 
+class QuotaLimits:
+    storage_quota_mb: "typing.Optional[StorageQuotaLimit]";rate_read: "typing.Optional[RateQuotaLimit]";rate_write: "typing.Optional[RateQuotaLimit]";rate_read_burst: "typing.Optional[int]";rate_write_burst: "typing.Optional[int]";allowed_write_paths: "typing.Optional[typing.List[str]]";
+
+    @typing.no_type_check
+    def __init__(self, storage_quota_mb: "typing.Optional[StorageQuotaLimit]", rate_read: "typing.Optional[RateQuotaLimit]", rate_write: "typing.Optional[RateQuotaLimit]", rate_read_burst: "typing.Optional[int]", rate_write_burst: "typing.Optional[int]", allowed_write_paths: "typing.Optional[typing.List[str]]"):
+        self.storage_quota_mb = storage_quota_mb
+        self.rate_read = rate_read
+        self.rate_write = rate_write
+        self.rate_read_burst = rate_read_burst
+        self.rate_write_burst = rate_write_burst
+        self.allowed_write_paths = allowed_write_paths
+
+    def __str__(self):
+        return "QuotaLimits(storage_quota_mb={}, rate_read={}, rate_write={}, rate_read_burst={}, rate_write_burst={}, allowed_write_paths={})".format(self.storage_quota_mb, self.rate_read, self.rate_write, self.rate_read_burst, self.rate_write_burst, self.allowed_write_paths)
+
+    def __eq__(self, other):
+        if self.storage_quota_mb != other.storage_quota_mb:
+            return False
+        if self.rate_read != other.rate_read:
+            return False
+        if self.rate_write != other.rate_write:
+            return False
+        if self.rate_read_burst != other.rate_read_burst:
+            return False
+        if self.rate_write_burst != other.rate_write_burst:
+            return False
+        if self.allowed_write_paths != other.allowed_write_paths:
+            return False
+        return True
+
+class _UniffiConverterTypeQuotaLimits(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return QuotaLimits(
+            storage_quota_mb=_UniffiConverterOptionalTypeStorageQuotaLimit.read(buf),
+            rate_read=_UniffiConverterOptionalTypeRateQuotaLimit.read(buf),
+            rate_write=_UniffiConverterOptionalTypeRateQuotaLimit.read(buf),
+            rate_read_burst=_UniffiConverterOptionalUInt32.read(buf),
+            rate_write_burst=_UniffiConverterOptionalUInt32.read(buf),
+            allowed_write_paths=_UniffiConverterOptionalSequenceString.read(buf),
+        )
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiConverterOptionalTypeStorageQuotaLimit.write(value.storage_quota_mb, buf)
+        _UniffiConverterOptionalTypeRateQuotaLimit.write(value.rate_read, buf)
+        _UniffiConverterOptionalTypeRateQuotaLimit.write(value.rate_write, buf)
+        _UniffiConverterOptionalUInt32.write(value.rate_read_burst, buf)
+        _UniffiConverterOptionalUInt32.write(value.rate_write_burst, buf)
+        _UniffiConverterOptionalSequenceString.write(value.allowed_write_paths, buf)
+
+
 class StorageListOptions:
     reverse: "bool";shallow: "bool";limit: "typing.Optional[int]";cursor: "typing.Optional[str]";
 
@@ -2465,22 +2619,26 @@ _UniffiTempPubkyCoreError = PubkyCoreError
 
 class PubkyCoreError:  # type: ignore
     class Transport(_UniffiTempPubkyCoreError):
-        def __init__(self, details):
+        def __init__(self, details, kind):
             super().__init__(", ".join([
                 "details={!r}".format(details),
+                "kind={!r}".format(kind),
             ]))
             self.details = details
+            self.kind = kind
         def __repr__(self):
             return "PubkyCoreError.Transport({})".format(str(self))
     _UniffiTempPubkyCoreError.Transport = Transport # type: ignore
     class Server(_UniffiTempPubkyCoreError):
-        def __init__(self, status, details):
+        def __init__(self, status, details, retry_after_secs):
             super().__init__(", ".join([
                 "status={!r}".format(status),
                 "details={!r}".format(details),
+                "retry_after_secs={!r}".format(retry_after_secs),
             ]))
             self.status = status
             self.details = details
+            self.retry_after_secs = retry_after_secs
         def __repr__(self):
             return "PubkyCoreError.Server({})".format(str(self))
     _UniffiTempPubkyCoreError.Server = Server # type: ignore
@@ -2583,11 +2741,13 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
         if variant == 1:
             return PubkyCoreError.Transport(
                 details=_UniffiConverterString.read(buf),
+                kind=_UniffiConverterTypeTransportErrorKind.read(buf),
             )
         if variant == 2:
             return PubkyCoreError.Server(
                 status=_UniffiConverterUInt16.read(buf),
                 details=_UniffiConverterString.read(buf),
+                retry_after_secs=_UniffiConverterOptionalUInt64.read(buf),
             )
         if variant == 3:
             return PubkyCoreError.Validation(
@@ -2635,10 +2795,12 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
         if isinstance(value, PubkyCoreError.Transport):
             buf.write_i32(1)
             _UniffiConverterString.write(value.details, buf)
+            _UniffiConverterTypeTransportErrorKind.write(value.kind, buf)
         if isinstance(value, PubkyCoreError.Server):
             buf.write_i32(2)
             _UniffiConverterUInt16.write(value.status, buf)
             _UniffiConverterString.write(value.details, buf)
+            _UniffiConverterOptionalUInt64.write(value.retry_after_secs, buf)
         if isinstance(value, PubkyCoreError.Validation):
             buf.write_i32(3)
             _UniffiConverterString.write(value.details, buf)
@@ -2669,6 +2831,227 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
             buf.write_i32(11)
             _UniffiConverterUInt64.write(value.limit, buf)
             _UniffiConverterString.write(value.details, buf)
+
+
+
+
+
+class RateQuotaLimit:
+    def __init__(self):
+        raise RuntimeError("RateQuotaLimit cannot be instantiated directly")
+
+    # Each enum variant is a nested class of the enum itself.
+    class UNLIMITED:
+        
+
+        @typing.no_type_check
+        def __init__(self,):
+            
+            pass
+            
+
+        def __str__(self):
+            return "RateQuotaLimit.UNLIMITED()".format()
+
+        def __eq__(self, other):
+            if not other.is_unlimited():
+                return False
+            return True
+    class RATE:
+        value: "str";
+
+        @typing.no_type_check
+        def __init__(self,value: "str"):
+            
+            self.value = value
+            
+
+        def __str__(self):
+            return "RateQuotaLimit.RATE(value={})".format(self.value)
+
+        def __eq__(self, other):
+            if not other.is_rate():
+                return False
+            if self.value != other.value:
+                return False
+            return True
+    
+
+    # For each variant, we have an `is_NAME` method for easily checking
+    # whether an instance is that variant.
+    def is_unlimited(self) -> bool:
+        return isinstance(self, RateQuotaLimit.UNLIMITED)
+    def is_rate(self) -> bool:
+        return isinstance(self, RateQuotaLimit.RATE)
+    
+
+# Now, a little trick - we make each nested variant class be a subclass of the main
+# enum class, so that method calls and instance checks etc will work intuitively.
+# We might be able to do this a little more neatly with a metaclass, but this'll do.
+RateQuotaLimit.UNLIMITED = type("RateQuotaLimit.UNLIMITED", (RateQuotaLimit.UNLIMITED, RateQuotaLimit,), {})  # type: ignore
+RateQuotaLimit.RATE = type("RateQuotaLimit.RATE", (RateQuotaLimit.RATE, RateQuotaLimit,), {})  # type: ignore
+
+
+
+
+class _UniffiConverterTypeRateQuotaLimit(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return RateQuotaLimit.UNLIMITED(
+            )
+        if variant == 2:
+            return RateQuotaLimit.RATE(
+                _UniffiConverterString.read(buf),
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    def write(value, buf):
+        if value.is_unlimited():
+            buf.write_i32(1)
+        if value.is_rate():
+            buf.write_i32(2)
+            _UniffiConverterString.write(value.value, buf)
+
+
+
+
+
+
+
+class StorageQuotaLimit:
+    def __init__(self):
+        raise RuntimeError("StorageQuotaLimit cannot be instantiated directly")
+
+    # Each enum variant is a nested class of the enum itself.
+    class UNLIMITED:
+        
+
+        @typing.no_type_check
+        def __init__(self,):
+            
+            pass
+            
+
+        def __str__(self):
+            return "StorageQuotaLimit.UNLIMITED()".format()
+
+        def __eq__(self, other):
+            if not other.is_unlimited():
+                return False
+            return True
+    class MEGABYTES:
+        value: "int";
+
+        @typing.no_type_check
+        def __init__(self,value: "int"):
+            
+            self.value = value
+            
+
+        def __str__(self):
+            return "StorageQuotaLimit.MEGABYTES(value={})".format(self.value)
+
+        def __eq__(self, other):
+            if not other.is_megabytes():
+                return False
+            if self.value != other.value:
+                return False
+            return True
+    
+
+    # For each variant, we have an `is_NAME` method for easily checking
+    # whether an instance is that variant.
+    def is_unlimited(self) -> bool:
+        return isinstance(self, StorageQuotaLimit.UNLIMITED)
+    def is_megabytes(self) -> bool:
+        return isinstance(self, StorageQuotaLimit.MEGABYTES)
+    
+
+# Now, a little trick - we make each nested variant class be a subclass of the main
+# enum class, so that method calls and instance checks etc will work intuitively.
+# We might be able to do this a little more neatly with a metaclass, but this'll do.
+StorageQuotaLimit.UNLIMITED = type("StorageQuotaLimit.UNLIMITED", (StorageQuotaLimit.UNLIMITED, StorageQuotaLimit,), {})  # type: ignore
+StorageQuotaLimit.MEGABYTES = type("StorageQuotaLimit.MEGABYTES", (StorageQuotaLimit.MEGABYTES, StorageQuotaLimit,), {})  # type: ignore
+
+
+
+
+class _UniffiConverterTypeStorageQuotaLimit(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return StorageQuotaLimit.UNLIMITED(
+            )
+        if variant == 2:
+            return StorageQuotaLimit.MEGABYTES(
+                _UniffiConverterUInt64.read(buf),
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    def write(value, buf):
+        if value.is_unlimited():
+            buf.write_i32(1)
+        if value.is_megabytes():
+            buf.write_i32(2)
+            _UniffiConverterUInt64.write(value.value, buf)
+
+
+
+
+
+
+
+class TransportErrorKind(enum.Enum):
+    TIMEOUT = 1
+    CONNECTION = 2
+    TLS_VERIFICATION = 3
+    BODY = 4
+    DECODE = 5
+    INVALID_REQUEST = 6
+    OTHER = 7
+    
+
+
+class _UniffiConverterTypeTransportErrorKind(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return TransportErrorKind.TIMEOUT
+        if variant == 2:
+            return TransportErrorKind.CONNECTION
+        if variant == 3:
+            return TransportErrorKind.TLS_VERIFICATION
+        if variant == 4:
+            return TransportErrorKind.BODY
+        if variant == 5:
+            return TransportErrorKind.DECODE
+        if variant == 6:
+            return TransportErrorKind.INVALID_REQUEST
+        if variant == 7:
+            return TransportErrorKind.OTHER
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    def write(value, buf):
+        if value == TransportErrorKind.TIMEOUT:
+            buf.write_i32(1)
+        if value == TransportErrorKind.CONNECTION:
+            buf.write_i32(2)
+        if value == TransportErrorKind.TLS_VERIFICATION:
+            buf.write_i32(3)
+        if value == TransportErrorKind.BODY:
+            buf.write_i32(4)
+        if value == TransportErrorKind.DECODE:
+            buf.write_i32(5)
+        if value == TransportErrorKind.INVALID_REQUEST:
+            buf.write_i32(6)
+        if value == TransportErrorKind.OTHER:
+            buf.write_i32(7)
+
+
 
 
 
@@ -2965,6 +3348,28 @@ class _UniffiConverterOptionalUInt16(_UniffiConverterRustBuffer):
 
 
 
+class _UniffiConverterOptionalUInt32(_UniffiConverterRustBuffer):
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiConverterUInt32.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiConverterUInt32.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+
+
 class _UniffiConverterOptionalUInt64(_UniffiConverterRustBuffer):
     @classmethod
     def write(cls, value, buf):
@@ -3070,6 +3475,50 @@ class _UniffiConverterOptionalTypeGrantApprovalMode(_UniffiConverterRustBuffer):
             return None
         elif flag == 1:
             return _UniffiConverterTypeGrantApprovalMode.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+
+
+class _UniffiConverterOptionalTypeRateQuotaLimit(_UniffiConverterRustBuffer):
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiConverterTypeRateQuotaLimit.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiConverterTypeRateQuotaLimit.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+
+
+class _UniffiConverterOptionalTypeStorageQuotaLimit(_UniffiConverterRustBuffer):
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiConverterTypeStorageQuotaLimit.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiConverterTypeStorageQuotaLimit.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
@@ -3451,6 +3900,12 @@ def save_grant_auth_flow() -> "GrantAuthFlowStateRecord":
     return _UniffiConverterTypeGrantAuthFlowStateRecord.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_save_grant_auth_flow,))
 
 
+def session_account(session_secret: "str") -> "AccountInfo":
+    
+    return _UniffiConverterTypeAccountInfo.lift(_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_session_account,
+        _UniffiConverterString.lower(session_secret)))
+
+
 def session_delete(path_or_address: "str",session_secret: "str"):
     
     
@@ -3637,6 +4092,11 @@ __all__ = [
     "InternalError",
     "GrantApprovalMode",
     "PubkyCoreError",
+    "RateQuotaLimit",
+    "StorageQuotaLimit",
+    "TransportErrorKind",
+    "AccountInfo",
+    "AccountQuota",
     "Capability",
     "CustomGrantProof",
     "EventStreamConfig",
@@ -3645,6 +4105,7 @@ __all__ = [
     "GrantAuthFlowStateRecord",
     "PubkyClientConfig",
     "PubkyStorageEvent",
+    "QuotaLimits",
     "StorageListOptions",
     "StorageListPage",
     "StorageLockInfo",
@@ -3695,6 +4156,7 @@ __all__ = [
     "revalidate_session",
     "revoke_grant",
     "save_grant_auth_flow",
+    "session_account",
     "session_delete",
     "session_exists",
     "session_get_bytes",
