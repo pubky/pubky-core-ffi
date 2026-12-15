@@ -2883,9 +2883,9 @@ class GrantApprovalMode(enum.Enum):
     Grant approval payload format requested by an app.
     """
 
-    BARE_GRANT = 0
+    BARE_GRANT = 1
     
-    SIGNED_APPROVAL_V1 = 1
+    SIGNED_APPROVAL_V1 = 2
     
 
 
@@ -3431,20 +3431,20 @@ class TransportErrorKind(enum.Enum):
     How a request failed before an HTTP status arrived.
     """
 
-    TIMEOUT = 0
+    TIMEOUT = 1
     """
     A deadline expired, including while reading the response body.
     """
 
     
-    CONNECTION = 1
+    CONNECTION = 2
     """
     The connection could not be established, including a TLS handshake that
     failed for a reason other than [`Self::TlsVerification`].
     """
 
     
-    TLS_VERIFICATION = 2
+    TLS_VERIFICATION = 3
     """
     The server certificate was rejected. For a pkarr host, its key is not in
     the HTTPS records the client holds, which a stale cache after a key
@@ -3452,25 +3452,25 @@ class TransportErrorKind(enum.Enum):
     """
 
     
-    BODY = 3
+    BODY = 4
     """
     Sending the request body failed.
     """
 
     
-    DECODE = 4
+    DECODE = 5
     """
     The response could not be decoded, including incomplete HTTP framing.
     """
 
     
-    INVALID_REQUEST = 5
+    INVALID_REQUEST = 6
     """
     The request could not be built from its arguments.
     """
 
     
-    OTHER = 6
+    OTHER = 7
     """
     The transport gave no more specific cause.
     """

@@ -164,6 +164,10 @@ python3 ./scripts/patch_python_record_init.py "$PACKAGE_DIR/pubkycore.py"
 # rejected argument cannot leave a native reference behind.
 python3 ./scripts/patch_python_object_calls.py "$PACKAGE_DIR/pubkycore.py"
 
+# Keep enum values numbered from 1, as bindings before UniFFI 0.29 did, so
+# saved values still map to the same members.
+python3 ./scripts/patch_python_enum_values.py "$PACKAGE_DIR/pubkycore.py"
+
 # Format after patching, so the patches see the generated layout. The patches
 # also accept output that uniffi-bindgen already formatted with yapf.
 if command -v yapf >/dev/null 2>&1; then

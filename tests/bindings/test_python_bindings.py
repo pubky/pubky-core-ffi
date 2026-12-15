@@ -142,5 +142,31 @@ class RecordTest(unittest.TestCase):
         self.assertNotEqual(limits.rate_read, 1)
 
 
+class EnumValueTest(unittest.TestCase):
+    """Values match bindings before UniFFI 0.29, which callers may have saved."""
+
+    def test_grant_approval_mode_values(self):
+        self.assertEqual(pc.GrantApprovalMode.BARE_GRANT.value, 1)
+        self.assertEqual(pc.GrantApprovalMode.SIGNED_APPROVAL_V1.value, 2)
+        self.assertIs(pc.GrantApprovalMode(1), pc.GrantApprovalMode.BARE_GRANT)
+
+    def test_values_do_not_change_what_reaches_rust(self):
+        for enum, converter in (
+                (pc.GrantApprovalMode, pc._UniffiConverterTypeGrantApprovalMode),
+                (pc.TransportErrorKind, pc._UniffiConverterTypeTransportErrorKind)):
+            for position, member in enumerate(enum, start=1):
+                self.assertEqual(member.value, position)
+                with pc._UniffiRustBuffer.alloc_with_builder() as builder:
+                    converter.write(member, builder)
+                    buffer = builder.finalize()
+                with buffer.consume_with_stream() as stream:
+                    self.assertEqual(stream.read_i32(), position)
+                with pc._UniffiRustBuffer.alloc_with_builder() as builder:
+                    converter.write(member, builder)
+                    buffer = builder.finalize()
+                with buffer.consume_with_stream() as stream:
+                    self.assertIs(converter.read(stream), member)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

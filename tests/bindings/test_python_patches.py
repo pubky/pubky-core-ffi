@@ -22,6 +22,7 @@ def load(name):
 
 record_init = load("patch_python_record_init")
 object_calls = load("patch_python_object_calls")
+enum_values = load("patch_python_enum_values")
 
 RAW_INIT = '''class Pair:
     def __init__(self, *, first: "str", second: "int"):
@@ -121,6 +122,62 @@ class ObjectCallPatchTest(unittest.TestCase):
             " self._uniffi_clone_pointer())\n")
         with self.assertRaises(SystemExit):
             object_calls.patch(source)
+
+
+RAW_ENUM = '''class Mode(enum.Enum):
+    """
+    A mode.
+    """
+
+    FIRST = 0
+    """
+    The first.
+    """
+
+    SECOND = 1
+    
+
+
+class _UniffiConverterTypeMode(_UniffiConverterRustBuffer):
+    pass
+'''
+YAPF_ENUM = '''class Mode(enum.Enum):
+    """
+    A mode.
+    """
+
+    FIRST = 0
+    """
+    The first.
+    """
+
+    SECOND = 1
+
+
+class _UniffiConverterTypeMode(_UniffiConverterRustBuffer):
+    FIRST = 0
+'''
+
+
+class EnumValuePatchTest(unittest.TestCase):
+    def check(self, source):
+        patched, shifted, already = enum_values.patch(source)
+        self.assertEqual((shifted, already), (1, 0))
+        self.assertIn("    FIRST = 1\n", patched)
+        self.assertIn("    SECOND = 2\n", patched)
+        # Members of other classes are left alone.
+        self.assertEqual(patched.count(" = 0\n"), source.count(" = 0\n") - 1)
+        self.assertEqual(enum_values.patch(patched), (patched, 0, 1))
+
+    def test_raw_enum(self):
+        self.check(RAW_ENUM)
+
+    def test_yapf_formatted_enum(self):
+        self.check(YAPF_ENUM)
+
+    def test_unexpected_values_are_refused(self):
+        with self.assertRaises(SystemExit):
+            enum_values.patch(RAW_ENUM.replace("SECOND = 1", "SECOND = 5"))
 
 
 if __name__ == "__main__":
