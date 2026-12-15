@@ -1,10 +1,10 @@
-use crate::storage::SessionLease;
 use crate::{
-    get_pubky_http_client, EventStreamConfig, PubkyCoreError, PubkyStorageEvent, TOKIO_RUNTIME,
+    get_pubky_client, get_pubky_http_client, EventStreamConfig, PubkyCoreError, PubkyStorageEvent,
+    TOKIO_RUNTIME,
 };
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use once_cell::sync::Lazy;
-use pubky::{Event, EventCursor, EventStreamBuilder, PublicKey};
+use pubky::{EventCursor, EventStreamBuilder, PublicKey};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,65 +83,50 @@ pub fn start_event_stream(
         if config.reverse {
             builder = builder.reverse();
         }
-        // A private stream keeps its Grant's session shared with overlapping
-        // calls until it stops, so their restores don't replace its bearer.
-        let lease = config.session_secret.as_deref().map(SessionLease::acquire);
-        if let Some(lease) = &lease {
-            builder = builder.session(&lease.session().await?);
+        if let Some(secret) = config.session_secret {
+            let session = get_pubky_client().restore_session(&secret).await?;
+            builder = builder.session(&session);
         }
 
-        let stream = builder.subscribe().await?;
-        Ok(spawn_stream_task(stream, listener.into(), lease))
-    })
-}
-
-/// Deliver `stream` to `listener` on a registered task and return its ID.
-/// The task owns `lease` and releases it when the stream ends, fails or is
-/// stopped.
-fn spawn_stream_task<S>(
-    mut stream: S,
-    listener: Arc<dyn PubkyEventStreamListener>,
-    lease: Option<SessionLease>,
-) -> String
-where
-    S: Stream<Item = pubky::Result<Event>> + Send + Unpin + 'static,
-{
-    let id = format!(
-        "event-stream-{}",
-        EVENT_STREAM_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    let task_id = id.clone();
-    let (start_tx, start_rx) = tokio::sync::oneshot::channel();
-    let task = TOKIO_RUNTIME.spawn(async move {
-        let _lease = lease;
-        if start_rx.await.is_err() {
-            return;
-        }
-        while let Some(result) = stream.next().await {
-            match result {
-                Ok(event) => listener.on_event(PubkyStorageEvent {
-                    event_type: event.event_type.as_str().to_string(),
-                    resource: event.resource.to_pubky_url(),
-                    cursor: event.cursor.id(),
-                    content_hash: event
-                        .event_type
-                        .content_hash()
-                        .map(|hash| hash.to_hex().to_string()),
-                }),
-                Err(error) => {
-                    listener.on_error(error.into());
-                    EVENT_STREAM_TASKS.lock().unwrap().remove(&task_id);
-                    return;
+        let mut stream = builder.subscribe().await?;
+        let listener: Arc<dyn PubkyEventStreamListener> = listener.into();
+        let id = format!(
+            "event-stream-{}",
+            EVENT_STREAM_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let task_id = id.clone();
+        let task_listener = listener.clone();
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let task = TOKIO_RUNTIME.spawn(async move {
+            if start_rx.await.is_err() {
+                return;
+            }
+            while let Some(result) = stream.next().await {
+                match result {
+                    Ok(event) => task_listener.on_event(PubkyStorageEvent {
+                        event_type: event.event_type.as_str().to_string(),
+                        resource: event.resource.to_pubky_url(),
+                        cursor: event.cursor.id(),
+                        content_hash: event
+                            .event_type
+                            .content_hash()
+                            .map(|hash| hash.to_hex().to_string()),
+                    }),
+                    Err(error) => {
+                        task_listener.on_error(error.into());
+                        EVENT_STREAM_TASKS.lock().unwrap().remove(&task_id);
+                        return;
+                    }
                 }
             }
-        }
-        listener.on_complete();
-        EVENT_STREAM_TASKS.lock().unwrap().remove(&task_id);
-    });
+            task_listener.on_complete();
+            EVENT_STREAM_TASKS.lock().unwrap().remove(&task_id);
+        });
 
-    EVENT_STREAM_TASKS.lock().unwrap().insert(id.clone(), task);
-    let _ = start_tx.send(());
-    id
+        EVENT_STREAM_TASKS.lock().unwrap().insert(id.clone(), task);
+        let _ = start_tx.send(());
+        Ok(id)
+    })
 }
 
 #[uniffi::export]
@@ -163,51 +148,4 @@ pub fn stop_all_event_streams() -> u64 {
         task.abort();
     }
     count
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::{is_shared, tests::client};
-    use pubky::Pubky;
-    use std::time::{Duration, Instant};
-
-    struct Quiet;
-    impl PubkyEventStreamListener for Quiet {
-        fn on_event(&self, _: PubkyStorageEvent) {}
-        fn on_error(&self, _: PubkyCoreError) {}
-        fn on_complete(&self) {}
-    }
-
-    fn released_soon(client: &Arc<Pubky>, secret: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while is_shared(client, secret) {
-            if Instant::now() > deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        true
-    }
-
-    #[test]
-    fn a_stream_shares_its_session_until_stopped() {
-        let (client, secret) = (client(), "pubky-grant-credential-v1:stream-stop-test");
-        let lease = SessionLease::acquire_with(client.clone(), secret);
-        let stream = futures_util::stream::pending::<pubky::Result<Event>>();
-        let id = spawn_stream_task(stream, Arc::new(Quiet), Some(lease));
-        assert!(is_shared(&client, secret));
-        assert!(stop_event_stream(id));
-        assert!(released_soon(&client, secret));
-    }
-
-    #[test]
-    fn a_stream_releases_its_session_when_it_ends() {
-        let (client, secret) = (client(), "pubky-grant-credential-v1:stream-end-test");
-        let lease = SessionLease::acquire_with(client.clone(), secret);
-        let stream = futures_util::stream::empty::<pubky::Result<Event>>();
-        let id = spawn_stream_task(stream, Arc::new(Quiet), Some(lease));
-        assert!(released_soon(&client, secret));
-        assert!(!stop_event_stream(id));
-    }
 }

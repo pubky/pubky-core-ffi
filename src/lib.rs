@@ -21,7 +21,6 @@ pub use events::*;
 pub use grant_features::*;
 pub use keypair::*;
 pub use locks::*;
-use storage::SessionLease;
 pub use storage::*;
 pub use types::*;
 pub use utils::*;
@@ -676,11 +675,9 @@ pub fn sign_in_grant(secret_key: String, client_id: String) -> Vec<String> {
 pub fn sign_out(session_secret: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        // A fresh session, as an open lock or stream may hold an expired bearer
-        // that older homeservers accept without revoking the Grant.
-        let lease = SessionLease::acquire_fresh(&session_secret);
+        let pubky_client = get_pubky_client();
 
-        let session = match lease.session().await {
+        let session = match pubky_client.restore_session(&session_secret).await {
             Ok(session) => session,
             Err(error) => {
                 return create_response_vector(true, format!("Failed to import session: {}", error))
@@ -700,8 +697,7 @@ pub fn sign_out(session_secret: String) -> Vec<String> {
 #[uniffi::export]
 pub fn list_grants(session_secret: String) -> Result<String, PubkyCoreError> {
     TOKIO_RUNTIME.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
-        let session = lease.session().await?;
+        let session = get_pubky_client().restore_session(&session_secret).await?;
         let grants = GrantManager::new(&session).list().await?;
         Ok(serde_json::to_string(&grants)?)
     })
@@ -716,8 +712,8 @@ pub fn revoke_grant(session_secret: String, grant_id: String) -> Vec<String> {
 
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
-        let session = match lease.session().await {
+        let pubky_client = get_pubky_client();
+        let session = match pubky_client.restore_session(&session_secret).await {
             Ok(session) => session,
             Err(error) => {
                 return create_response_vector(true, format!("Failed to import session: {}", error))
@@ -737,8 +733,8 @@ pub fn revoke_grant(session_secret: String, grant_id: String) -> Vec<String> {
 pub fn revalidate_session(session_secret: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
-        let session = match lease.session().await {
+        let pubky_client = get_pubky_client();
+        let session = match pubky_client.restore_session(&session_secret).await {
             Ok(session) => session,
             Err(error) => {
                 return create_response_vector(true, format!("Failed to import session: {}", error))
@@ -1279,8 +1275,8 @@ pub fn put_with_session(url: String, content: String, session_secret: String) ->
     let runtime = TOKIO_RUNTIME.clone();
     let content_bytes = content.into_bytes();
     runtime.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
-        let session = match lease.session().await {
+        let pubky_client = get_pubky_client();
+        let session = match pubky_client.restore_session(&session_secret).await {
             Ok(s) => s,
             Err(e) => {
                 return create_response_vector(true, format!("Failed to import session: {}", e))
@@ -1305,8 +1301,8 @@ pub fn put_with_session(url: String, content: String, session_secret: String) ->
 pub fn delete_with_session(url: String, session_secret: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
-        let session = match lease.session().await {
+        let pubky_client = get_pubky_client();
+        let session = match pubky_client.restore_session(&session_secret).await {
             Ok(s) => s,
             Err(e) => {
                 return create_response_vector(true, format!("Failed to import session: {}", e))

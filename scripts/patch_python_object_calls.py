@@ -5,7 +5,7 @@ UniFFI 0.29 passes `self._uniffi_clone_pointer()` as the first argument of
 each object method call, so the handle is cloned before the other arguments
 are lowered. If lowering raises, or ctypes rejects an argument, Rust never
 receives the clone and nothing frees it. For a storage lock that leftover
-reference keeps the lock and its session lease alive.
+reference keeps the native lock object alive.
 
 The patch routes these calls through `_UniffiClonedHandleCall`, which clones
 the handle after the arguments are lowered and frees the clone if ctypes

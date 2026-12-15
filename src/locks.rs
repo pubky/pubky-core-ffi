@@ -1,4 +1,4 @@
-use crate::storage::{session_path, SessionLease};
+use crate::storage::{restore_session, session_path};
 use crate::{PubkyCoreError, StorageLockInfo, TOKIO_RUNTIME};
 use pubky::{SessionStorage, StorageLock};
 use std::sync::{Arc, Mutex};
@@ -8,9 +8,6 @@ use std::time::Duration;
 pub struct PubkyStorageLock {
     storage: SessionStorage,
     lock: Mutex<Option<StorageLock>>,
-    /// Shares the lock's session with overlapping calls on the same Grant until
-    /// the lock is released or this object is dropped.
-    lease: Mutex<Option<SessionLease>>,
 }
 
 impl PubkyStorageLock {
@@ -71,7 +68,6 @@ impl PubkyStorageLock {
             let lock = self.current_lock()?;
             self.storage.unlock(&lock).await?;
             *self.lock.lock().unwrap() = None;
-            self.lease.lock().unwrap().take();
             Ok(())
         })
     }
@@ -84,8 +80,7 @@ pub fn session_lock(
     timeout_seconds: u64,
 ) -> Result<Arc<PubkyStorageLock>, PubkyCoreError> {
     TOKIO_RUNTIME.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
-        let session = lease.session().await?;
+        let session = restore_session(&session_secret).await?;
         let path = session_path(&session, &path_or_address)?;
         let storage = session.storage();
         let lock = storage
@@ -94,7 +89,6 @@ pub fn session_lock(
         Ok(Arc::new(PubkyStorageLock {
             storage,
             lock: Mutex::new(Some(lock)),
-            lease: Mutex::new(Some(lease)),
         }))
     })
 }

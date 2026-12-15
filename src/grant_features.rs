@@ -1,4 +1,4 @@
-use crate::storage::{SessionLease, GRANT_SECRET_PREFIX};
+use crate::storage::restore_session;
 use crate::{
     get_pubky_client, get_pubky_http_client, AccountInfo, Capability, CustomGrantProof,
     PubkyCoreError, VerifiedCustomGrantProof, TOKIO_RUNTIME,
@@ -6,6 +6,11 @@ use crate::{
 use pubky::custom_pop::{verify_custom_grant_pop, CustomPop};
 use pubky::{FeatureSupport, GrantCredential, PubkySession, PublicKey, StoragePath};
 use std::time::Duration;
+
+/// Prefix shared by every exported Grant session secret. The SDK routes secrets
+/// with this prefix to Grant restore and all others to cookie restore
+/// (`GrantCredential::is_secret_token`, which is crate-private).
+const GRANT_SECRET_PREFIX: &str = "pubky-grant-credential-";
 
 fn validation_error(details: impl ToString) -> PubkyCoreError {
     PubkyCoreError::Validation {
@@ -134,8 +139,7 @@ pub fn derive_grant_encryption_key(
 /// The session needs read permission on the root scope (`/:r`, `/:rw`, ...);
 /// the homeserver answers path-scoped sessions with `403`. Cookie sessions fail
 /// with `Validation` before any network request, because the homeserver only
-/// serves this to Grant sessions. Calls overlapping with other operations on the
-/// same Grant share one restored session.
+/// serves this to Grant sessions.
 #[uniffi::export]
 pub fn session_account(session_secret: String) -> Result<AccountInfo, PubkyCoreError> {
     if !session_secret.starts_with(GRANT_SECRET_PREFIX) {
@@ -144,8 +148,7 @@ pub fn session_account(session_secret: String) -> Result<AccountInfo, PubkyCoreE
         ));
     }
     TOKIO_RUNTIME.block_on(async {
-        let lease = SessionLease::acquire(&session_secret);
-        let session = lease.session().await?;
+        let session = restore_session(&session_secret).await?;
         let grant = session.as_grant().ok_or_else(|| {
             validation_error("Account info requires a Grant session, not a cookie session")
         })?;

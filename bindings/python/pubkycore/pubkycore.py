@@ -565,7 +565,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_save_grant_auth_flow() != 20366:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_session_account() != 65338:
+    if lib.uniffi_pubkycore_checksum_func_session_account() != 52125:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_session_delete() != 57714:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -4607,8 +4607,7 @@ def session_account(session_secret: "str") -> "AccountInfo":
     The session needs read permission on the root scope (`/:r`, `/:rw`, ...);
     the homeserver answers path-scoped sessions with `403`. Cookie sessions fail
     with `Validation` before any network request, because the homeserver only
-    serves this to Grant sessions. Calls overlapping with other operations on the
-    same Grant share one restored session.
+    serves this to Grant sessions.
     """
 
     _UniffiConverterString.check_lower(session_secret)
