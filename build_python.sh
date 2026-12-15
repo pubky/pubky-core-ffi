@@ -168,6 +168,10 @@ python3 ./scripts/patch_python_object_calls.py "$PACKAGE_DIR/pubkycore.py"
 # saved values still map to the same members.
 python3 ./scripts/patch_python_enum_values.py "$PACKAGE_DIR/pubkycore.py"
 
+# Fail at import if the library's function signatures differ from the
+# wrapper's, as bindings before UniFFI 0.29 did.
+python3 ./scripts/patch_python_api_checksums.py "$PACKAGE_DIR/pubkycore.py"
+
 # Format after patching, so the patches see the generated layout. The patches
 # also accept output that uniffi-bindgen already formatted with yapf.
 if command -v yapf >/dev/null 2>&1; then

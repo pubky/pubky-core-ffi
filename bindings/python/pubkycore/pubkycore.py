@@ -1703,7 +1703,7 @@ _UniffiLib.ffi_pubkycore_uniffi_contract_version.argtypes = (
 _UniffiLib.ffi_pubkycore_uniffi_contract_version.restype = ctypes.c_uint32
 
 _uniffi_check_contract_api_version(_UniffiLib)
-# _uniffi_check_api_checksums(_UniffiLib)
+_uniffi_check_api_checksums(_UniffiLib)
 
 # Public interface members begin here.
 # Magic number for the Rust proxy to call using the same mechanism as every other method,

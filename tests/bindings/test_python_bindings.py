@@ -142,6 +142,26 @@ class RecordTest(unittest.TestCase):
         self.assertNotEqual(limits.rate_read, 1)
 
 
+class ApiChecksumTest(unittest.TestCase):
+    def test_import_checks_signatures_against_the_shipped_library(self):
+        # The module imported above, so the shipped library's checksums matched.
+        with open(pc.__file__, encoding="utf-8") as handle:
+            self.assertIn("\n_uniffi_check_api_checksums(_UniffiLib)\n", handle.read())
+        pc._uniffi_check_api_checksums(LIB)
+
+    def test_a_changed_signature_fails(self):
+        class ChangedSignature:
+            def __getattr__(self, name):
+                return getattr(LIB, name)
+
+            @staticmethod
+            def uniffi_pubkycore_checksum_func_session_lock():
+                return LIB.uniffi_pubkycore_checksum_func_session_lock() ^ 1
+
+        with self.assertRaisesRegex(pc.InternalError, "API checksum mismatch"):
+            pc._uniffi_check_api_checksums(ChangedSignature())
+
+
 class EnumValueTest(unittest.TestCase):
     """Values match bindings before UniFFI 0.29, which callers may have saved."""
 

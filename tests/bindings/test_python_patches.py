@@ -23,6 +23,7 @@ def load(name):
 record_init = load("patch_python_record_init")
 object_calls = load("patch_python_object_calls")
 enum_values = load("patch_python_enum_values")
+api_checksums = load("patch_python_api_checksums")
 
 RAW_INIT = '''class Pair:
     def __init__(self, *, first: "str", second: "int"):
@@ -178,6 +179,37 @@ class EnumValuePatchTest(unittest.TestCase):
     def test_unexpected_values_are_refused(self):
         with self.assertRaises(SystemExit):
             enum_values.patch(RAW_ENUM.replace("SECOND = 1", "SECOND = 5"))
+
+
+class ApiChecksumPatchTest(unittest.TestCase):
+    SOURCE = ("import ctypes\n\ndef _uniffi_check_api_checksums(lib):\n    pass\n\n"
+              "_uniffi_check_contract_api_version(_UniffiLib)\n"
+              "# _uniffi_check_api_checksums(_UniffiLib)\n\n")
+
+    def run_patch(self, source):
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "pubkycore.py")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(source)
+            argv, sys.argv = sys.argv, ["patch", path]
+            try:
+                api_checksums.main()
+            finally:
+                sys.argv = argv
+            with open(path, encoding="utf-8") as handle:
+                return handle.read()
+
+    def test_enables_the_check_once(self):
+        patched = self.run_patch(self.SOURCE)
+        self.assertIn("\n_uniffi_check_api_checksums(_UniffiLib)\n", patched)
+        self.assertNotIn("# _uniffi_check_api_checksums", patched)
+        self.assertEqual(self.run_patch(patched), patched)
+
+    def test_missing_check_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.run_patch("x = 1\n")
 
 
 if __name__ == "__main__":
