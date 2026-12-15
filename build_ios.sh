@@ -53,6 +53,11 @@ cargo run --bin uniffi-bindgen generate \
     --out-dir ./bindings/ios \
     || { echo "Failed to generate Swift bindings"; exit 1; }
 
+# Fail to compile when C or Objective-C code mixes this header with UniFFI 0.25
+# headers, which share its guard but use a smaller RustBuffer. Runs before the
+# header is copied into the XCFramework.
+python3 ./scripts/patch_swift_header.py bindings/ios/pubkycoreFFI.h
+
 # Handle modulemap file
 echo "Handling modulemap file..."
 if [ -f bindings/ios/pubkycoreFFI.modulemap ]; then

@@ -1,10 +1,16 @@
+use crate::storage::restore_session;
 use crate::{
-    get_pubky_client, get_pubky_http_client, Capability, CustomGrantProof, PubkyCoreError,
-    VerifiedCustomGrantProof, TOKIO_RUNTIME,
+    get_pubky_client, get_pubky_http_client, AccountInfo, Capability, CustomGrantProof,
+    PubkyCoreError, VerifiedCustomGrantProof, TOKIO_RUNTIME,
 };
 use pubky::custom_pop::{verify_custom_grant_pop, CustomPop};
 use pubky::{FeatureSupport, GrantCredential, PubkySession, PublicKey, StoragePath};
 use std::time::Duration;
+
+/// Prefix shared by every exported Grant session secret. The SDK routes secrets
+/// with this prefix to Grant restore and all others to cookie restore
+/// (`GrantCredential::is_secret_token`, which is crate-private).
+const GRANT_SECRET_PREFIX: &str = "pubky-grant-credential-";
 
 fn validation_error(details: impl ToString) -> PubkyCoreError {
     PubkyCoreError::Validation {
@@ -127,6 +133,29 @@ pub fn derive_grant_encryption_key(
     Ok(Some(key.to_vec()))
 }
 
+/// Fetch the account behind a Grant session: storage used, whether it is
+/// disabled, and the quota that applies.
+///
+/// The session needs read permission on the root scope (`/:r`, `/:rw`, ...);
+/// the homeserver answers path-scoped sessions with `403`. Cookie sessions fail
+/// with `Validation` before any network request, because the homeserver only
+/// serves this to Grant sessions.
+#[uniffi::export]
+pub fn session_account(session_secret: String) -> Result<AccountInfo, PubkyCoreError> {
+    if !session_secret.starts_with(GRANT_SECRET_PREFIX) {
+        return Err(validation_error(
+            "Account info requires a Grant session, not a cookie session",
+        ));
+    }
+    TOKIO_RUNTIME.block_on(async {
+        let session = restore_session(&session_secret).await?;
+        let grant = session.as_grant().ok_or_else(|| {
+            validation_error("Account info requires a Grant session, not a cookie session")
+        })?;
+        Ok(grant.account().await?.into())
+    })
+}
+
 /// Return the confidential signed approval embedded in a V2 Grant credential.
 #[uniffi::export]
 pub fn grant_signed_approval(session_secret: String) -> Result<Option<String>, PubkyCoreError> {
@@ -137,6 +166,22 @@ pub fn grant_signed_approval(session_secret: String) -> Result<Option<String>, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_grant_account_secrets_before_network_work() {
+        // A cookie session secret is `<pubky>:<cookie>`; neither input below
+        // reaches the network.
+        for secret in [
+            "o1gg96ewuojmopcjbz8895478wdtxtzzuxnfjjz8o8e77csa1ngo:c29tZS1jb29raWU",
+            "not-a-session-secret",
+        ] {
+            let error = session_account(secret.into()).expect_err("non-Grant secret must fail");
+            assert!(
+                matches!(error, PubkyCoreError::Validation { ref details } if details.contains("cookie")),
+                "{error:?}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_non_json_custom_proof_data_before_using_credentials() {
