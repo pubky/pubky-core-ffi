@@ -114,4 +114,8 @@ fi
 
 mv "$GENERATED_KOTLIN" "$BASE_DIR/pubkycore.kt"
 
+# Throw for a closed object when it is lowered, as bindings before UniFFI 0.29
+# did, instead of handing Rust a freed pointer.
+python3 ./scripts/patch_kotlin_object_lower.py "$BASE_DIR/pubkycore.kt"
+
 echo "Android build process completed successfully!"

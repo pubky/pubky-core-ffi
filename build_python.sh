@@ -82,14 +82,6 @@ cargo run --bin uniffi-bindgen generate \
     --language python \
     --out-dir "$PACKAGE_DIR"
 
-# Format Python code if yapf is available
-if command -v yapf >/dev/null 2>&1; then
-    echo "Formatting Python code with yapf..."
-    yapf -i "$PACKAGE_DIR"/*.py
-else
-    echo "Note: yapf not found. Skipping Python code formatting."
-fi
-
 # Create __init__.py
 touch "$PACKAGE_DIR/__init__.py"
 
@@ -116,7 +108,7 @@ setup(
         "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
     ],
-    python_requires=">=3.6",
+    python_requires=">=3.8",
 )
 EOL
 
@@ -159,6 +151,35 @@ case "$(uname)" in
         cp "./target/release/pubkycore.dll" "$PACKAGE_DIR/"
         ;;
 esac
+
+# Let account and quota values compare with None and other types instead of
+# raising. Runs once the package is complete, so a failure leaves it usable.
+python3 ./scripts/patch_python_eq.py "$PACKAGE_DIR/pubkycore.py"
+
+# Accept record fields positionally as well as by keyword, as bindings before
+# UniFFI 0.29 did.
+python3 ./scripts/patch_python_record_init.py "$PACKAGE_DIR/pubkycore.py"
+
+# Clone an object's handle only after its method arguments are lowered, so a
+# rejected argument cannot leave a native reference behind.
+python3 ./scripts/patch_python_object_calls.py "$PACKAGE_DIR/pubkycore.py"
+
+# Keep enum values numbered from 1, as bindings before UniFFI 0.29 did, so
+# saved values still map to the same members.
+python3 ./scripts/patch_python_enum_values.py "$PACKAGE_DIR/pubkycore.py"
+
+# Fail at import if the library's function signatures differ from the
+# wrapper's, as bindings before UniFFI 0.29 did.
+python3 ./scripts/patch_python_api_checksums.py "$PACKAGE_DIR/pubkycore.py"
+
+# Format after patching, so the patches see the generated layout. The patches
+# also accept output that uniffi-bindgen already formatted with yapf.
+if command -v yapf >/dev/null 2>&1; then
+    echo "Formatting Python code with yapf..."
+    yapf -i "$PACKAGE_DIR"/*.py
+else
+    echo "Note: yapf not found. Skipping Python code formatting."
+fi
 
 echo "Python build process completed successfully!"
 echo "To install the package, cd into $BASE_DIR and run: pip install ."
