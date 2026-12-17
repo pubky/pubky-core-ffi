@@ -1,0 +1,13 @@
+# Appended to the root manifest's dev-dependencies in a disposable test crate.
+[dev-dependencies.pubky-testnet]
+version = "=0.20.0"
+
+[dev-dependencies.tokio-postgres]
+version = "0.7"
+
+[dev-dependencies.tokio-util]
+version = "0.7"
+features = ["io"]
+
+[dev-dependencies.tempfile]
+version = "3"

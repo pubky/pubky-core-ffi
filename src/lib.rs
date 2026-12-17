@@ -61,6 +61,12 @@ struct NetworkState {
 
 impl NetworkClient {
     fn new() -> Self {
+        #[cfg(test)]
+        let http = TEST_HTTP
+            .get()
+            .cloned()
+            .unwrap_or_else(|| PubkyHttpClient::new().unwrap());
+        #[cfg(not(test))]
         let http = PubkyHttpClient::new().unwrap();
         Self {
             state: Mutex::new(NetworkState {
@@ -130,6 +136,10 @@ impl NetworkClient {
         self.state.lock().unwrap().http.clone()
     }
 }
+
+// Inject an ephemeral client before the first binding call in isolated tests.
+#[cfg(test)]
+static TEST_HTTP: std::sync::OnceLock<PubkyHttpClient> = std::sync::OnceLock::new();
 
 static NETWORK_CLIENT: Lazy<NetworkClient> = Lazy::new(NetworkClient::new);
 
