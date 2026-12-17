@@ -4,21 +4,42 @@
 
 ## Decision for maintainers
 
-Start with the lifetime of a login and its pending approval in the bindings. Keep the existing SDK session alive across operations and make cancellation specific to the attempt. Decide how downstream Rust code can use that same session before choosing a public API. Discuss file retries separately with the SDK team. No protocol change is established by these tests.
+Review the [Loopky fork at e3f6831](https://github.com/jvsena42/pubky-core-ffi-fork/tree/e3f6831ab5741ef22b665a2d339dc94fe90c530a/src) with its maintainers before writing new code. Its session cache, sign-in flow IDs and bounded reader each passed focused tests. The main integration question is whether one live SDK session can serve the typed storage API, the older functions and downstream Rust consumers. A mixed write, read and delete still caused **three credential exchanges** in the fork.
 
-## Results
+## Shared Linux comparison
 
-**37 checks ran, 32 passed and 5 failed.** The run included 29 mobile scenarios and eight existing error and cursor checks. The four binding failures cover session reuse and active cancellation. The fifth concerns SDK behaviour with a streamed request body after credential rotation.
+**Upstream passed 34 of 41 checks. Loopky passed 36 of the same 41.** The original 37 checks had five failures upstream. Four new shared checks cover two older storage paths and two error cases. Both new error checks passed on both sides. The two new storage checks passed only on the fork.
 
-| Failing check | What failed |
-|---|---|
-| [ffi_serial_reuses_grant](mobile/sessions.rs) | Three exchanges for three operations, with at most one expected. |
-| [ffi_parallel_reuses_grant](mobile/sessions.rs) | Four exchanges for four concurrent writes, with at most one expected. |
-| [ffi_and_rust_consumer_share_refresh](mobile/sessions.rs) | Two exchanges where the app expected to reuse an already authenticated session. |
-| [ffi_cancel_active_wait](mobile/auth_cases.rs) | An approval received after cancellation still returned a session. |
-| [sdk_stream_after_rotation](mobile/transfers.rs) | The SDK could not automatically recover a streamed upload at any of the four sizes tested. |
+The [session tests](mobile/sessions.rs) count credential exchanges by observing committed inserts on a disposable homeserver. Each row starts fresh. Counts can vary when operations overlap. Every concurrent write in this comparison was read back successfully.
 
-The suite calls the Rust functions exported through UniFFI. A pass in a Rust control means the building blocks work. A capability missing from the Swift and Kotlin interfaces stays marked missing even when its SDK control passes. The failing checks express desired mobile behaviour. They are opt-in and return a nonzero exit code so a regression stays visible.
+| Shared scenario | Upstream | Loopky |
+|---|---|---|
+| Two text writes and a delete through `*_with_session` | 3 exchanges | 1 exchange |
+| Four concurrent `put_with_session` calls | 5 exchanges | 1 exchange |
+| Typed `session_*` PUT, GET and DELETE | 3 exchanges | 3 exchanges |
+| Four concurrent `session_put_bytes` calls | 5 exchanges | 4 exchanges |
+| Typed FFI write with an existing Rust consumer and private readback | 2 exchanges | 2 exchanges |
+| Cancel an active single-slot wait | Late approval returned a session | Same |
+| SDK file upload after rotation | No automatic recovery | Same |
+| Automatic refresh following revocation on the testnet | `CredentialRefresh(401)` | Same |
+| Synthetic refresh 404 and file 404 | Distinct typed errors | Same |
+
+The opt-in runner exits nonzero for the unmet expectations. These checks call Rust entry points exported through UniFFI. The comparison covers behaviour with an injected testnet client. The fork's platform TLS setup, default resolver policy and packaged binaries are outside this run.
+
+## Six additional Loopky checks
+
+[Five passed and one failed](loopky/cases.rs). These results are separate from the shared count.
+
+- **Failed** — A cached binary write, a typed read and a cached delete cost three exchanges. All three operations completed. The fork's [typed storage path](https://github.com/jvsena42/pubky-core-ffi-fork/blob/e3f6831ab5741ef22b665a2d339dc94fe90c530a/src/storage.rs) still calls restore directly.
+- **Passed** — Four simultaneous cached binary writes used one exchange. A second burst after independent rotation needed one refresh. All eight objects matched.
+- **Passed** — Cancelling an active wait by ID stopped it. A timed-out second flow stayed pending and subsequently returned one approval. Save and restore by ID remain open.
+- **Passed** — A process-wide 1,024-byte cap accepted exactly 1,024 bytes and rejected 1,025 on public and authenticated reads. Per-call limits and a file destination remain open.
+- **Passed** — The fork marked a synthetic refresh 404 as a session rejection and kept an ordinary file 404 separate.
+- **Passed** — With normal discovery, a second session observed the grant disappear after revocation and an independent restore was refused. The observer also caught a simulated success reply with no state change. The lookup failure in [Loopky #676](https://github.com/jvsena42/loopky/issues/676) remains **unverified**. The negative control checks the observer only.
+
+## Original upstream measurements
+
+The following details come from the [first 37-check run](https://github.com/pubky/pubky-core-ffi/blob/bffaebf8727631293210cc6b52ae73a86236bd08/tests/native/mobile-results.md). The five original unmet expectations were serial reuse, concurrent reuse, sharing with a Rust consumer, cancelling an active wait and recovering a stream after rotation.
 
 | Area | Observed behaviour | Recommended owner |
 |---|---|---|
@@ -44,6 +65,17 @@ bash tests/native/mobile-testnet.sh --trace-discovery
 bash tests/native/mobile-testnet.sh ffi_cancel_active_wait ffi_parallel_reuses_grant
 bash tests/native/mobile-testnet.sh --clippy
 ```
+
+To compare the fork, pass a local checkout containing commit `e3f6831ab5741ef22b665a2d339dc94fe90c530a`. The [adapter](loopky/compare.sh) exports that revision into a temporary directory, injects the same testnet client and adds a read-only check for a waiting flow. It starts with the mobile lockfile, resolves the fork's extra dependencies in the temporary copy and uses the resulting lock for the build. Both runs used Pubky 0.20.0 and UniFFI 0.29.5. Neither checkout is modified.
+
+```sh
+bash tests/native/loopky/compare.sh /path/to/pubky-core-ffi-fork --trace-discovery
+bash tests/native/loopky/compare.sh /path/to/pubky-core-ffi-fork loopky::
+```
+
+The full fork command includes all six fork-specific cases. The focused run is useful to isolate them. The original full comparison ran five of these cases. We then reran the group with the mixed-path test and the independent revocation observer.
+
+On macOS, run [the separate dylib check](macos-load.sh) with `bash tests/native/macos-load.sh`. It loads both a rustc-stripped library and one built with stripping disabled followed by Apple `strip -x` in separate processes. See [rust-lang/rust#157750](https://github.com/rust-lang/rust/issues/157750). The script exits 77 on Linux. No macOS result was available for this report.
 
 The [runner](mobile-testnet.sh) builds a temporary copy of the current binding sources with the [mobile tests](mobile/mod.rs). It appends test dependencies using an isolated lockfile because the testnet needs time 0.3.55 while the shipping crate locks 0.3.47. The only binding source change injects the ephemeral client under cfg(test). No production manifest or lockfile change is required.
 
