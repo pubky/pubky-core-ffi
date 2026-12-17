@@ -9,6 +9,7 @@
 
 use crate::{create_response_vector, get_keypair_from_secret_key, get_pubky_client};
 use bytes::Bytes;
+use once_cell::sync::Lazy;
 use pubky::pkarr::dns::rdata::{RData, A, AAAA, MX, TXT};
 use pubky::pkarr::dns::{Name, ResourceRecord, CLASS};
 use pubky::pkarr::errors::{PublishError, ResolveError, SignedPacketBuildError};
@@ -16,8 +17,10 @@ use pubky::pkarr::{ResolvePolicy, SignedPacket, Timestamp};
 use pubky::{Keypair, Pubky, PublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
+use tokio::sync::OwnedMutexGuard;
 
 /// Prefix of the homeserver record names that only the homeserver flow manages.
 const RESERVED_PREFIX: &str = "_pubky";
@@ -437,6 +440,29 @@ fn most_recent(packets: impl IntoIterator<Item = Option<SignedPacket>>) -> Optio
 // Network
 // ---------------------------------------------------------------------------
 
+/// One lock per key, shared by everything in this library that rewrites a key's
+/// packet.
+static PACKET_WRITE_LOCKS: Lazy<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(Default::default);
+
+/// Waits for the key's turn to rewrite its packet. Hold the guard from before
+/// the packet is read until it is published.
+///
+/// A write reads the packet, changes it and publishes all of it. Two writes
+/// that overlap both start from the same packet, and the later publish drops
+/// what the earlier one changed. pkarr leaves this ordering to its callers.
+/// Writers outside this library (another device, the SDK's own background
+/// publish) do not take this lock.
+pub(crate) async fn lock_packet_writes(public_key: &PublicKey) -> OwnedMutexGuard<()> {
+    let lock = PACKET_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(public_key.z32())
+        .or_default()
+        .clone();
+    lock.lock_owned().await
+}
+
 /// Resolves the most recent packet from the network and the local cache, also
 /// considering a packet the app stored. A network failure is an error unless
 /// the network reported that no packet exists: writing on top of a packet we
@@ -545,6 +571,14 @@ async fn resolve_dns_records_inner(
 * is refused. If a newer packet appears while publishing, the edit is
 * re-applied on top of it.
 *
+* Each edit rewrites the key's whole signed packet. Writes made through this
+* library for the same key run one at a time. Other writers are not
+* coordinated: the same key on another device or in another app, and the
+* SDK's own background homeserver publish after sign-in. If one of them
+* writes at about the same time, the later write wins and the other's changes
+* are lost without an error. Calling `resolve_dns_records` right before an
+* edit and editing a key from one place at a time makes this less likely.
+*
 * @returns `[error, json]` with the same JSON as `resolve_dns_records` for the
 * published packet. Errors start with a `PKDNS_*` code.
 **/
@@ -575,19 +609,30 @@ async fn edit_dns_records_inner(
     let public_key = keypair.public_key();
     let changes: DnsRecordChanges = serde_json::from_str(&changes_json)
         .map_err(|e| error(error_codes::INVALID_INPUT, format!("changes: {e}")))?;
-    let mut known = parse_optional_known(&public_key, known_packet)?;
+    let known = parse_optional_known(&public_key, known_packet)?;
     let client = get_pubky_client();
+    edit_records_with(client.client().pkarr(), &keypair, &changes, known).await
+}
+
+async fn edit_records_with(
+    pkarr: &pubky::pkarr::Client,
+    keypair: &Keypair,
+    changes: &DnsRecordChanges,
+    mut known: Option<SignedPacket>,
+) -> Result<serde_json::Value, String> {
+    let public_key = keypair.public_key();
+    let _turn = lock_packet_writes(&public_key).await;
 
     for _ in 0..MAX_EDIT_ATTEMPTS {
         // The stored packet only seeds the first attempt; retries re-read.
-        let base = resolve_latest(&public_key, known.take()).await?;
+        let base = resolve_latest_with(pkarr, &public_key, known.take()).await?;
         let packet = apply_record_changes(
-            &keypair,
+            keypair,
             base.as_ref(),
-            &changes,
+            changes,
             next_timestamp(base.as_ref()),
         )?;
-        match client.client().pkarr().publish(&packet).await {
+        match pkarr.publish(&packet).await {
             Ok(_) => return Ok(records_json(&public_key, Some(&packet))),
             // Someone published a newer packet meanwhile: re-read it and
             // re-apply this edit on top.
@@ -1015,11 +1060,7 @@ mod tests {
         (url, seen)
     }
 
-    fn republish_via(
-        relay: &str,
-        public_key: &PublicKey,
-        known: Option<SignedPacket>,
-    ) -> Result<serde_json::Value, String> {
+    fn relay_client(relay: &str) -> Pubky {
         let mut builder = pubky::PubkyHttpClient::builder();
         builder.pkarr(|pkarr| {
             pkarr
@@ -1027,7 +1068,15 @@ mod tests {
                 .relays(&[relay])
                 .expect("valid relay URL")
         });
-        let client = Pubky::with_client(builder.build().unwrap());
+        Pubky::with_client(builder.build().unwrap())
+    }
+
+    fn republish_via(
+        relay: &str,
+        public_key: &PublicKey,
+        known: Option<SignedPacket>,
+    ) -> Result<serde_json::Value, String> {
+        let client = relay_client(relay);
         crate::TOKIO_RUNTIME.block_on(republish_packet_with(
             client.client().pkarr(),
             public_key,
@@ -1061,5 +1110,48 @@ mod tests {
         assert_eq!(value["republished"], true);
         assert_eq!(value["signed_packet"], hex::encode(stored.as_bytes()));
         assert!(seen.lock().unwrap().contains(&"PUT".to_string()));
+    }
+
+    #[test]
+    fn overlapping_edits_to_one_key_all_survive() {
+        const EDITS: usize = 8;
+        let keypair = Keypair::random();
+        let public_key = keypair.public_key();
+        // The relay never has the packet, so each edit builds on what the
+        // client's cache holds: the packet of the edit before it.
+        let (relay, _) = stub_relay(404);
+        let client = relay_client(&relay);
+
+        let edits: Vec<_> = (0..EDITS)
+            .map(|i| {
+                let (client, keypair) = (client.clone(), keypair.clone());
+                crate::TOKIO_RUNTIME.spawn(async move {
+                    let changes = DnsRecordChanges {
+                        add: vec![record(&format!("edit{i}"), "TXT", "kept")],
+                        remove: vec![],
+                    };
+                    edit_records_with(client.client().pkarr(), &keypair, &changes, None).await
+                })
+            })
+            .collect();
+        for edit in edits {
+            crate::TOKIO_RUNTIME.block_on(edit).unwrap().unwrap();
+        }
+
+        let latest = crate::TOKIO_RUNTIME
+            .block_on(
+                client
+                    .client()
+                    .pkarr()
+                    .resolve(&public_key, ResolvePolicy::CacheOnly),
+            )
+            .unwrap();
+        let mut names: Vec<String> = listed(&keypair, &latest)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        names.sort();
+        let expected: Vec<String> = (0..EDITS).map(|i| format!("edit{i}")).collect();
+        assert_eq!(names, expected);
     }
 }

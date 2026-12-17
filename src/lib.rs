@@ -565,7 +565,9 @@ pub fn sign_up_grant(
             }
         };
 
-        // Signup publishes `_pubky`; never on top of a packet we could not read.
+        // Signup publishes `_pubky`: wait for other writes to this key, and
+        // never publish on top of a packet we could not read.
+        let turn = lock_packet_writes(&keypair.public_key()).await;
         if let Err(error) = require_readable_packet(&client, &keypair.public_key()).await {
             return create_response_vector(true, format!("signup failure: {}", error));
         }
@@ -574,10 +576,11 @@ pub fn sign_up_grant(
             Ok(client_id) => client_id,
             Err(error) => return create_response_vector(true, error),
         };
-        match signer
+        let signed_up = signer
             .signup(&homeserver_public_key, signup_token.as_deref())
-            .await
-        {
+            .await;
+        drop(turn);
+        match signed_up {
             Ok(()) => {
                 let session = match signer.signin(client_id).await {
                     Ok(session) => session,
@@ -642,6 +645,7 @@ async fn republish_homeserver_with(
     keypair: pubky::Keypair,
     homeserver: &PublicKey,
 ) -> Result<(), String> {
+    let _turn = lock_packet_writes(&keypair.public_key()).await;
     require_readable_packet(client, &keypair.public_key()).await?;
     client
         .signer(keypair)

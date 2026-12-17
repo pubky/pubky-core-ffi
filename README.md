@@ -67,6 +67,15 @@ coordinating a migration across those apps.
   without a secret key, so records do not expire. All three return the
   `[error, data]` vector, with `PKDNS_*` error codes. Unlike the legacy
   `publish`, they never drop the homeserver record.
+- **Writes to one key run one at a time, within this library only.** Each
+  edit rewrites the key's whole signed packet. `edit_dns_records`, signup and
+  `republish_homeserver` wait for each other per key, so they cannot drop each
+  other's changes. Other writers are not coordinated: the same key on another
+  device or in another app, and the SDK's own background homeserver publish
+  after sign-in. If one of them writes at about the same time, the later write
+  wins and the other's changes are lost without an error. Calling
+  `resolve_dns_records` right before an edit and editing a key from one place
+  at a time makes this less likely.
 - **Typed APIs use native errors.** Existing string-vector functions keep the
   `[error, data]` vector contract. The additive storage, event, lock, client
   configuration, blocking-signin, and advanced Grant-flow APIs return native

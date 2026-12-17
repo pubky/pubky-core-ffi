@@ -501,7 +501,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_edit_dns_records() != 43700:
+    if lib.uniffi_pubkycore_checksum_func_edit_dns_records() != 9577:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -4367,6 +4367,14 @@ def edit_dns_records(secret_key: "str",changes_json: "str",known_packet: "typing
     * packet, including `_pubky`, is kept. If the network cannot be read the edit
     * is refused. If a newer packet appears while publishing, the edit is
     * re-applied on top of it.
+    *
+    * Each edit rewrites the key's whole signed packet. Writes made through this
+    * library for the same key run one at a time. Other writers are not
+    * coordinated: the same key on another device or in another app, and the
+    * SDK's own background homeserver publish after sign-in. If one of them
+    * writes at about the same time, the later write wins and the other's changes
+    * are lost without an error. Calling `resolve_dns_records` right before an
+    * edit and editing a key from one place at a time makes this less likely.
     *
     * @returns `[error, json]` with the same JSON as `resolve_dns_records` for the
     * published packet. Errors start with a `PKDNS_*` code.

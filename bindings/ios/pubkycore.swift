@@ -3726,6 +3726,14 @@ public func deriveGrantEncryptionKey(sessionSecret: String, path: String)throws 
  * * is refused. If a newer packet appears while publishing, the edit is
  * * re-applied on top of it.
  * *
+ * * Each edit rewrites the key's whole signed packet. Writes made through this
+ * * library for the same key run one at a time. Other writers are not
+ * * coordinated: the same key on another device or in another app, and the
+ * * SDK's own background homeserver publish after sign-in. If one of them
+ * * writes at about the same time, the later write wins and the other's changes
+ * * are lost without an error. Calling `resolve_dns_records` right before an
+ * * edit and editing a key from one place at a time makes this less likely.
+ * *
  * * @returns `[error, json]` with the same JSON as `resolve_dns_records` for the
  * * published packet. Errors start with a `PKDNS_*` code.
  * *
@@ -4299,7 +4307,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_edit_dns_records() != 43700) {
+    if (uniffi_pubkycore_checksum_func_edit_dns_records() != 9577) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398) {
