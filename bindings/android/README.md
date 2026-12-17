@@ -1,0 +1,100 @@
+# Android integration
+
+An Android app needs six pieces from this repository and its dependencies. Take
+them from the same build.
+
+| Piece | Source |
+| --- | --- |
+| Native libraries | `bindings/android/jniLibs/<abi>/libpubkycore.so` |
+| Generated bindings | `bindings/android/pubkycore.kt` |
+| TLS initialization helper | `bindings/android/RustlsInit.kt` |
+| JNA | `net.java.dev.jna:jna:5.18.1@aar` or a compatible newer release |
+| Certificate verifier JVM component | `rustls:rustls-platform-verifier:0.1.1` AAR |
+| R8 / ProGuard rules | `bindings/android/consumer-rules.pro` |
+
+## Why the initialization is needed
+
+Some HTTPS connections made by the native library, such as pkarr relay lookups,
+verify certificates with Android's own verifier through
+[`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier).
+That crate calls `org.rustls.platformverifier.CertificateVerifier` through JNI and
+needs the application `Context` before the first handshake. Without
+`RustlsInit.ensure(context)` the first such handshake panics with
+`Expect rustls-platform-verifier to be initialized`. Without the AAR, or when R8
+removes its classes, it fails with
+`ClassNotFoundException: org.rustls.platformverifier.CertificateVerifier`. Both
+reach callers as transport errors that look like connectivity problems.
+
+## Setup
+
+1. Copy the contents of `bindings/android/jniLibs` to `app/src/main/jniLibs`.
+2. Copy `bindings/android/pubkycore.kt` and `bindings/android/RustlsInit.kt` into
+   your Kotlin sources. Both use the package `uniffi.pubkycore`.
+3. Add the verifier AAR. It is not published to Maven Central; it ships inside
+   the `rustls-platform-verifier-android` crate as a local Maven repository.
+   After `cargo fetch` in this repository, print its location with:
+
+   ```sh
+   cargo metadata --format-version 1 --filter-platform aarch64-linux-android \
+     | python3 -c 'import json,sys,os; m=json.load(sys.stdin); print(next(os.path.join(os.path.dirname(p["manifest_path"]), "maven") for p in m["packages"] if p["name"]=="rustls-platform-verifier-android"))'
+   ```
+
+   Point Gradle at that directory, or at a copy of it in your project, and add
+   the dependencies:
+
+   ```kotlin
+   // settings.gradle.kts
+   dependencyResolutionManagement {
+       repositories {
+           google()
+           mavenCentral()
+           maven {
+               url = uri("/path/to/rustls-platform-verifier-android-0.1.1/maven")
+               metadataSources { mavenPom(); artifact() }
+           }
+       }
+   }
+
+   // app/build.gradle.kts
+   dependencies {
+       implementation("net.java.dev.jna:jna:5.18.1@aar")
+       implementation("rustls:rustls-platform-verifier:0.1.1")
+   }
+   ```
+
+   The verifier version must match the `rustls-platform-verifier-android` entry
+   in this repository's `Cargo.lock`. The AAR declares `minSdk` 22.
+4. Add the R8 rules. In an app module:
+
+   ```kotlin
+   android {
+       buildTypes {
+           release {
+               isMinifyEnabled = true
+               proguardFiles(
+                   getDefaultProguardFile("proguard-android-optimize.txt"),
+                   "consumer-rules.pro", // a copy of bindings/android/consumer-rules.pro
+               )
+           }
+       }
+   }
+   ```
+
+   A library module that wraps these bindings adds the file with
+   `consumerProguardFiles("consumer-rules.pro")` instead, so apps that depend on
+   it receive the rules. Without them, R8 removes the verifier classes, which
+   only native code calls, and renames the JNA structures the bindings use.
+5. Call `RustlsInit.ensure` once before any other call into `uniffi.pubkycore`,
+   for example in your `Application`:
+
+   ```kotlin
+   class App : Application() {
+       override fun onCreate() {
+           super.onCreate()
+           RustlsInit.ensure(this)
+       }
+   }
+   ```
+
+   `ensure` loads `libpubkycore.so` and keeps only the application context. Later
+   calls return immediately.

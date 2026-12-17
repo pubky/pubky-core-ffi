@@ -1,19 +1,24 @@
 //! Android initialization for `rustls-platform-verifier`.
 //!
-//! pkarr's relay HTTP client (pulled in transitively, via reqwest 0.13's `rustls`
-//! feature) uses `rustls-platform-verifier`. On Android that crate must be handed the
-//! `JavaVM` + application `Context` once, before any TLS handshake, or the first
-//! verification panics with "Expect rustls-platform-verifier to be initialized".
+//! reqwest 0.13's `rustls` feature verifies certificates with `rustls-platform-verifier`
+//! for every client that is not given its own TLS configuration. Here that is pkarr's
+//! relay HTTP client and the client `get_signup_token` builds. On Android that crate must
+//! be handed the `JavaVM` + application `Context` once, before any TLS handshake, or the
+//! first verification panics with "Expect rustls-platform-verifier to be initialized".
 //! iOS/macOS use Security.framework and need no initialization, so this is Android-only.
 //!
-//! As of pubky 0.9.3 the SDK's own ICANN client no longer uses the platform verifier
-//! (pubky-core#456); pkarr's relay client still does, so this init remains required until
-//! pkarr#262 lands. Once it does, this file and the Android-only deps can be removed.
+//! The SDK's own ICANN client has not used the platform verifier since pubky 0.9.3
+//! (pubky-core#456). pkarr#262 was closed without a change: pkarr uses the platform
+//! verifier unless its consumer passes a client through `ClientBuilder::reqwest_client`,
+//! and neither pubky 0.20 nor this crate does. This init therefore remains required.
 //!
 //! The uniffi bindings load `libpubkycore.so` via JNA, so `JNI_OnLoad` never fires and
 //! we can't capture the `JavaVM` automatically. Instead we expose a plain JNI entrypoint
-//! that the Kotlin wrapper (`uniffi.pubkycore.RustlsInit`) binds via `external fun` after
-//! `System.loadLibrary("pubkycore")`, passing the application `Context`.
+//! that the shipped Kotlin wrapper (`bindings/android/RustlsInit.kt`, called as
+//! `RustlsInit.ensure(context)`) binds via `external fun` after
+//! `System.loadLibrary("pubkycore")`, passing the application `Context`. The verifier's
+//! JVM half (`org.rustls.platformverifier.CertificateVerifier`) ships separately in the
+//! `rustls:rustls-platform-verifier` AAR; see `bindings/android/README.md`.
 //!
 //! `init_with_env` is backed by a `OnceCell`, so this is idempotent and safe to call more
 //! than once.

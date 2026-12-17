@@ -32,9 +32,9 @@ bip39 = { version = "2.2.0", features = ["rand"] }
 # Android-only: pkarr's relay HTTP client (via reqwest 0.13's `rustls` feature) uses
 # rustls-platform-verifier, which must be handed the JVM + app Context once at startup
 # before any TLS handshake. We expose a JNI entrypoint (see src/rustls_init.rs) that the
-# Kotlin wrapper calls. Versions are pinned to match what pubky resolves so the
-# rustls-platform-verifier `GLOBAL` static is the same instance across the dep graph.
-# Still required until pkarr's relay client stops using the platform verifier (pkarr #262).
+# Kotlin wrapper (bindings/android/RustlsInit.kt) calls. Versions are pinned to match what
+# pubky resolves so the rustls-platform-verifier `GLOBAL` static is the same instance
+# across the dep graph. Required while any client uses the platform verifier.
 [target.'cfg(target_os = "android")'.dependencies]
 rustls-platform-verifier = "0.7.0"
 jni = "0.22.4"
