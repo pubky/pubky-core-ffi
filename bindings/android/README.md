@@ -14,7 +14,7 @@ them from the same build.
 
 ## Why the initialization is needed
 
-Some HTTPS connections made by the native library, such as pkarr relay lookups,
+Some HTTPS connections made by the native library, such as `get_signup_token`,
 verify certificates with Android's own verifier through
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier).
 That crate calls `org.rustls.platformverifier.CertificateVerifier` through JNI and
@@ -24,6 +24,26 @@ needs the application `Context` before the first handshake. Without
 removes its classes, it fails with
 `ClassNotFoundException: org.rustls.platformverifier.CertificateVerifier`. Both
 reach callers as transport errors that look like connectivity problems.
+
+## Certificate checks for pkarr relays
+
+On Android, and only for pkarr relay requests (resolving and publishing records
+through `https://pkarr.pubky.app`, `https://pkarr.pubky.org` or configured
+relays), the library does not use Android's verifier. Android rejects both
+default relays' Let's Encrypt certificates as `Revoked` because they list a CRL
+but no OCSP responder, so every relay request failed.
+
+Relay requests instead verify certificates against the Mozilla roots bundled in
+the library (`webpki-roots`). The chain, signatures, validity period and
+hostname are checked; revocation is not. pkarr also checks the signature of
+every record a relay returns, so a relay cannot forge records. This is the
+policy the Pubky SDK already uses for its ICANN HTTPS client.
+
+The tradeoff: a revoked but unexpired relay certificate is still accepted until
+it expires, and CA changes made in the device's trust store (user-added or
+removed roots) do not apply to relays. New roots arrive with a library update.
+Other connections, including the homeserver and `get_signup_token`, and the iOS
+and Python libraries keep their certificate checks.
 
 ## Setup
 

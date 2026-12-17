@@ -2039,6 +2039,7 @@ dependencies = [
  "pubky",
  "pubky-common",
  "reqwest",
+ "rustls",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -2047,6 +2048,7 @@ dependencies = [
  "tokio",
  "uniffi",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

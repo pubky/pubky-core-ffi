@@ -378,6 +378,12 @@ R8 snippets.
    without the AAR, HTTPS connections that use Android's certificate verifier
    fail.
 
+On Android, pkarr relay requests check certificates against roots bundled in the
+library, without revocation checks, because Android rejects the relays'
+certificates. See
+[Certificate checks for pkarr relays](bindings/android/README.md#certificate-checks-for-pkarr-relays)
+for the policy and its tradeoff.
+
 ### Basic Usage
 ```kotlin
 class PubkyManager(context: Context) {
