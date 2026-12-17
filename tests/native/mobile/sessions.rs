@@ -335,3 +335,124 @@ async fn sdk_rotation_soak() {
         "overlapping rotation surfaced a 401 to the caller"
     );
 }
+
+// Both implementations expose these legacy public-path calls. Measure the same
+// operations separately from session_put_bytes, whose restore path can differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_session_serial_reuses_grant() {
+    let lab = Lab::new().await;
+    let db = counter().await;
+    let path = "/pub/mobile/legacy";
+    let address = lab.address(path);
+    let saved = lab.secret.clone();
+    spawn_blocking(move || {
+        for value in ["first", "second"] {
+            assert_eq!(
+                put_with_session(address.clone(), value.into(), saved.clone())[0],
+                "false"
+            );
+        }
+        assert_eq!(delete_with_session(address, saved)[0], "false");
+    })
+    .await
+    .unwrap();
+    let exchanges = mints(&db).await;
+    println!("measure with_session PUT/PUT/DELETE exchanges={exchanges}");
+    assert!(!lab
+        .sdk
+        .public_storage()
+        .exists(lab.address(path))
+        .await
+        .unwrap());
+    assert!(exchanges <= 1, "at most one initial restore");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_session_parallel_reuses_grant() {
+    let lab = Lab::new().await;
+    let db = counter().await;
+    let barrier = Arc::new(std::sync::Barrier::new(N));
+    let tasks = (0..N)
+        .map(|i| {
+            let address = lab.address(&format!("/pub/mobile/text{i}"));
+            let saved = lab.secret.clone();
+            let barrier = barrier.clone();
+            spawn_blocking(move || {
+                barrier.wait();
+                put_with_session(address, i.to_string(), saved)[0] == "false"
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut ok = 0;
+    for task in tasks {
+        ok += usize::from(task.await.unwrap());
+    }
+    let exchanges = mints(&db).await;
+    println!("measure with_session parallel successes={ok}/{N} exchanges={exchanges}");
+    for i in 0..N {
+        let addr = lab.address(&format!("/pub/mobile/text{i}"));
+        assert_eq!(
+            lab.sdk
+                .public_storage()
+                .get(addr)
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            i.to_string()
+        );
+    }
+    assert_eq!(ok, N);
+    assert!(exchanges <= 1, "at most one initial restore");
+}
+
+// The existing rejection helper tolerates several auth failures. Pin exactly
+// what SDK 0.20 surfaces on the automatic refresh of a revoked grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_grant_surfaces_refresh_status() {
+    let lab = Lab::new().await;
+    let client = lab.net.sdk().unwrap();
+    let session = client.restore_session(&lab.secret).await.unwrap();
+    let storage = session.storage();
+    let path = "/priv/mobile/refresh";
+    storage.put(path, "fixture").await.unwrap();
+    assert!(lab.session.clone().signout().await.is_ok());
+    let Err(err) = storage.get(path).await else {
+        panic!("revocation must be enforced");
+    };
+    match PubkyCoreError::from(err) {
+        PubkyCoreError::CredentialRefresh {
+            status: Some(status),
+        } => {
+            println!("measure revoked credential refresh status={status}");
+            assert!(matches!(status, 401 | 403 | 404));
+        }
+        PubkyCoreError::Server { status, .. } => {
+            panic!("storage status {status} lost the refresh context")
+        }
+        _ => panic!("expected an explicit refresh rejection"),
+    }
+}
+
+#[test]
+fn refresh_404_is_distinct_from_missing_file() {
+    use pubky::{errors::RequestError, CredentialRefreshError, StatusCode};
+    let status = StatusCode::NOT_FOUND;
+    let refresh = pubky::Error::CredentialRefresh(CredentialRefreshError::Request {
+        status: Some(status),
+    });
+    let missing = pubky::Error::Request(RequestError::Server {
+        status,
+        message: "missing fixture".into(),
+        retry_after: None,
+    });
+    assert!(matches!(
+        PubkyCoreError::from(refresh),
+        PubkyCoreError::CredentialRefresh { status: Some(404) }
+    ));
+    assert!(matches!(
+        PubkyCoreError::from(missing),
+        PubkyCoreError::Server { status: 404, .. }
+    ));
+}
