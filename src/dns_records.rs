@@ -208,18 +208,31 @@ fn normalize_record(record: &DnsRecord) -> Result<DnsRecord, String> {
     })
 }
 
+/// The name of a packet record relative to `origin`, in lowercase. DNS names
+/// are case-insensitive and other writers may publish them in mixed case, so
+/// they are compared in the same lowercase form as normalised input.
+fn owner_name(rr: &ResourceRecord<'_>, origin: &str) -> Option<String> {
+    relative_name(&rr.name.to_string().to_ascii_lowercase(), origin)
+}
+
 /// Converts a packet record into the app's form. Returns `None` for records
 /// the app does not manage (the homeserver record and other record types).
+/// Names, CNAME targets and MX exchanges are lowercased like normalised input;
+/// TXT data keeps its case.
 fn record_from_resource(rr: &ResourceRecord<'_>, origin: &str) -> Option<DnsRecord> {
-    let name = relative_name(&rr.name.to_string(), origin)?;
+    let name = owner_name(rr, origin)?;
     if name.starts_with(RESERVED_PREFIX) {
         return None;
     }
     let (record_type, value, priority) = match &rr.rdata {
         RData::A(a) => ("A", Ipv4Addr::from(a.address).to_string(), None),
         RData::AAAA(aaaa) => ("AAAA", Ipv6Addr::from(aaaa.address).to_string(), None),
-        RData::CNAME(cname) => ("CNAME", cname.0.to_string(), None),
-        RData::MX(mx) => ("MX", mx.exchange.to_string(), Some(mx.preference)),
+        RData::CNAME(cname) => ("CNAME", cname.0.to_string().to_ascii_lowercase(), None),
+        RData::MX(mx) => (
+            "MX",
+            mx.exchange.to_string().to_ascii_lowercase(),
+            Some(mx.preference),
+        ),
         RData::TXT(txt) => ("TXT", String::try_from(txt.clone()).ok()?, None),
         _ => return None,
     };
@@ -327,7 +340,7 @@ pub fn apply_record_changes(
                     continue;
                 }
                 kept.push((existing.name.clone(), existing.record_type.clone()));
-            } else if let Some(name) = relative_name(&rr.name.to_string(), &origin) {
+            } else if let Some(name) = owner_name(rr, &origin) {
                 // Not managed here (e.g. `_pubky` HTTPS): kept as-is, and it
                 // still counts as "another record" for the CNAME rule.
                 kept.push((name, "OTHER".to_string()));
@@ -615,19 +628,34 @@ async fn republish_packet_inner(
     let public_key = parse_public_key(&public_key)?;
     let known = parse_optional_known(&public_key, known_packet)?;
     let client = get_pubky_client();
-    let pkarr = client.client().pkarr();
-    // Unlike an edit, a failed network read is fine here: re-announcing an
-    // existing signed packet can never replace a newer one.
-    let network = pkarr
-        .resolve(&public_key, ResolvePolicy::NetworkOnly)
-        .await
-        .ok();
+    republish_packet_with(client.client().pkarr(), &public_key, known).await
+}
+
+async fn republish_packet_with(
+    pkarr: &pubky::pkarr::Client,
+    public_key: &PublicKey,
+    known: Option<SignedPacket>,
+) -> Result<serde_json::Value, String> {
+    // Unlike an edit, a failed network read does not stop a republish of a
+    // cached or stored packet: re-announcing an existing signed packet can
+    // never replace a newer one.
+    let (network, lookup_error) = match pkarr.resolve(public_key, ResolvePolicy::NetworkOnly).await
+    {
+        Ok(packet) => (Some(packet), None),
+        Err(ResolveError::NotFound) => (None, None),
+        Err(e) => (None, Some(e)),
+    };
     let cached = pkarr
-        .resolve(&public_key, ResolvePolicy::CacheOnly)
+        .resolve(public_key, ResolvePolicy::CacheOnly)
         .await
         .ok();
     let Some(packet) = most_recent([network, cached, known]) else {
-        let mut value = records_json(&public_key, None);
+        // With nothing to fall back on, an unreadable network must not be
+        // reported as a key that has no packet.
+        if let Some(e) = lookup_error {
+            return Err(error(error_codes::RESOLVE_FAILED, e));
+        }
+        let mut value = records_json(public_key, None);
         value["republished"] = json!(false);
         return Ok(value);
     };
@@ -637,7 +665,7 @@ async fn republish_packet_inner(
         Err(PublishError::NotMostRecent) => false,
         Err(e) => return Err(error(error_codes::PUBLISH_FAILED, e)),
     };
-    let mut value = records_json(&public_key, Some(&packet));
+    let mut value = records_json(public_key, Some(&packet));
     value["republished"] = json!(republished);
     Ok(value)
 }
@@ -645,7 +673,9 @@ async fn republish_packet_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pubky::pkarr::dns::rdata::{HTTPS, SVCB};
+    use pubky::pkarr::dns::rdata::{CNAME, HTTPS, SVCB};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn record(name: &str, record_type: &str, value: &str) -> DnsRecord {
         DnsRecord {
@@ -819,5 +849,217 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert!(parse_known_packet(&keypair.public_key(), &hex::encode(tampered)).is_err());
+    }
+
+    // Other writers may publish names in any case. DNS names compare without
+    // case, so listed records must be removable and replaceable, and the
+    // CNAME rule must see them.
+    #[test]
+    fn mixed_case_records_match_normalised_edits() {
+        let keypair = Keypair::random();
+        let origin = keypair.public_key().z32();
+        let resource = |owner: String, rdata: RData<'static>| {
+            ResourceRecord::new(
+                Name::new_unchecked(&owner).into_owned(),
+                CLASS::IN,
+                300,
+                rdata,
+            )
+        };
+        let mut records = homeserver_packet(&keypair, &[])
+            .all_resource_records()
+            .map(|rr| rr.clone().into_owned())
+            .collect::<Vec<_>>();
+        records.extend([
+            resource(
+                format!("WWW.{origin}"),
+                RData::A(A {
+                    address: Ipv4Addr::new(192, 0, 2, 1).into(),
+                }),
+            ),
+            resource(
+                format!("Foo.{origin}"),
+                RData::TXT(TXT::try_from("Hello World").unwrap().into_owned()),
+            ),
+            resource(
+                origin.clone(),
+                RData::MX(MX {
+                    preference: 10,
+                    exchange: Name::new_unchecked("Mail.Example.com").into_owned(),
+                }),
+            ),
+            resource(
+                format!("Bar.{origin}"),
+                RData::CNAME(CNAME(
+                    Name::new_unchecked("Target.Example.com").into_owned(),
+                )),
+            ),
+        ]);
+        let signed = SignedPacket::new(&keypair, &records, Timestamp::now()).unwrap();
+        // As read back from a relay.
+        let base =
+            SignedPacket::from_relay_payload(&keypair.public_key(), &signed.to_relay_payload())
+                .unwrap();
+
+        let mut mx = record("@", "MX", "mail.example.com");
+        mx.priority = Some(10);
+        assert_eq!(
+            listed(&keypair, &base),
+            vec![
+                record("www", "A", "192.0.2.1"),
+                record("foo", "TXT", "Hello World"),
+                mx.clone(),
+                record("bar", "CNAME", "target.example.com"),
+            ]
+        );
+        let edit = |add: Vec<DnsRecord>, remove: Vec<DnsRecord>| {
+            apply_record_changes(
+                &keypair,
+                Some(&base),
+                &DnsRecordChanges { add, remove },
+                next_timestamp(Some(&base)),
+            )
+        };
+
+        // Removing records as listed, or as originally written, removes them
+        // and keeps everything else.
+        for (www, bar) in [("www", "bar"), ("WWW", "Bar")] {
+            let removed = edit(
+                vec![],
+                vec![
+                    record(www, "A", "192.0.2.1"),
+                    record(bar, "CNAME", "TARGET.example.com"),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                listed(&keypair, &removed),
+                vec![record("foo", "TXT", "Hello World"), mx.clone()]
+            );
+            assert!(has_homeserver(&keypair, &removed));
+        }
+
+        // A CNAME cannot join the mixed-case TXT owner.
+        for name in ["foo", "FOO"] {
+            assert!(edit(vec![record(name, "CNAME", "example.com")], vec![])
+                .unwrap_err()
+                .starts_with(error_codes::CNAME_CONFLICT));
+        }
+
+        // Re-adding the listed MX with a new TTL replaces it.
+        let mut longer = mx.clone();
+        longer.ttl = 600;
+        let updated = edit(vec![longer.clone()], vec![]).unwrap();
+        let mxs: Vec<_> = listed(&keypair, &updated)
+            .into_iter()
+            .filter(|r| r.record_type == "MX")
+            .collect();
+        assert_eq!(mxs, vec![longer]);
+        assert_eq!(listed(&keypair, &updated).len(), 4);
+        assert!(has_homeserver(&keypair, &updated));
+    }
+
+    /// Serves pkarr relay requests on localhost: every GET gets `get_status`
+    /// and every PUT gets 200. Returns the relay URL and the methods seen.
+    fn stub_relay(get_status: u16) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = crate::TOKIO_RUNTIME
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = seen.clone();
+        crate::TOKIO_RUNTIME.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the head, then as much body as Content-Length says.
+                let (head_end, body_len) = loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break (request.len(), 0);
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        break (end + 4, len);
+                    }
+                };
+                while request.len() < head_end + body_len {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let method = String::from_utf8_lossy(&request)
+                    .split(' ')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let status = if method == "PUT" { 200 } else { get_status };
+                log.lock().unwrap().push(method);
+                let response = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, seen)
+    }
+
+    fn republish_via(
+        relay: &str,
+        public_key: &PublicKey,
+        known: Option<SignedPacket>,
+    ) -> Result<serde_json::Value, String> {
+        let mut builder = pubky::PubkyHttpClient::builder();
+        builder.pkarr(|pkarr| {
+            pkarr
+                .no_default_network()
+                .relays(&[relay])
+                .expect("valid relay URL")
+        });
+        let client = Pubky::with_client(builder.build().unwrap());
+        crate::TOKIO_RUNTIME.block_on(republish_packet_with(
+            client.client().pkarr(),
+            public_key,
+            known,
+        ))
+    }
+
+    #[test]
+    fn republish_tells_a_missing_packet_from_an_unreadable_network() {
+        let keypair = Keypair::random();
+        let public_key = keypair.public_key();
+
+        // The network answers that the key has no packet.
+        let (missing, _) = stub_relay(404);
+        let value = republish_via(&missing, &public_key, None).unwrap();
+        assert_eq!(value["found"], false);
+        assert_eq!(value["republished"], false);
+
+        // The network cannot be read and there is nothing to fall back on.
+        let (failing, seen) = stub_relay(503);
+        let error = republish_via(&failing, &public_key, None).unwrap_err();
+        assert!(error.starts_with(error_codes::RESOLVE_FAILED), "{error}");
+        assert!(!seen.lock().unwrap().contains(&"PUT".to_string()));
+        let error = republish_via("http://127.0.0.1:9", &public_key, None).unwrap_err();
+        assert!(error.starts_with(error_codes::RESOLVE_FAILED), "{error}");
+
+        // A stored packet is still republished while the network cannot be read.
+        let stored = homeserver_packet(&keypair, &[record("@", "A", "192.0.2.1")]);
+        let value = republish_via(&failing, &public_key, Some(stored.clone())).unwrap();
+        assert_eq!(value["found"], true);
+        assert_eq!(value["republished"], true);
+        assert_eq!(value["signed_packet"], hex::encode(stored.as_bytes()));
+        assert!(seen.lock().unwrap().contains(&"PUT".to_string()));
     }
 }
