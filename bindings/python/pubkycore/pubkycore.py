@@ -503,7 +503,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 29003:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 10517:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 46676:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -910,7 +910,6 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_approve_request.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
     _UniffiRustBuffer,
-    ctypes.c_int8,
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -4412,14 +4411,15 @@ def dispatch_app_enrolled(client_id: "str",public_key: "str",store_dir: "str",st
         _UniffiConverterString.lower(store_key)))
 
 
-def dispatch_approve_request(auth_url: "str",secret_key: "str",store_dir: "str",store_key: "str",renews: "bool",dispatch_origin: "str") -> None:
+def dispatch_approve_request(auth_url: "str",secret_key: "str",store_dir: "str",store_key: "str",review: "str") -> None:
     """
     Approve the enrollment request the user confirmed: enroll the identity at its Dispatch if
     it has none yet, sign the approval, post its companion claim to the auth request's relay,
     then grant exactly the approved capabilities (signer host guide 3.2).
 
-    `renews` and `dispatch_origin` are the review's the user confirmed: approval refuses a
-    renewal the review didn't show, or a Dispatch other than the one it showed. The confirmed
+    `review` is the JSON of the [`DispatchEnrollmentReview`] the user confirmed, as
+    [`dispatch_review_request`] gave it: approval refuses a review of another request or for
+    another identity, a renewal the review didn't show, or a Dispatch other than the one it showed. The confirmed
     request is kept in the store until the app has it, so
     [`dispatch_resume`] finishes it after a failure.
     """
@@ -4432,17 +4432,14 @@ def dispatch_approve_request(auth_url: "str",secret_key: "str",store_dir: "str",
     
     _UniffiConverterString.check_lower(store_key)
     
-    _UniffiConverterBool.check_lower(renews)
-    
-    _UniffiConverterString.check_lower(dispatch_origin)
+    _UniffiConverterString.check_lower(review)
     
     _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_approve_request,
         _UniffiConverterString.lower(auth_url),
         _UniffiConverterString.lower(secret_key),
         _UniffiConverterString.lower(store_dir),
         _UniffiConverterString.lower(store_key),
-        _UniffiConverterBool.lower(renews),
-        _UniffiConverterString.lower(dispatch_origin))
+        _UniffiConverterString.lower(review))
 
 
 def dispatch_resume(secret_key: "str",store_dir: "str",store_key: "str") -> "int":
