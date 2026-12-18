@@ -260,18 +260,6 @@ pub fn dispatch_approve_request(
                 put_pending(&store, &identity, &request.hash, &confirmed)?;
             }
         }
-        // Checked again just before a first enrollment may start: a revocation that came in
-        // meanwhile stops it.
-        {
-            let _kept = kept_lock();
-            stop_revoked(&store, &identity, &request)?;
-            if kept_approval(&store, &identity, &request.hash)?.is_none() {
-                return Err(refused(
-                    REFUSED_REQUEST,
-                    "the kept approval finished or was dropped meanwhile: ask the app again if it has no access",
-                ));
-            }
-        }
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
         // A first enrollment starts at the Dispatch the review showed.
         let mut signer = match open_or_create(&store, &keypair, &home, Some(&dispatch_origin)).await
@@ -335,6 +323,8 @@ pub fn dispatch_resume(
                     match stop_revoked(&store, &identity, &request) {
                         Ok(()) => {}
                         Err(error) if is_refusal(&error) => {
+                            let app_id = request.app_request.body().app_id;
+                            mark_revoked(&store, &identity, &[app_id])?;
                             drop_pending(&store, &identity, &hash)?;
                             continue;
                         }
