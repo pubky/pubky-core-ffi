@@ -26,6 +26,12 @@ The [session tests](mobile/sessions.rs) count credential exchanges by observing 
 
 The opt-in runner exits nonzero for the unmet expectations. These checks call Rust entry points exported through UniFFI. The comparison covers behaviour with an injected testnet client. The fork's platform TLS setup, default resolver policy and packaged binaries are outside this run.
 
+## Swift and Kotlin consumers on Linux
+
+On 18 December, [the generated wrapper tests](consumers/README.md) passed **10 of 14 cases** against upstream. This is a separate suite from the Rust comparison above. Both clients restored a pending sign-in and an approved grant across process restarts. Both also reproduced the session reuse and active cancellation failures. Each typed write, read and delete sequence required three exchanges. After cancellation, a late approval still returned success.
+
+The 100 MiB byte round trips peaked at 565.4 MiB of resident memory for Swift and 499.9 MiB for Kotlin/JVM. The client retained the source buffer during readback. The report includes the baseline, upload and readback measurements for both payload sizes. These are Linux process measurements.
+
 ## Six additional Loopky checks
 
 [Five passed and one failed](loopky/cases.rs). These results are separate from the shared count.
@@ -88,5 +94,5 @@ Each [selected test](mobile/run.py) runs in its own process with a 120-second de
 - [Storage](mobile/storage_cases.rs) checks binary and UTF-8 data, public and private access, owner matching, metadata, deletion, missing files, forward and reverse cursors, shallow lists and cancellation of an authenticated event stream.
 - [Transfers](mobile/transfers.rs), [downloads](mobile/downloads.rs) and [discovery](mobile/discovery.rs) cover the remaining I/O and networking cases. The JPEG, PNG, MP4 and PDF [fixtures](mobile/fixtures/) are byte-for-byte copies from the [iOS suite](https://github.com/pubky/pubky-mobile-app-ios/tree/95dd27899c97e60b93b068727561008a5bf3c421/rust/pubky-app-specs-ffi/fixtures). Buffered and streamed content types and readback matched.
 - The [iOS source suite](https://github.com/pubky/pubky-mobile-app-ios/blob/95dd27899c97e60b93b068727561008a5bf3c421/rust/pubky-app-specs-ffi/src/auth/testnet.rs) targets 0.17.1. The 0.20 SDK no longer has the same cookie signup helper, so the legacy cookie case needs a separate compatibility fixture. The mobile app's custom recovery, product migration and UI are outside this binding suite.
-- [Swift](https://github.com/pubky/pubky-core-ffi/blob/395e894d80a04ae9d66a0fcc49d2d29897a076b9/bindings/ios/pubkycore.swift#L1634-L1642) and [Kotlin](https://github.com/pubky/pubky-core-ffi/blob/395e894d80a04ae9d66a0fcc49d2d29897a076b9/bindings/android/pubkycore.kt#L2925-L2933) were inspected as source. Generated wrapper execution, Android TLS initialization, packaging, minification, device memory and signed releases need platform validation.
+- The [Swift and Kotlin suite](consumers/README.md) exercises the upstream wrappers on Linux. Platform packaging, device TLS, mobile memory limits and signed releases are outside this suite.
 - In the earlier ten-run comparison, four parallel FFI writes triggered 4–7 exchanges per run. Two of 40 PUTs returned HTTP 401 and the corresponding files were absent. This is a local reproduction, not a field failure rate. The default homeserver permits four simultaneous uploads per user. Testing eight at once also produced a 429, so the comparison uses four.
