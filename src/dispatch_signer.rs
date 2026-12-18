@@ -127,7 +127,8 @@ pub struct DispatchGrantPath {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchEnrollmentReview {
-    /// Which request this is the review of (its hash, hex): approval takes only this one.
+    /// Which link this is the review of (a hash of the whole link, hex), so its relay and secret
+    /// too: approval takes only this one.
     pub request: String,
     /// The identity it was reviewed for (z-base-32): approval takes it only for this one.
     pub identity: String,
@@ -197,7 +198,7 @@ pub fn dispatch_review_request(
             .into_iter()
             .filter(|p| asked.contains(&p.path.as_str()));
         let review = DispatchEnrollmentReview {
-            request: hex::encode(request.hash),
+            request: request.review_id(),
             identity: identity.clone(),
             app_id: zbase32_encode(&body.app_id),
             client_id: request.auth.client_id.clone(),
@@ -893,9 +894,14 @@ struct EnrollmentRequest {
 }
 
 impl EnrollmentRequest {
-    /// Whether `review` is the review of this request.
+    /// Names the whole link: the signed request, and the relay and secret it reaches the app by.
+    fn review_id(&self) -> String {
+        blake3::hash(self.url.as_bytes()).to_hex().to_string()
+    }
+
+    /// Whether `review` is the review of this link.
     fn is_reviewed_by(&self, review: &DispatchEnrollmentReview) -> bool {
-        review.request == hex::encode(self.hash)
+        review.request == self.review_id()
     }
 
     fn check_signer(&self, identity: &str) -> Result<(), PubkyCoreError> {
@@ -2256,7 +2262,7 @@ mod tests {
         let request = EnrollmentRequest::parse(link).unwrap();
         let body = request.app_request.body();
         serde_json::to_string(&DispatchEnrollmentReview {
-            request: hex::encode(request.hash),
+            request: request.review_id(),
             identity: identity.into(),
             app_id: zbase32_encode(&body.app_id),
             client_id: request.auth.client_id.clone(),
@@ -2357,7 +2363,8 @@ mod tests {
         let request = EnrollmentRequest::parse(&link).unwrap();
         let identity = Keypair::random().public_key().z32();
         let json =
-            dispatch_review_request(link, identity.clone(), String::new(), String::new()).unwrap();
+            dispatch_review_request(link.clone(), identity.clone(), String::new(), String::new())
+                .unwrap();
         let review: DispatchEnrollmentReview = serde_json::from_str(&json).unwrap();
         assert!(request.is_reviewed_by(&review));
         assert_eq!(review.identity, identity);
@@ -2365,6 +2372,11 @@ mod tests {
         assert!(!EnrollmentRequest::parse(&other)
             .unwrap()
             .is_reviewed_by(&review));
+        // Nor the same signed request sent by another relay.
+        let moved = link.replace("httprelay.pubky.app", "relay.example.com");
+        let moved = EnrollmentRequest::parse(&moved).unwrap();
+        assert_eq!(moved.hash, request.hash);
+        assert!(!moved.is_reviewed_by(&review));
     }
 
     #[test]
