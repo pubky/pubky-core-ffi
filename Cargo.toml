@@ -29,14 +29,12 @@ pubky = "0.20.0"
 pubky-common = "0.20.0"
 bip39 = { version = "2.2.0", features = ["rand"] }
 # Pubky Dispatch enrollment signing with Paykit's protocol rules (src/dispatch_signer.rs).
-# Paykit pins an older Dispatch revision; the [patch] below builds it against this one, whose
-# signer, records and protocol interface it uses unchanged. Cargo only patches a git source
-# with another source, hence the www form of the same repository there.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008", features = ["tokio"] }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
-pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
-paykit-lib = { git = "https://github.com/pubky/paykit-rs", tag = "v0.2.0-rc1", features = ["signer"] }
+# The Dispatch revision is the one paykit-lib pins, so the build has one Dispatch.
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a", features = ["tokio"] }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a" }
+pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a" }
+paykit-lib = { git = "https://github.com/pubky/paykit-rs", rev = "b5d904bbbd3e0ca54a358dd2d0f8a116e5f5a176", features = ["signer"] }
 blake3 = "1"
 crypto_secretbox = "0.1"
 zeroize = "1"
@@ -56,8 +54,3 @@ tokio = { version = "1.40.0", features = ["full"] }
 serde_json = "1.0.114"
 hex = "0.4.3"
 
-[patch."https://github.com/pubky/pubky-dispatch"]
-pubky-dispatch-core = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
-pubky-dispatch-client = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
-pubky-dispatch-signer = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
-pubky-dispatch-store-sqlite = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
