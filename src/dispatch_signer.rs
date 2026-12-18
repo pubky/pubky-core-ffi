@@ -219,8 +219,9 @@ pub fn dispatch_review_request(
 /// it has none yet, sign the approval, post its companion claim to the auth request's relay,
 /// then grant exactly the approved capabilities (signer host guide 3.2).
 ///
-/// `renews` is the review's `renews` the user confirmed: approval refuses a renewal the review
-/// didn't show. The confirmed request is kept in the store until the app has it, so
+/// `renews` and `dispatch_origin` are the review's the user confirmed: approval refuses a
+/// renewal the review didn't show, or a Dispatch other than the one it showed. The confirmed
+/// request is kept in the store until the app has it, so
 /// [`dispatch_resume`] finishes it after a failure.
 #[uniffi::export]
 pub fn dispatch_approve_request(
@@ -229,6 +230,7 @@ pub fn dispatch_approve_request(
     store_dir: String,
     store_key: String,
     renews: bool,
+    dispatch_origin: String,
 ) -> Result<(), PubkyCoreError> {
     run(async move {
         let request = EnrollmentRequest::parse(&auth_url)?;
@@ -249,8 +251,7 @@ pub fn dispatch_approve_request(
             if earlier.is_none_or(|earlier| earlier.consent.is_none() && !earlier.granted) {
                 let mut confirmed = Pending::confirmed(&request.url);
                 confirmed.renews_shown = renews;
-                confirmed.origin_shown =
-                    load_origin(&store, &identity)?.or_else(|| request.origin.clone());
+                confirmed.origin_shown = Some(dispatch_origin).filter(|o| !o.is_empty());
                 put_pending(&store, &identity, &request.hash, &confirmed)?;
             }
         }
@@ -1419,9 +1420,13 @@ fn stop_if_revoking(
     identity: &str,
     request: &EnrollmentRequest,
 ) -> Result<(), PubkyCoreError> {
-    if stop_revoked(store, identity, request).is_ok() {
-        return Ok(());
+    match stop_revoked(store, identity, request) {
+        Ok(()) => return Ok(()),
+        Err(error) if !is_refusal(&error) => return Err(error),
+        Err(_) => {}
     }
+    // Recorded with the revocation, which may finish later and find nothing kept for it.
+    mark_revoked(store, identity, &[request.app_request.body().app_id])?;
     drop_pending(store, identity, &request.hash)?;
     Err(refused(
         REFUSED_REQUEST,
@@ -2069,11 +2074,17 @@ mod tests {
                 .unwrap()
         );
         let secret = hex::encode(keypair.secret_key());
-        let error =
-            dispatch_approve_request(link, secret.clone(), path.clone(), key.clone(), false)
-                .err()
-                .unwrap()
-                .to_string();
+        let error = dispatch_approve_request(
+            link,
+            secret.clone(),
+            path.clone(),
+            key.clone(),
+            false,
+            String::new(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(error.contains("dispatch-refused/request: "), "{error}");
         // No signer was ever set up: revoking finishes at once and forgets the app.
         assert!(dispatch_revoke_app(client.clone(), secret, path.clone(), key.clone()).unwrap());
@@ -2101,10 +2112,16 @@ mod tests {
         let secret = hex::encode(keypair.secret_key());
         assert!(dispatch_revoke_app(client, secret.clone(), path.clone(), key.clone()).unwrap());
         // The same request, confirmed again after the revocation, is refused before it is kept.
-        let error =
-            dispatch_approve_request(link.clone(), secret, path.clone(), key.clone(), false)
-                .unwrap_err()
-                .to_string();
+        let error = dispatch_approve_request(
+            link.clone(),
+            secret,
+            path.clone(),
+            key.clone(),
+            false,
+            String::new(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("dispatch-refused/request: "), "{error}");
         let error = dispatch_review_request(link, identity.clone(), path.clone(), key.clone())
             .unwrap_err()
