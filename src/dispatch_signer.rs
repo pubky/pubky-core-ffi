@@ -1,8 +1,7 @@
 //! Pubky Dispatch enrollment signing for an app that asks to be approved through Pubky Auth,
 //! with Paykit's protocol rules (Dispatch spec 12.1, wire 3.9 and 3.10).
 //!
-//! The app (for example Bitkit) starts a shared-secret `signin_grant` or `signup_grant` auth
-//! request whose capabilities are its own Dispatch paths, and adds:
+//! The app (for example Bitkit) starts a shared-secret `signin_grant` auth request whose capabilities are its own Dispatch paths, and adds:
 //!
 //! - `x-pubky-dispatch-request`: its signed app request (wire 3.9), base64url without padding;
 //! - `x-pubky-dispatch-claim=pubky-dispatch.v1.approval` (wire 3.10);
@@ -14,6 +13,11 @@
 //! companion claim to the relay, and only then grants exactly the approved capabilities.
 //! [`dispatch_resume`] finishes an approval a crash or a network failure interrupted, and
 //! runs the signer's periodic work.
+//! [`dispatch_app_enrolled`] and [`dispatch_revoke_app`] find and revoke the enrollment an
+//! approval gave an app, when the user revokes its access.
+//!
+//! A refused request's error details start with `dispatch-refused/<code>: `, so the host can
+//! explain it in the user's language; the codes are the `REFUSED_*` constants.
 //!
 //! The signer's records live in an encrypted SQLite store in `store_dir`, under the host's
 //! 32-byte `store_key` (hex): keep the key in device-bound storage that isn't backed up, apart from
@@ -40,7 +44,7 @@ use pubky_dispatch_core::records::{check_caps, is_origin, AppRequest, AuthReques
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     AddOutcome, ApprovedRequest, Homeserver, IdentityKeyring, IdentitySecret, Protocols, Refusal,
-    SecretVault, Signer, SignerEnv, SignerError, VaultError,
+    SecretVault, Signer, SignerEnv, SignerError, UserConfirmed, VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
 use url::Url;
@@ -63,6 +67,19 @@ const PENDING_TTL_SECS: u64 = 60 * 60;
 /// The store namespace holding the Dispatch each identity this device signs for is enrolled at,
 /// so a request can be reviewed before the user unlocks the identity's secret key.
 const ORIGIN_NS: &str = "pubky-core-ffi/dispatch-origin";
+/// The store namespace holding, per identity, the App IDs each client was enrolled with, so
+/// revoking the client's access also revokes its enrollment.
+const APPS_NS: &str = "pubky-core-ffi/dispatch-apps/";
+/// The request names no Dispatch, and the identity isn't enrolled at one yet.
+pub const REFUSED_NO_DISPATCH: &str = "no-dispatch";
+/// The app asks another pubky to approve the request.
+pub const REFUSED_OTHER_PUBKY: &str = "other-pubky";
+/// The request asks for paths outside the app's own.
+pub const REFUSED_OUTSIDE_PATHS: &str = "outside-paths";
+/// The app request doesn't verify, or isn't bound to the auth request carrying it.
+pub const REFUSED_SIGNATURE: &str = "signature";
+/// The link isn't a shared-secret sign-in grant request.
+pub const REFUSED_LINK: &str = "link";
 /// The client ID of the root session the signer writes its Homeserver files with.
 const SIGNER_CLIENT_ID: &str = "pubky.ring.dispatch-signer";
 
@@ -102,7 +119,8 @@ pub struct DispatchEnrollmentReview {
 
 /// Check an enrollment request carried by a Pubky Auth URL for the identity `public_key`
 /// (z-base-32) and say what approving it grants, as the JSON of a
-/// [`DispatchEnrollmentReview`]. Sends nothing and signs nothing.
+/// [`DispatchEnrollmentReview`]. Sends nothing and signs nothing. An empty `store_key` means
+/// this device has no signer store yet: the identity isn't enrolled, and nothing is created.
 #[uniffi::export]
 pub fn dispatch_review_request(
     auth_url: String,
@@ -116,12 +134,15 @@ pub fn dispatch_review_request(
             .map_err(|_| validation("not a Pubky public key"))?
             .z32();
         request.check_signer(&identity)?;
-        let store = open_store(&store_dir, &store_key)?;
-        let origin = load_origin(&store, &identity)?;
+        let origin = if store_key.is_empty() {
+            None
+        } else {
+            load_origin(&open_store(&store_dir, &store_key)?, &identity)?
+        };
         let enrolled = origin.is_some();
-        let dispatch_origin = origin.or_else(|| request.origin.clone()).ok_or_else(|| {
-            validation("the request names no Dispatch and this identity has none yet")
-        })?;
+        let dispatch_origin = origin
+            .or_else(|| request.origin.clone())
+            .ok_or_else(no_dispatch)?;
         let body = request.app_request.body();
         let protocols = paykit_protocols()?;
         let terms = protocols.terms(&body.scopes).map_err(signer_error)?;
@@ -175,9 +196,7 @@ pub fn dispatch_approve_request(
         let mut signer = match open_signer(&store, &keypair, &home).await? {
             Some(signer) => signer,
             None => {
-                let origin = request.origin.as_deref().ok_or_else(|| {
-                    validation("the request names no Dispatch and this identity has none yet")
-                })?;
+                let origin = request.origin.as_deref().ok_or_else(no_dispatch)?;
                 Signer::create(signer_env(&store, &home)?, keyring(&keypair)?, origin)
                     .await
                     .map_err(signer_error)?
@@ -208,6 +227,75 @@ pub fn dispatch_resume(
         let outcome = resume_open(&mut signer, &keypair, &store, &identity).await;
         close(signer, home, outcome).await
     })
+}
+
+/// Whether an approval on this device enrolled the app `client_id` for the identity
+/// `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
+/// [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
+#[uniffi::export]
+pub fn dispatch_app_enrolled(
+    client_id: String,
+    public_key: String,
+    store_dir: String,
+    store_key: String,
+) -> Result<bool, PubkyCoreError> {
+    if store_key.is_empty() {
+        return Ok(false);
+    }
+    let identity = pubky::PublicKey::try_from(public_key.as_str())
+        .map_err(|_| validation("not a Pubky public key"))?
+        .z32();
+    let store = open_store(&store_dir, &store_key)?;
+    Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty())
+}
+
+/// Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
+/// `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
+/// whether there was one. A revocation cut short goes on at [`dispatch_resume`].
+#[uniffi::export]
+pub fn dispatch_revoke_app(
+    client_id: String,
+    secret_key: String,
+    store_dir: String,
+    store_key: String,
+) -> Result<bool, PubkyCoreError> {
+    run(async move {
+        let keypair = keypair(&secret_key)?;
+        let store = open_store(&store_dir, &store_key)?;
+        let identity = keypair.public_key().z32();
+        let apps = enrolled_apps(&store, &identity, &client_id)?;
+        if apps.is_empty() {
+            return Ok(false);
+        }
+        let home = Arc::new(RootHomeserver::new(keypair.clone()));
+        let Some(mut signer) = open_signer(&store, &keypair, &home).await? else {
+            forget_apps(&store, &identity, &client_id)?;
+            return Ok(false);
+        };
+        let outcome = revoke_open(&mut signer, &store, &identity, &client_id, &apps).await;
+        close(signer, home, outcome).await
+    })
+}
+
+async fn revoke_open(
+    signer: &mut Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    apps: &[[u8; 16]],
+) -> Result<bool, PubkyCoreError> {
+    for app_id in apps {
+        match signer
+            .revoke(*app_id, None, UserConfirmed::shown_and_confirmed())
+            .await
+        {
+            // Already gone from the newest version: nothing left to revoke.
+            Ok(_) | Err(SignerError::Refused(Refusal::NotListed)) => {}
+            Err(error) => return Err(signer_error(error)),
+        }
+    }
+    forget_apps(store, identity, client_id)?;
+    Ok(true)
 }
 
 async fn approve_open(
@@ -310,6 +398,8 @@ async fn deliver(
     request: &EnrollmentRequest,
     approved: ApprovedRequest,
 ) -> Result<(), PubkyCoreError> {
+    // Before anything leaves: an enrollment the app may hold is one revoking it must find.
+    remember_app(store, identity, &request.auth.client_id, approved.app_id)?;
     let channel = HttpRelayInboxChannel::new(
         request.relay.clone(),
         claim_channel_id(&request.auth.secret),
@@ -350,7 +440,8 @@ struct EnrollmentRequest {
 impl EnrollmentRequest {
     fn check_signer(&self, identity: &str) -> Result<(), PubkyCoreError> {
         match &self.expected_signer {
-            Some(expected) if expected != identity => Err(validation(
+            Some(expected) if expected != identity => Err(refused(
+                REFUSED_OTHER_PUBKY,
                 "the app asks another pubky to approve this request",
             )),
             _ => Ok(()),
@@ -359,8 +450,9 @@ impl EnrollmentRequest {
 
     fn parse(auth_url: &str) -> Result<Self, PubkyCoreError> {
         let url = Url::parse(auth_url).map_err(|_| validation("not a URL"))?;
-        if url.scheme() != "pubkyauth" {
-            return Err(validation("not a pubkyauth URL"));
+        // Ring's own scheme carries the same requests (`pubkyring://signin_grant?…`).
+        if !matches!(url.scheme(), "pubkyauth" | "pubkyring") {
+            return Err(refused(REFUSED_LINK, "not a Pubky Auth URL"));
         }
         if unique_query(&url, CLAIM_PARAM)?.as_deref() != Some(CLAIM_TYPE) {
             return Err(validation(
@@ -378,11 +470,14 @@ impl EnrollmentRequest {
 
         let link: DeepLink = auth_url
             .parse()
-            .map_err(|_| validation("not a Pubky grant request"))?;
+            .map_err(|_| refused(REFUSED_LINK, "not a Pubky grant request"))?;
         // A sign-up link is refused: the signer reaches the identity's Homeserver by signing
         // in, so the identity must have signed up already.
         let DeepLink::SigninGrant(link) = link else {
-            return Err(validation("only a sign-in grant request can enroll an app"));
+            return Err(refused(
+                REFUSED_LINK,
+                "only a sign-in grant request can enroll an app",
+            ));
         };
         let p = link.params();
         let (caps, relay, channel, client_id, client_pk) = (
@@ -394,7 +489,8 @@ impl EnrollmentRequest {
         );
         let expected_signer = p.expected_signer.as_ref().map(pubky::PublicKey::z32);
         let GrantRelayChannel::SharedSecret(secret) = channel else {
-            return Err(validation(
+            return Err(refused(
+                REFUSED_LINK,
                 "a Dispatch enrollment needs a shared-secret grant request",
             ));
         };
@@ -408,7 +504,7 @@ impl EnrollmentRequest {
         let signed: SignedDoc = serde_json::from_slice(&bytes)
             .map_err(|_| validation("the app request isn't a signed document"))?;
         let app_request = AppRequest::verify(&signed)
-            .map_err(|_| validation("the app request doesn't verify"))?;
+            .map_err(|_| refused(REFUSED_SIGNATURE, "the app request doesn't verify"))?;
         let auth = AuthRequest {
             client_id: client_id.to_string(),
             client_key: client_pk.to_bytes(),
@@ -416,7 +512,8 @@ impl EnrollmentRequest {
             secret,
         };
         if !app_request.binds(&auth) {
-            return Err(validation(
+            return Err(refused(
+                REFUSED_SIGNATURE,
                 "the app request isn't bound to this auth request",
             ));
         }
@@ -426,8 +523,12 @@ impl EnrollmentRequest {
             .grant_paths(&body.app_id, &body.scopes)
             .map_err(signer_error)?;
         let extra: Vec<&str> = grant_paths.iter().map(|p| p.path.as_str()).collect();
-        check_caps(&body.caps, &body.app_id, &extra)
-            .map_err(|_| validation("the request asks for paths outside the app's own"))?;
+        check_caps(&body.caps, &body.app_id, &extra).map_err(|_| {
+            refused(
+                REFUSED_OUTSIDE_PATHS,
+                "the request asks for paths outside the app's own",
+            )
+        })?;
         let hash = app_request.hash();
         Ok(Self {
             url: auth_url.to_owned(),
@@ -771,6 +872,59 @@ fn load_origin(store: &Arc<SqliteStore>, identity: &str) -> Result<Option<String
         .and_then(|value| String::from_utf8(value).ok()))
 }
 
+/// The App IDs `client_id` was enrolled with for `identity`, 16 bytes each.
+fn enrolled_apps(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+) -> Result<Vec<[u8; 16]>, PubkyCoreError> {
+    Ok(store
+        .get(&apps_ns(identity), client_id.as_bytes())
+        .map_err(store_error)?
+        .unwrap_or_default()
+        .as_chunks::<16>()
+        .0
+        .to_vec())
+}
+
+fn remember_app(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: [u8; 16],
+) -> Result<(), PubkyCoreError> {
+    let mut apps = enrolled_apps(store, identity, client_id)?;
+    if apps.contains(&app_id) {
+        return Ok(());
+    }
+    apps.push(app_id);
+    let mut batch = WriteBatch::new();
+    batch
+        .put(
+            &apps_ns(identity),
+            client_id.as_bytes().to_vec(),
+            apps.concat(),
+        )
+        .map_err(|error| validation(format!("enrolled app: {error}")))?;
+    store.commit(batch).map_err(store_error)
+}
+
+fn forget_apps(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+) -> Result<(), PubkyCoreError> {
+    let mut batch = WriteBatch::new();
+    batch
+        .delete(&apps_ns(identity), client_id.as_bytes().to_vec())
+        .map_err(|error| validation(format!("enrolled app: {error}")))?;
+    store.commit(batch).map_err(store_error)
+}
+
+fn apps_ns(identity: &str) -> String {
+    format!("{APPS_NS}{identity}")
+}
+
 fn pending_ns(identity: &str) -> String {
     format!("{PENDING_NS}{identity}")
 }
@@ -793,6 +947,17 @@ fn validation(details: impl Into<String>) -> PubkyCoreError {
     PubkyCoreError::Validation {
         details: details.into(),
     }
+}
+
+fn refused(code: &str, details: &str) -> PubkyCoreError {
+    validation(format!("dispatch-refused/{code}: {details}"))
+}
+
+fn no_dispatch() -> PubkyCoreError {
+    refused(
+        REFUSED_NO_DISPATCH,
+        "the request names no Dispatch and this identity has none yet",
+    )
 }
 
 fn signer_error(error: SignerError) -> PubkyCoreError {
@@ -938,6 +1103,45 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
+    }
+
+    #[test]
+    fn refusals_carry_their_code() {
+        let (link, _) = bitkit_link(&["paykit_pay"]);
+        let other = Keypair::random().public_key().z32();
+        let request = EnrollmentRequest::parse(&format!("{link}&spk={other}")).unwrap();
+        let me = Keypair::random().public_key().z32();
+        let error = request.check_signer(&me).unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/other-pubky: "), "{error}");
+        let signup = link.replace("signin_grant", "signup_grant");
+        let error = EnrollmentRequest::parse(&signup).err().unwrap().to_string();
+        assert!(error.contains("dispatch-refused/link: "), "{error}");
+    }
+
+    #[test]
+    fn ring_scheme_links_are_accepted() {
+        let (link, _) = bitkit_link(&["paykit_pay"]);
+        let ring = link.replacen("pubkyauth://", "pubkyring://", 1);
+        assert!(EnrollmentRequest::parse(&ring).is_ok());
+    }
+
+    #[test]
+    fn enrolled_apps_are_remembered_per_client() {
+        let dir = std::env::temp_dir().join(format!("dispatch-apps-test-{}", unix_now_nanos()));
+        let key = "cd".repeat(32);
+        let store = open_store(dir.to_str().unwrap(), &key).unwrap();
+        remember_app(&store, "me", "bitkit", [1; 16]).unwrap();
+        remember_app(&store, "me", "bitkit", [2; 16]).unwrap();
+        remember_app(&store, "me", "bitkit", [1; 16]).unwrap();
+        assert_eq!(
+            enrolled_apps(&store, "me", "bitkit").unwrap(),
+            vec![[1; 16], [2; 16]]
+        );
+        assert!(enrolled_apps(&store, "me", "other").unwrap().is_empty());
+        forget_apps(&store, "me", "bitkit").unwrap();
+        assert!(enrolled_apps(&store, "me", "bitkit").unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

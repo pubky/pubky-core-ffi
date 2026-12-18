@@ -501,11 +501,15 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 7920:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 13523:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 27945:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 15018:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -893,6 +897,14 @@ _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_app_enrolled.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_app_enrolled.restype = ctypes.c_int8
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_approve_request.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -916,6 +928,14 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_review_request.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_review_request.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app.restype = ctypes.c_int8
 _UniffiLib.uniffi_pubkycore_fn_func_generate_mnemonic_phrase.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -1532,6 +1552,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_delete_with_session.restype = ctypes.c
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_approve_request.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_approve_request.restype = ctypes.c_uint16
@@ -1541,6 +1564,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_resume.restype = ctypes.c_uin
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_review_request.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_review_request.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_revoke_app.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_revoke_app.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.restype = ctypes.c_uint16
@@ -4362,6 +4388,28 @@ def derive_grant_encryption_key(session_secret: "str",path: "str") -> "typing.Op
         _UniffiConverterString.lower(path)))
 
 
+def dispatch_app_enrolled(client_id: "str",public_key: "str",store_dir: "str",store_key: "str") -> "bool":
+    """
+    Whether an approval on this device enrolled the app `client_id` for the identity
+    `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
+    [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
+    """
+
+    _UniffiConverterString.check_lower(client_id)
+    
+    _UniffiConverterString.check_lower(public_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    return _UniffiConverterBool.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_app_enrolled,
+        _UniffiConverterString.lower(client_id),
+        _UniffiConverterString.lower(public_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key)))
+
+
 def dispatch_approve_request(auth_url: "str",secret_key: "str",store_dir: "str",store_key: "str") -> None:
     """
     Approve the enrollment request the user confirmed: enroll the identity at its Dispatch if
@@ -4410,7 +4458,8 @@ def dispatch_review_request(auth_url: "str",public_key: "str",store_dir: "str",s
     """
     Check an enrollment request carried by a Pubky Auth URL for the identity `public_key`
     (z-base-32) and say what approving it grants, as the JSON of a
-    [`DispatchEnrollmentReview`]. Sends nothing and signs nothing.
+    [`DispatchEnrollmentReview`]. Sends nothing and signs nothing. An empty `store_key` means
+    this device has no signer store yet: the identity isn't enrolled, and nothing is created.
     """
 
     _UniffiConverterString.check_lower(auth_url)
@@ -4424,6 +4473,28 @@ def dispatch_review_request(auth_url: "str",public_key: "str",store_dir: "str",s
     return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_review_request,
         _UniffiConverterString.lower(auth_url),
         _UniffiConverterString.lower(public_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key)))
+
+
+def dispatch_revoke_app(client_id: "str",secret_key: "str",store_dir: "str",store_key: "str") -> "bool":
+    """
+    Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
+    `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
+    whether there was one. A revocation cut short goes on at [`dispatch_resume`].
+    """
+
+    _UniffiConverterString.check_lower(client_id)
+    
+    _UniffiConverterString.check_lower(secret_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    return _UniffiConverterBool.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app,
+        _UniffiConverterString.lower(client_id),
+        _UniffiConverterString.lower(secret_key),
         _UniffiConverterString.lower(store_dir),
         _UniffiConverterString.lower(store_key)))
 
@@ -4999,9 +5070,11 @@ __all__ = [
     "delete_file",
     "delete_with_session",
     "derive_grant_encryption_key",
+    "dispatch_app_enrolled",
     "dispatch_approve_request",
     "dispatch_resume",
     "dispatch_review_request",
+    "dispatch_revoke_app",
     "generate_mnemonic_phrase",
     "generate_mnemonic_phrase_and_keypair",
     "generate_secret_key",
