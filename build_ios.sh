@@ -20,10 +20,6 @@ export IPHONEOS_DEPLOYMENT_TARGET=13.4
 echo "Building Rust libraries..."
 cargo build
 
-# Modify Cargo.toml
-echo "Updating Cargo.toml..."
-sed -i '' 's/crate[-_]type = .*/crate-type = ["cdylib", "staticlib"]/' Cargo.toml
-
 # Build release
 echo "Building release version..."
 cargo build --release
@@ -34,8 +30,8 @@ rustup target add aarch64-apple-ios-sim aarch64-apple-ios
 
 # Build for iOS simulator and device
 echo "Building for iOS targets..."
-cargo build --release --target=aarch64-apple-ios-sim
-cargo build --release --target=aarch64-apple-ios
+cargo rustc --release --lib --crate-type staticlib --target=aarch64-apple-ios-sim
+cargo rustc --release --lib --crate-type staticlib --target=aarch64-apple-ios
 
 # Generate Swift bindings
 echo "Generating Swift bindings..."
@@ -57,6 +53,7 @@ cargo run --bin uniffi-bindgen generate \
 # headers, which share its guard but use a smaller RustBuffer. Runs before the
 # header is copied into the XCFramework.
 python3 ./scripts/patch_swift_header.py bindings/ios/pubkycoreFFI.h
+python3 ./scripts/patch_swift_cancellation.py bindings/ios/pubkycore.swift
 
 # Handle modulemap file
 echo "Handling modulemap file..."

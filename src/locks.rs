@@ -1,4 +1,4 @@
-use crate::storage::{restore_session, session_path};
+use crate::storage::session_path;
 use crate::{PubkyCoreError, StorageLockInfo, TOKIO_RUNTIME};
 use pubky::{SessionStorage, StorageLock};
 use std::sync::{Arc, Mutex};
@@ -6,6 +6,7 @@ use std::time::Duration;
 
 #[derive(uniffi::Object)]
 pub struct PubkyStorageLock {
+    _session: Arc<crate::session::Slot<pubky::PubkySession>>,
     storage: SessionStorage,
     lock: Mutex<Option<StorageLock>>,
 }
@@ -80,13 +81,16 @@ pub fn session_lock(
     timeout_seconds: u64,
 ) -> Result<Arc<PubkyStorageLock>, PubkyCoreError> {
     TOKIO_RUNTIME.block_on(async {
-        let session = restore_session(&session_secret).await?;
-        let path = session_path(&session, &path_or_address)?;
+        let slot =
+            crate::session::import(crate::NETWORK_CLIENT.scope(), &session_secret, true).await?;
+        let session = slot.get().unwrap();
+        let path = session_path(session, &path_or_address)?;
         let storage = session.storage();
         let lock = storage
             .lock(path, Duration::from_secs(timeout_seconds))
             .await?;
         Ok(Arc::new(PubkyStorageLock {
+            _session: slot,
             storage,
             lock: Mutex::new(Some(lock)),
         }))

@@ -10,7 +10,7 @@ use std::time::Duration;
 /// Prefix shared by every exported Grant session secret. The SDK routes secrets
 /// with this prefix to Grant restore and all others to cookie restore
 /// (`GrantCredential::is_secret_token`, which is crate-private).
-const GRANT_SECRET_PREFIX: &str = "pubky-grant-credential-";
+pub(crate) const GRANT_SECRET_PREFIX: &str = "pubky-grant-credential-";
 
 fn validation_error(details: impl ToString) -> PubkyCoreError {
     PubkyCoreError::Validation {
@@ -147,7 +147,7 @@ pub fn session_account(session_secret: String) -> Result<AccountInfo, PubkyCoreE
             "Account info requires a Grant session, not a cookie session",
         ));
     }
-    TOKIO_RUNTIME.block_on(async {
+    crate::storage::with_session(&session_secret, async {
         let session = restore_session(&session_secret).await?;
         let grant = session.as_grant().ok_or_else(|| {
             validation_error("Account info requires a Grant session, not a cookie session")

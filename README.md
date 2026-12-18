@@ -2,6 +2,11 @@
 
 The Pubky Core Mobile SDK provides native bindings for iOS and Android platforms to interact with Pubky. This SDK allows you to perform operations like publishing content, retrieving data and managing authentication.
 
+See [Native sessions and transfers](NATIVE_SESSIONS.md) for reusable session
+handles, async authentication, bounded reads, file uploads and cancellation.
+Secret-based storage calls now retain up to eight recent grant sessions per
+client. Use `forget_session` when unlinking locally.
+
 ## String Contracts
 
 These output formats are intentional and relied upon by downstream consumers
@@ -377,9 +382,10 @@ R8 snippets.
 
    - Copy bindings/android/pubkycore.kt and bindings/android/RustlsInit.kt to your project's source directory
 
-3. Add JNA 5.18.1 or a compatible newer release:
+3. Add JNA and Kotlin coroutines:
 
    - `implementation("net.java.dev.jna:jna:5.18.1@aar")`
+   - `implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")`
 
 4. Add the certificate verifier's JVM component, the
    `rustls:rustls-platform-verifier` AAR. It is not on Maven Central; it ships

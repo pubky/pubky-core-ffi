@@ -7,6 +7,8 @@ use pubky::deep_links::{GrantApprovalFormat, XCallbackParams};
 use pubky::{
     AuthFlowKind, Capabilities, GrantAuthFlowState, Keypair, PubkyGrantAuthFlow, PublicKey,
 };
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 fn bytes_32(bytes: Vec<u8>, name: &str) -> Result<[u8; 32], PubkyCoreError> {
@@ -39,6 +41,16 @@ async fn session_json(session: &pubky::PubkySession) -> Result<String, PubkyCore
 pub fn start_grant_auth_flow_with_config(
     config: GrantAuthFlowConfig,
 ) -> Result<GrantAuthFlowStateRecord, PubkyCoreError> {
+    let flow = build_flow(config, get_pubky_http_client())?;
+    let state = state_record(&flow)?;
+    GRANT_AUTH_FLOW.lock().unwrap().replace(Some(flow));
+    Ok(state)
+}
+
+fn build_flow(
+    config: GrantAuthFlowConfig,
+    client: pubky::PubkyHttpClient,
+) -> Result<PubkyGrantAuthFlow, PubkyCoreError> {
     let _runtime_guard = TOKIO_RUNTIME.enter();
     let caps = Capabilities::try_from(config.capabilities.as_str()).map_err(|error| {
         PubkyCoreError::Validation {
@@ -75,8 +87,7 @@ pub fn start_grant_auth_flow_with_config(
         })
         .transpose()?;
 
-    let mut builder =
-        PubkyGrantAuthFlow::builder(&caps, auth_kind, client_id).client(get_pubky_http_client());
+    let mut builder = PubkyGrantAuthFlow::builder(&caps, auth_kind, client_id).client(client);
     if let Some(relay) = relay {
         builder = builder.relay(relay);
     }
@@ -99,10 +110,7 @@ pub fn start_grant_auth_flow_with_config(
         x_cancel: config.x_cancel,
     });
 
-    let flow = builder.start()?;
-    let state = state_record(&flow)?;
-    GRANT_AUTH_FLOW.lock().unwrap().replace(Some(flow));
-    Ok(state)
+    Ok(builder.start()?)
 }
 
 #[uniffi::export]
@@ -116,16 +124,7 @@ pub fn save_grant_auth_flow() -> Result<GrantAuthFlowStateRecord, PubkyCoreError
 
 #[uniffi::export]
 pub fn restore_grant_auth_flow(state: GrantAuthFlowStateRecord) -> Result<String, PubkyCoreError> {
-    let _runtime_guard = TOKIO_RUNTIME.enter();
-    let state = GrantAuthFlowState {
-        authorization_url: state.authorization_url,
-        client_key_secret: bytes_32(state.client_key_secret, "client_key_secret")?,
-        approval_key_secret: state
-            .approval_key_secret
-            .map(|secret| bytes_32(secret, "approval_key_secret"))
-            .transpose()?,
-    };
-    let flow = PubkyGrantAuthFlow::restore(state, get_pubky_http_client())?;
+    let flow = restore_flow(state, get_pubky_http_client())?;
     let authorization_url = flow.authorization_url().to_string();
     GRANT_AUTH_FLOW.lock().unwrap().replace(Some(flow));
     Ok(authorization_url)
@@ -145,10 +144,13 @@ pub fn poll_grant_auth_flow() -> Result<Option<String>, PubkyCoreError> {
                 })?;
 
         let result = flow.try_poll_once().await;
-        GRANT_AUTH_FLOW
-            .lock()
-            .unwrap()
-            .finish_poll(generation, flow, &result);
+        {
+            let mut slot = GRANT_AUTH_FLOW.lock().unwrap();
+            if slot.generation != generation {
+                return Err(PubkyCoreError::Cancelled);
+            }
+            slot.finish_poll(generation, flow, &result);
+        }
         match result? {
             Some(session) => session_json(&session).await.map(Some),
             None => Ok(None),
@@ -159,16 +161,7 @@ pub fn poll_grant_auth_flow() -> Result<Option<String>, PubkyCoreError> {
 #[uniffi::export]
 pub fn await_grant_auth_flow() -> Result<String, PubkyCoreError> {
     TOKIO_RUNTIME.block_on(async {
-        let flow =
-            GRANT_AUTH_FLOW
-                .lock()
-                .unwrap()
-                .flow
-                .take()
-                .ok_or_else(|| PubkyCoreError::State {
-                    details: "No Grant auth flow is in progress".to_string(),
-                })?;
-        let session = flow.await_approval().await?;
+        let session = wait_legacy().await?;
         session_json(&session).await
     })
 }
@@ -194,6 +187,138 @@ pub fn sign_in_grant_blocking(
             .await?;
         session_json(&session).await
     })
+}
+
+fn restore_flow(
+    state: GrantAuthFlowStateRecord,
+    client: pubky::PubkyHttpClient,
+) -> Result<PubkyGrantAuthFlow, PubkyCoreError> {
+    let _runtime_guard = TOKIO_RUNTIME.enter();
+    let state = GrantAuthFlowState {
+        authorization_url: state.authorization_url,
+        client_key_secret: bytes_32(state.client_key_secret, "client_key_secret")?,
+        approval_key_secret: state
+            .approval_key_secret
+            .map(|secret| bytes_32(secret, "approval_key_secret"))
+            .transpose()?,
+    };
+    Ok(PubkyGrantAuthFlow::restore(state, client)?)
+}
+
+pub(crate) async fn wait_legacy() -> Result<pubky::PubkySession, PubkyCoreError> {
+    let (flow, cancelled) = {
+        let mut slot = GRANT_AUTH_FLOW.lock().unwrap();
+        (
+            slot.flow.take().ok_or_else(inactive)?,
+            slot.cancelled.clone(),
+        )
+    };
+    tokio::select! {
+        biased;
+        _=cancelled.cancelled()=>Err(PubkyCoreError::Cancelled),
+        result=flow.await_approval()=> {
+            if cancelled.is_cancelled(){return Err(PubkyCoreError::Cancelled);}
+            Ok(result?)
+        }
+    }
+}
+
+fn inactive() -> PubkyCoreError {
+    PubkyCoreError::State {
+        details: "No pending grant flow".into(),
+    }
+}
+
+/// One independent grant request. Save before waiting if it must survive a restart.
+#[derive(uniffi::Object)]
+pub struct NativeAuthFlow {
+    pending: std::sync::Mutex<Option<PubkyGrantAuthFlow>>,
+    cancelled: CancellationToken,
+    registry: crate::session::Registry,
+}
+impl NativeAuthFlow {
+    fn new(flow: PubkyGrantAuthFlow, registry: crate::session::Registry) -> Arc<Self> {
+        Arc::new(Self {
+            pending: std::sync::Mutex::new(Some(flow)),
+            cancelled: CancellationToken::new(),
+            registry,
+        })
+    }
+    fn take(&self) -> Result<PubkyGrantAuthFlow, PubkyCoreError> {
+        let mut pending = self.pending.lock().unwrap();
+        if self.cancelled.is_cancelled() {
+            return Err(PubkyCoreError::Cancelled);
+        }
+        pending.take().ok_or_else(inactive)
+    }
+    async fn finish(
+        &self,
+        session: pubky::PubkySession,
+    ) -> Result<Arc<crate::NativeSession>, PubkyCoreError> {
+        let handle = crate::NativeSession::from_sdk(session, &self.registry).await?;
+        if self.cancelled.is_cancelled() {
+            return Err(PubkyCoreError::Cancelled);
+        }
+        Ok(handle)
+    }
+}
+
+#[uniffi::export]
+pub fn begin_auth_flow(config: GrantAuthFlowConfig) -> Result<Arc<NativeAuthFlow>, PubkyCoreError> {
+    let (client, registry) = crate::NETWORK_CLIENT.scope();
+    Ok(NativeAuthFlow::new(
+        build_flow(config, client.client().clone())?,
+        registry,
+    ))
+}
+#[uniffi::export]
+pub fn resume_auth_flow(
+    state: GrantAuthFlowStateRecord,
+) -> Result<Arc<NativeAuthFlow>, PubkyCoreError> {
+    let (client, registry) = crate::NETWORK_CLIENT.scope();
+    Ok(NativeAuthFlow::new(
+        restore_flow(state, client.client().clone())?,
+        registry,
+    ))
+}
+#[uniffi::export(async_runtime = "tokio")]
+impl NativeAuthFlow {
+    pub fn save(&self) -> Result<GrantAuthFlowStateRecord, PubkyCoreError> {
+        state_record(self.pending.lock().unwrap().as_ref().ok_or_else(inactive)?)
+    }
+    pub fn cancel(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        self.cancelled.cancel();
+        pending.take();
+    }
+    pub async fn wait_for_approval(&self) -> Result<Arc<crate::NativeSession>, PubkyCoreError> {
+        let flow = self.take()?;
+        tokio::select! {
+            biased;
+            _=self.cancelled.cancelled()=>Err(PubkyCoreError::Cancelled),
+            result=flow.await_approval()=>self.finish(result?).await,
+        }
+    }
+    pub async fn poll_approval(&self) -> Result<Option<Arc<crate::NativeSession>>, PubkyCoreError> {
+        let flow = self.take()?;
+        let result = tokio::select! {
+            biased;
+            _=self.cancelled.cancelled()=>return Err(PubkyCoreError::Cancelled),
+            result=flow.try_poll_once()=>result,
+        };
+        match result {
+            Ok(Some(session)) => self.finish(session).await.map(Some),
+            other => {
+                let mut pending = self.pending.lock().unwrap();
+                if self.cancelled.is_cancelled() {
+                    return Err(PubkyCoreError::Cancelled);
+                }
+                *pending = Some(flow);
+                other?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +365,34 @@ mod tests {
             slot.finish_poll(generation, flow, &result);
             assert!(slot.flow.is_none(), "old poll restored a cancelled request");
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_active_wait_leaves_the_other_attempt_alone() {
+        let config = || GrantAuthFlowConfig {
+            client_id: "example.app".into(),
+            capabilities: "/pub/example/:rw".into(),
+            relay: Some("http://127.0.0.1:9/inbox".into()),
+            ..Default::default()
+        };
+        let a = begin_auth_flow(config()).unwrap();
+        let b = begin_auth_flow(config()).unwrap();
+        let saved = b.save().unwrap();
+        assert!(a.save().unwrap().authorization_url != saved.authorization_url);
+        let mut wait = Box::pin(a.wait_for_approval());
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(a.save().is_err());
+        a.cancel();
+        assert!(matches!(wait.await, Err(PubkyCoreError::Cancelled)));
+        assert!(b.save().unwrap().authorization_url == saved.authorization_url);
+        b.cancel();
+        let restored = resume_auth_flow(saved).unwrap();
+        assert!(restored.save().is_ok());
+        restored.cancel();
+        assert!(matches!(
+            restored.poll_approval().await,
+            Err(PubkyCoreError::Cancelled)
+        ));
     }
 
     #[test]

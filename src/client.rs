@@ -203,6 +203,7 @@ pub struct NetworkClient {
 }
 
 struct NetworkState {
+    sessions: crate::session::Registry,
     settings: ClientSettings,
     client: Arc<Pubky>,
     http: PubkyHttpClient,
@@ -213,6 +214,7 @@ impl NetworkState {
         let http = settings.build()?;
         Ok(Self {
             settings,
+            sessions: Default::default(),
             client: Arc::new(Pubky::with_client(http.clone())),
             http,
         })
@@ -222,6 +224,7 @@ impl NetworkState {
         #[cfg(test)]
         if let Some(http) = TEST_HTTP.get() {
             return Self {
+                sessions: Default::default(),
                 settings: ClientSettings::default(),
                 client: Arc::new(Pubky::with_client(http.clone())),
                 http: http.clone(),
@@ -278,6 +281,12 @@ impl NetworkClient {
     pub fn configure(&self, config: PubkyClientConfig) -> Result<(), PubkyCoreError> {
         let settings = ClientSettings::try_from(config)?;
         self.rebuild(|_| Ok(settings))
+    }
+
+    /// The current client with its own session registry. Sessions restored
+    /// through one client are never handed out for another.
+    pub(crate) fn scope(&self) -> (Arc<Pubky>, crate::session::Registry) {
+        self.with_state(|state| (state.client.clone(), state.sessions.clone()))
     }
 
     pub fn get_client(&self) -> Arc<Pubky> {
@@ -358,6 +367,21 @@ mod tests {
             })
             .unwrap();
         assert!(!Arc::ptr_eq(&original, &client.get_client()));
+    }
+
+    #[test]
+    fn a_new_client_gets_its_own_session_registry() {
+        let client = NetworkClient::new();
+        let (_, before) = client.scope();
+        assert!(client.switch_network(true).is_ok());
+        assert!(!Arc::ptr_eq(&before, &client.scope().1));
+        let (_, testnet) = client.scope();
+        assert!(client
+            .rebuild(|_| Err(PubkyCoreError::Validation {
+                details: "rejected".into()
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&testnet, &client.scope().1));
     }
 
     #[test]

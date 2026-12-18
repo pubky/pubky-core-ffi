@@ -325,6 +325,96 @@ void*_Nonnull uniffi_pubkycore_fn_clone_eventnotifier(void*_Nonnull ptr, RustCal
 void uniffi_pubkycore_fn_free_eventnotifier(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_CLONE_NATIVEAUTHFLOW
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_CLONE_NATIVEAUTHFLOW
+void*_Nonnull uniffi_pubkycore_fn_clone_nativeauthflow(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FREE_NATIVEAUTHFLOW
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FREE_NATIVEAUTHFLOW
+void uniffi_pubkycore_fn_free_nativeauthflow(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_CANCEL
+void uniffi_pubkycore_fn_method_nativeauthflow_cancel(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_POLL_APPROVAL
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_POLL_APPROVAL
+uint64_t uniffi_pubkycore_fn_method_nativeauthflow_poll_approval(void*_Nonnull ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_SAVE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_SAVE
+RustBuffer uniffi_pubkycore_fn_method_nativeauthflow_save(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_WAIT_FOR_APPROVAL
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVEAUTHFLOW_WAIT_FOR_APPROVAL
+uint64_t uniffi_pubkycore_fn_method_nativeauthflow_wait_for_approval(void*_Nonnull ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_CLONE_NATIVESESSION
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_CLONE_NATIVESESSION
+void*_Nonnull uniffi_pubkycore_fn_clone_nativesession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FREE_NATIVESESSION
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FREE_NATIVESESSION
+void uniffi_pubkycore_fn_free_nativesession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_DELETE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_DELETE
+uint64_t uniffi_pubkycore_fn_method_nativesession_delete(void*_Nonnull ptr, RustBuffer path
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_DOWNLOAD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_DOWNLOAD_FILE
+uint64_t uniffi_pubkycore_fn_method_nativesession_download_file(void*_Nonnull ptr, RustBuffer path, RustBuffer destination, uint64_t max_bytes
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_EXISTS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_EXISTS
+uint64_t uniffi_pubkycore_fn_method_nativesession_exists(void*_Nonnull ptr, RustBuffer path
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_EXPORT_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_EXPORT_SECRET
+uint64_t uniffi_pubkycore_fn_method_nativesession_export_secret(void*_Nonnull ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_GET_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_GET_BYTES
+uint64_t uniffi_pubkycore_fn_method_nativesession_get_bytes(void*_Nonnull ptr, RustBuffer path, uint64_t max_bytes
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_LIST
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_LIST
+uint64_t uniffi_pubkycore_fn_method_nativesession_list(void*_Nonnull ptr, RustBuffer path, RustBuffer options
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_PUBLIC_KEY
+RustBuffer uniffi_pubkycore_fn_method_nativesession_public_key(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_PUT_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_PUT_BYTES
+uint64_t uniffi_pubkycore_fn_method_nativesession_put_bytes(void*_Nonnull ptr, RustBuffer path, RustBuffer content
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_STATS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_STATS
+uint64_t uniffi_pubkycore_fn_method_nativesession_stats(void*_Nonnull ptr, RustBuffer path
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_UPLOAD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_METHOD_NATIVESESSION_UPLOAD_FILE
+uint64_t uniffi_pubkycore_fn_method_nativesession_upload_file(void*_Nonnull ptr, RustBuffer path, RustBuffer source
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_CLONE_PUBKYSTORAGELOCK
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_CLONE_PUBKYSTORAGELOCK
 void*_Nonnull uniffi_pubkycore_fn_clone_pubkystoragelock(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -398,6 +488,11 @@ RustBuffer uniffi_pubkycore_fn_func_await_grant_auth_flow(RustCallStatus *_Nonnu
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_BEGIN_AUTH_FLOW
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_BEGIN_AUTH_FLOW
+void*_Nonnull uniffi_pubkycore_fn_func_begin_auth_flow(RustBuffer config, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_CANCEL_GRANT_AUTH_FLOW
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_CANCEL_GRANT_AUTH_FLOW
 void uniffi_pubkycore_fn_func_cancel_grant_auth_flow(RustCallStatus *_Nonnull out_status
@@ -442,6 +537,11 @@ RustBuffer uniffi_pubkycore_fn_func_delete_with_session(RustBuffer url, RustBuff
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DERIVE_GRANT_ENCRYPTION_KEY
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DERIVE_GRANT_ENCRYPTION_KEY
 RustBuffer uniffi_pubkycore_fn_func_derive_grant_encryption_key(RustBuffer session_secret, RustBuffer path, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_FORGET_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_FORGET_SESSION
+void uniffi_pubkycore_fn_func_forget_session(RustBuffer session_secret, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_GENERATE_MNEMONIC_PHRASE
@@ -512,6 +612,11 @@ RustBuffer uniffi_pubkycore_fn_func_list_grants(RustBuffer session_secret, RustC
 RustBuffer uniffi_pubkycore_fn_func_mnemonic_phrase_to_keypair(RustBuffer mnemonic_phrase, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_OPEN_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_OPEN_SESSION
+uint64_t uniffi_pubkycore_fn_func_open_session(RustBuffer session_secret
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PARSE_AUTH_URL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PARSE_AUTH_URL
 RustBuffer uniffi_pubkycore_fn_func_parse_auth_url(RustBuffer url, RustCallStatus *_Nonnull out_status
@@ -528,6 +633,11 @@ RustBuffer uniffi_pubkycore_fn_func_poll_grant_auth_flow(RustCallStatus *_Nonnul
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_DOWNLOAD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_DOWNLOAD_FILE
+uint64_t uniffi_pubkycore_fn_func_public_download_file(RustBuffer address, RustBuffer destination, uint64_t max_bytes
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_EXISTS
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_EXISTS
 int8_t uniffi_pubkycore_fn_func_public_exists(RustBuffer address, RustCallStatus *_Nonnull out_status
@@ -536,6 +646,11 @@ int8_t uniffi_pubkycore_fn_func_public_exists(RustBuffer address, RustCallStatus
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_GET_BYTES
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_GET_BYTES
 RustBuffer uniffi_pubkycore_fn_func_public_get_bytes(RustBuffer address, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_GET_BYTES_LIMITED
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_GET_BYTES_LIMITED
+uint64_t uniffi_pubkycore_fn_func_public_get_bytes_limited(RustBuffer address, uint64_t max_bytes
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_PUBLIC_LIST
@@ -592,6 +707,11 @@ RustBuffer uniffi_pubkycore_fn_func_resolve_https(RustBuffer public_key, RustCal
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESTORE_GRANT_AUTH_FLOW
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESTORE_GRANT_AUTH_FLOW
 RustBuffer uniffi_pubkycore_fn_func_restore_grant_auth_flow(RustBuffer state, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESUME_AUTH_FLOW
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESUME_AUTH_FLOW
+void*_Nonnull uniffi_pubkycore_fn_func_resume_auth_flow(RustBuffer state, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_REVALIDATE_SESSION
@@ -1041,6 +1161,12 @@ uint16_t uniffi_pubkycore_checksum_func_await_grant_auth_flow(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_BEGIN_AUTH_FLOW
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_BEGIN_AUTH_FLOW
+uint16_t uniffi_pubkycore_checksum_func_begin_auth_flow(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_CANCEL_GRANT_AUTH_FLOW
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_CANCEL_GRANT_AUTH_FLOW
 uint16_t uniffi_pubkycore_checksum_func_cancel_grant_auth_flow(void
@@ -1092,6 +1218,12 @@ uint16_t uniffi_pubkycore_checksum_func_delete_with_session(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DERIVE_GRANT_ENCRYPTION_KEY
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DERIVE_GRANT_ENCRYPTION_KEY
 uint16_t uniffi_pubkycore_checksum_func_derive_grant_encryption_key(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_FORGET_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_FORGET_SESSION
+uint16_t uniffi_pubkycore_checksum_func_forget_session(void
     
 );
 #endif
@@ -1173,6 +1305,12 @@ uint16_t uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_OPEN_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_OPEN_SESSION
+uint16_t uniffi_pubkycore_checksum_func_open_session(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PARSE_AUTH_URL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PARSE_AUTH_URL
 uint16_t uniffi_pubkycore_checksum_func_parse_auth_url(void
@@ -1191,6 +1329,12 @@ uint16_t uniffi_pubkycore_checksum_func_poll_grant_auth_flow(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_DOWNLOAD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_DOWNLOAD_FILE
+uint16_t uniffi_pubkycore_checksum_func_public_download_file(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_EXISTS
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_EXISTS
 uint16_t uniffi_pubkycore_checksum_func_public_exists(void
@@ -1200,6 +1344,12 @@ uint16_t uniffi_pubkycore_checksum_func_public_exists(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_GET_BYTES
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_GET_BYTES
 uint16_t uniffi_pubkycore_checksum_func_public_get_bytes(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_GET_BYTES_LIMITED
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_PUBLIC_GET_BYTES_LIMITED
+uint16_t uniffi_pubkycore_checksum_func_public_get_bytes_limited(void
     
 );
 #endif
@@ -1266,6 +1416,12 @@ uint16_t uniffi_pubkycore_checksum_func_resolve_https(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESTORE_GRANT_AUTH_FLOW
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESTORE_GRANT_AUTH_FLOW
 uint16_t uniffi_pubkycore_checksum_func_restore_grant_auth_flow(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESUME_AUTH_FLOW
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESUME_AUTH_FLOW
+uint16_t uniffi_pubkycore_checksum_func_resume_auth_flow(void
     
 );
 #endif
@@ -1428,6 +1584,90 @@ uint16_t uniffi_pubkycore_checksum_func_validate_mnemonic_phrase(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_VERIFY_CUSTOM_GRANT_PROOF
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_VERIFY_CUSTOM_GRANT_PROOF
 uint16_t uniffi_pubkycore_checksum_func_verify_custom_grant_proof(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_CANCEL
+uint16_t uniffi_pubkycore_checksum_method_nativeauthflow_cancel(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_POLL_APPROVAL
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_POLL_APPROVAL
+uint16_t uniffi_pubkycore_checksum_method_nativeauthflow_poll_approval(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_SAVE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_SAVE
+uint16_t uniffi_pubkycore_checksum_method_nativeauthflow_save(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_WAIT_FOR_APPROVAL
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVEAUTHFLOW_WAIT_FOR_APPROVAL
+uint16_t uniffi_pubkycore_checksum_method_nativeauthflow_wait_for_approval(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_DELETE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_DELETE
+uint16_t uniffi_pubkycore_checksum_method_nativesession_delete(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_DOWNLOAD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_DOWNLOAD_FILE
+uint16_t uniffi_pubkycore_checksum_method_nativesession_download_file(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_EXISTS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_EXISTS
+uint16_t uniffi_pubkycore_checksum_method_nativesession_exists(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_EXPORT_SECRET
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_EXPORT_SECRET
+uint16_t uniffi_pubkycore_checksum_method_nativesession_export_secret(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_GET_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_GET_BYTES
+uint16_t uniffi_pubkycore_checksum_method_nativesession_get_bytes(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_LIST
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_LIST
+uint16_t uniffi_pubkycore_checksum_method_nativesession_list(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_PUBLIC_KEY
+uint16_t uniffi_pubkycore_checksum_method_nativesession_public_key(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_PUT_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_PUT_BYTES
+uint16_t uniffi_pubkycore_checksum_method_nativesession_put_bytes(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_STATS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_STATS
+uint16_t uniffi_pubkycore_checksum_method_nativesession_stats(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_UPLOAD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_METHOD_NATIVESESSION_UPLOAD_FILE
+uint16_t uniffi_pubkycore_checksum_method_nativesession_upload_file(void
     
 );
 #endif

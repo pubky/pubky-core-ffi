@@ -7,6 +7,10 @@ the same UniFFI surface.
 
 | Pubky capability | FFI surface |
 | --- | --- |
+| Shared native sessions | `open_session`, `NativeSession`, `forget_session` |
+| Independent approval attempts | `begin_auth_flow`, `resume_auth_flow`, `NativeAuthFlow` |
+| Cancellable file transfers | `NativeSession.upload_file`, `NativeSession.download_file`, `public_download_file` |
+| Per-call byte limits | `NativeSession.get_bytes`, `public_get_bytes_limited` |
 | PKARR discovery | `configure_client_discovery`, `DiscoveryConfig` |
 | Mainnet/testnet and HTTP configuration | `configure_client`, `switch_network` |
 | Android certificate verifier initialization | `RustlsInit.ensure` (`bindings/android/RustlsInit.kt`) |

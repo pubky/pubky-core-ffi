@@ -650,6 +650,504 @@ public func FfiConverterTypeEventNotifier_lower(_ value: EventNotifier) -> Unsaf
 
 
 
+/**
+ * One independent grant request. Save before waiting if it must survive a restart.
+ */
+public protocol NativeAuthFlowProtocol: AnyObject, Sendable {
+    
+    func cancel() 
+    
+    func pollApproval() async throws  -> NativeSession?
+    
+    func save() throws  -> GrantAuthFlowStateRecord
+    
+    func waitForApproval() async throws  -> NativeSession
+    
+}
+/**
+ * One independent grant request. Save before waiting if it must survive a restart.
+ */
+open class NativeAuthFlow: NativeAuthFlowProtocol, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_pubkycore_fn_clone_nativeauthflow(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_pubkycore_fn_free_nativeauthflow(pointer, $0) }
+    }
+
+    
+
+    
+open func cancel()  {try! rustCall() {
+    uniffi_pubkycore_fn_method_nativeauthflow_cancel(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+open func pollApproval()async throws  -> NativeSession?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativeauthflow_poll_approval(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_rust_buffer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_rust_buffer,
+            completeFunc: ffi_pubkycore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_pubkycore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeNativeSession.lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+open func save()throws  -> GrantAuthFlowStateRecord  {
+    return try  FfiConverterTypeGrantAuthFlowStateRecord_lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
+    uniffi_pubkycore_fn_method_nativeauthflow_save(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func waitForApproval()async throws  -> NativeSession  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativeauthflow_wait_for_approval(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_pointer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_pointer,
+            completeFunc: ffi_pubkycore_rust_future_complete_pointer,
+            freeFunc: ffi_pubkycore_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeNativeSession_lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeAuthFlow: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = NativeAuthFlow
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeAuthFlow {
+        return NativeAuthFlow(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: NativeAuthFlow) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeAuthFlow {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: NativeAuthFlow, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeAuthFlow_lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeAuthFlow {
+    return try FfiConverterTypeNativeAuthFlow.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeAuthFlow_lower(_ value: NativeAuthFlow) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeNativeAuthFlow.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A live SDK session. Release the object to drop the caller's reference.
+ * All operations stay on the original network.
+ */
+public protocol NativeSessionProtocol: AnyObject, Sendable {
+    
+    func delete(path: String) async throws 
+    
+    func downloadFile(path: String, destination: String, maxBytes: UInt64) async throws 
+    
+    func exists(path: String) async throws  -> Bool
+    
+    /**
+     * Store the returned credential only in secure storage.
+     */
+    func exportSecret() async throws  -> String
+    
+    func getBytes(path: String, maxBytes: UInt64) async throws  -> Data
+    
+    func list(path: String, options: StorageListOptions) async throws  -> StorageListPage
+    
+    func publicKey()  -> String
+    
+    func putBytes(path: String, content: Data) async throws 
+    
+    func stats(path: String) async throws  -> StorageResourceStats?
+    
+    /**
+     * Stream once. A transport failure may leave the remote outcome unknown.
+     */
+    func uploadFile(path: String, source: String) async throws 
+    
+}
+/**
+ * A live SDK session. Release the object to drop the caller's reference.
+ * All operations stay on the original network.
+ */
+open class NativeSession: NativeSessionProtocol, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_pubkycore_fn_clone_nativesession(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_pubkycore_fn_free_nativesession(pointer, $0) }
+    }
+
+    
+
+    
+open func delete(path: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_delete(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_void,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_void,
+            completeFunc: ffi_pubkycore_rust_future_complete_void,
+            freeFunc: ffi_pubkycore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+open func downloadFile(path: String, destination: String, maxBytes: UInt64)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_download_file(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path),FfiConverterString.lower(destination),FfiConverterUInt64.lower(maxBytes)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_void,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_void,
+            completeFunc: ffi_pubkycore_rust_future_complete_void,
+            freeFunc: ffi_pubkycore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+open func exists(path: String)async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_exists(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_i8,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_i8,
+            completeFunc: ffi_pubkycore_rust_future_complete_i8,
+            freeFunc: ffi_pubkycore_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+    /**
+     * Store the returned credential only in secure storage.
+     */
+open func exportSecret()async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_export_secret(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_rust_buffer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_rust_buffer,
+            completeFunc: ffi_pubkycore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_pubkycore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+open func getBytes(path: String, maxBytes: UInt64)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_get_bytes(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path),FfiConverterUInt64.lower(maxBytes)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_rust_buffer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_rust_buffer,
+            completeFunc: ffi_pubkycore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_pubkycore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+open func list(path: String, options: StorageListOptions)async throws  -> StorageListPage  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_list(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path),FfiConverterTypeStorageListOptions_lower(options)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_rust_buffer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_rust_buffer,
+            completeFunc: ffi_pubkycore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_pubkycore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeStorageListPage_lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+open func publicKey() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_pubkycore_fn_method_nativesession_public_key(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func putBytes(path: String, content: Data)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_put_bytes(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path),FfiConverterData.lower(content)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_void,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_void,
+            completeFunc: ffi_pubkycore_rust_future_complete_void,
+            freeFunc: ffi_pubkycore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+open func stats(path: String)async throws  -> StorageResourceStats?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_stats(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_rust_buffer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_rust_buffer,
+            completeFunc: ffi_pubkycore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_pubkycore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeStorageResourceStats.lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+    /**
+     * Stream once. A transport failure may leave the remote outcome unknown.
+     */
+open func uploadFile(path: String, source: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_method_nativesession_upload_file(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(path),FfiConverterString.lower(source)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_void,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_void,
+            completeFunc: ffi_pubkycore_rust_future_complete_void,
+            freeFunc: ffi_pubkycore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
+    
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeSession: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = NativeSession
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeSession {
+        return NativeSession(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: NativeSession) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeSession {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: NativeSession, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeSession_lift(_ pointer: UnsafeMutableRawPointer) throws -> NativeSession {
+    return try FfiConverterTypeNativeSession.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeSession_lower(_ value: NativeSession) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeNativeSession.lower(value)
+}
+
+
+
+
+
+
 public protocol PubkyStorageLockProtocol: AnyObject, Sendable {
     
     func delete() throws 
@@ -2654,6 +3152,9 @@ public enum PubkyCoreError: Swift.Error {
     )
     case Oversized(limit: UInt64, details: String
     )
+    case FileIo(details: String
+    )
+    case Cancelled
 }
 
 
@@ -2709,6 +3210,10 @@ public struct FfiConverterTypePubkyCoreError: FfiConverterRustBuffer {
             limit: try FfiConverterUInt64.read(from: &buf), 
             details: try FfiConverterString.read(from: &buf)
             )
+        case 12: return .FileIo(
+            details: try FfiConverterString.read(from: &buf)
+            )
+        case 13: return .Cancelled
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2781,6 +3286,15 @@ public struct FfiConverterTypePubkyCoreError: FfiConverterRustBuffer {
             FfiConverterUInt64.write(limit, into: &buf)
             FfiConverterString.write(details, into: &buf)
             
+        
+        case let .FileIo(details):
+            writeInt(&buf, Int32(12))
+            FfiConverterString.write(details, into: &buf)
+            
+        
+        case .Cancelled:
+            writeInt(&buf, Int32(13))
+        
         }
     }
 }
@@ -3498,6 +4012,30 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeNativeSession: FfiConverterRustBuffer {
+    typealias SwiftType = NativeSession?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNativeSession.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNativeSession.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeStorageResourceStats: FfiConverterRustBuffer {
     typealias SwiftType = StorageResourceStats?
 
@@ -3689,6 +4227,79 @@ fileprivate struct FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuff
         return seq
     }
 }
+private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0
+private let UNIFFI_RUST_FUTURE_POLL_MAYBE_READY: Int8 = 1
+
+fileprivate let uniffiContinuationHandleMap = UniffiHandleMap<UnsafeContinuation<Int8, Never>>()
+
+// A cancellation handler may run concurrently with the operation. Disarm
+// it before freeing the native handle, even if cancellation arrives late.
+private final class PubkyFutureCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (() -> Void)?
+
+    init(_ action: @escaping () -> Void) { self.action = action }
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        action?()
+    }
+
+    func disarm() {
+        lock.lock()
+        action = nil
+        lock.unlock()
+    }
+}
+
+fileprivate func uniffiRustCallAsync<F, T>(
+    rustFutureFunc: () -> UInt64,
+    pollFunc: (UInt64, @escaping UniffiRustFutureContinuationCallback, UInt64) -> (),
+    cancelFunc: @escaping (UInt64) -> (),
+    completeFunc: (UInt64, UnsafeMutablePointer<RustCallStatus>) -> F,
+    freeFunc: (UInt64) -> (),
+    liftFunc: (F) throws -> T,
+    errorHandler: ((RustBuffer) throws -> Swift.Error)?
+) async throws -> T {
+    // Make sure to call the ensure init function since future creation doesn't have a
+    // RustCallStatus param, so doesn't use makeRustCall()
+    uniffiEnsurePubkycoreInitialized()
+    let rustFuture = rustFutureFunc()
+    let cancellation = PubkyFutureCancellation { cancelFunc(rustFuture) }
+    defer {
+        cancellation.disarm()
+        freeFunc(rustFuture)
+    }
+    try await withTaskCancellationHandler(operation: {
+        var pollResult: Int8
+        repeat {
+            pollResult = await withUnsafeContinuation {
+                pollFunc(
+                    rustFuture,
+                    uniffiFutureContinuationCallback,
+                    uniffiContinuationHandleMap.insert(obj: $0)
+                )
+            }
+        } while pollResult != UNIFFI_RUST_FUTURE_POLL_READY
+        try Task.checkCancellation()
+    }, onCancel: { cancellation.cancel() })
+
+    return try liftFunc(makeRustCall(
+        { completeFunc(rustFuture, $0) },
+        errorHandler: errorHandler
+    ))
+}
+
+// Callback handlers for an async calls.  These are invoked by Rust when the future is ready.  They
+// lift the return value or error and resume the suspended function.
+fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: Int8) {
+    if let continuation = try? uniffiContinuationHandleMap.remove(handle: handle) {
+        continuation.resume(returning: pollResult)
+    } else {
+        print("uniffiFutureContinuationCallback invalid handle")
+    }
+}
 public func auth(url: String, secretKey: String) -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
     uniffi_pubkycore_fn_func_auth(
@@ -3727,6 +4338,13 @@ public func awaitGrantAuthApproval() -> [String]  {
 public func awaitGrantAuthFlow()throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
     uniffi_pubkycore_fn_func_await_grant_auth_flow($0
+    )
+})
+}
+public func beginAuthFlow(config: GrantAuthFlowConfig)throws  -> NativeAuthFlow  {
+    return try  FfiConverterTypeNativeAuthFlow_lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
+    uniffi_pubkycore_fn_func_begin_auth_flow(
+        FfiConverterTypeGrantAuthFlowConfig_lower(config),$0
     )
 })
 }
@@ -3807,6 +4425,16 @@ public func deriveGrantEncryptionKey(sessionSecret: String, path: String)throws 
         FfiConverterString.lower(path),$0
     )
 })
+}
+/**
+ * Stop reusing this grant for future imports on the current client.
+ * Already issued handles stay usable until dropped or remotely revoked.
+ */
+public func forgetSession(sessionSecret: String)  {try! rustCall() {
+    uniffi_pubkycore_fn_func_forget_session(
+        FfiConverterString.lower(sessionSecret),$0
+    )
+}
 }
 public func generateMnemonicPhrase() -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
@@ -3908,6 +4536,21 @@ public func mnemonicPhraseToKeypair(mnemonicPhrase: String) -> [String]  {
     )
 })
 }
+public func openSession(sessionSecret: String)async throws  -> NativeSession  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_func_open_session(FfiConverterString.lower(sessionSecret)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_pointer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_pointer,
+            completeFunc: ffi_pubkycore_rust_future_complete_pointer,
+            freeFunc: ffi_pubkycore_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeNativeSession_lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
 public func parseAuthUrl(url: String) -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
     uniffi_pubkycore_fn_func_parse_auth_url(
@@ -3931,6 +4574,21 @@ public func pollGrantAuthFlow()throws  -> String?  {
     )
 })
 }
+public func publicDownloadFile(address: String, destination: String, maxBytes: UInt64)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_func_public_download_file(FfiConverterString.lower(address),FfiConverterString.lower(destination),FfiConverterUInt64.lower(maxBytes)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_void,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_void,
+            completeFunc: ffi_pubkycore_rust_future_complete_void,
+            freeFunc: ffi_pubkycore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
+}
 public func publicExists(address: String)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
     uniffi_pubkycore_fn_func_public_exists(
@@ -3947,6 +4605,21 @@ public func publicGetBytes(address: String)throws  -> Data  {
         FfiConverterString.lower(address),$0
     )
 })
+}
+public func publicGetBytesLimited(address: String, maxBytes: UInt64)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_pubkycore_fn_func_public_get_bytes_limited(FfiConverterString.lower(address),FfiConverterUInt64.lower(maxBytes)
+                )
+            },
+            pollFunc: ffi_pubkycore_rust_future_poll_rust_buffer,
+            cancelFunc: ffi_pubkycore_rust_future_cancel_rust_buffer,
+            completeFunc: ffi_pubkycore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_pubkycore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypePubkyCoreError_lift
+        )
 }
 public func publicList(address: String, options: StorageListOptions)throws  -> StorageListPage  {
     return try  FfiConverterTypeStorageListPage_lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
@@ -4037,6 +4710,13 @@ public func resolveHttps(publicKey: String) -> [String]  {
 public func restoreGrantAuthFlow(state: GrantAuthFlowStateRecord)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
     uniffi_pubkycore_fn_func_restore_grant_auth_flow(
+        FfiConverterTypeGrantAuthFlowStateRecord_lower(state),$0
+    )
+})
+}
+public func resumeAuthFlow(state: GrantAuthFlowStateRecord)throws  -> NativeAuthFlow  {
+    return try  FfiConverterTypeNativeAuthFlow_lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
+    uniffi_pubkycore_fn_func_resume_auth_flow(
         FfiConverterTypeGrantAuthFlowStateRecord_lower(state),$0
     )
 })
@@ -4302,6 +4982,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_await_grant_auth_flow() != 22459) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_pubkycore_checksum_func_begin_auth_flow() != 57268) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_pubkycore_checksum_func_cancel_grant_auth_flow() != 6340) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4327,6 +5010,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_func_forget_session() != 57329) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398) {
@@ -4368,6 +5054,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair() != 59088) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_pubkycore_checksum_func_open_session() != 41796) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_pubkycore_checksum_func_parse_auth_url() != 47180) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4377,10 +5066,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_poll_grant_auth_flow() != 37294) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_pubkycore_checksum_func_public_download_file() != 1763) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_pubkycore_checksum_func_public_exists() != 25987) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_public_get_bytes() != 9342) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_func_public_get_bytes_limited() != 6883) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_public_list() != 50453) {
@@ -4414,6 +5109,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_restore_grant_auth_flow() != 51482) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_func_resume_auth_flow() != 8292) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_revalidate_session() != 12593) {
@@ -4495,6 +5193,48 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_verify_custom_grant_proof() != 56177) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativeauthflow_cancel() != 3121) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativeauthflow_poll_approval() != 50910) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativeauthflow_save() != 1419) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativeauthflow_wait_for_approval() != 52996) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_delete() != 27121) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_download_file() != 21328) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_exists() != 24393) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_export_secret() != 29579) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_get_bytes() != 50782) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_list() != 14950) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_public_key() != 22929) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_put_bytes() != 30834) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_stats() != 60242) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_method_nativesession_upload_file() != 9905) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_method_pubkystoragelock_delete() != 553) {
