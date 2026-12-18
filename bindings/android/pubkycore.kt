@@ -920,6 +920,12 @@ internal open class UniffiVTableCallbackInterfacePubkyEventStreamListener(
 
 
 
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -960,6 +966,8 @@ fun uniffi_pubkycore_checksum_func_delete_file(
 fun uniffi_pubkycore_checksum_func_delete_with_session(
 ): Short
 fun uniffi_pubkycore_checksum_func_derive_grant_encryption_key(
+): Short
+fun uniffi_pubkycore_checksum_func_edit_dns_records(
 ): Short
 fun uniffi_pubkycore_checksum_func_generate_mnemonic_phrase(
 ): Short
@@ -1013,7 +1021,11 @@ fun uniffi_pubkycore_checksum_func_remove_event_listener(
 ): Short
 fun uniffi_pubkycore_checksum_func_republish_homeserver(
 ): Short
+fun uniffi_pubkycore_checksum_func_republish_packet(
+): Short
 fun uniffi_pubkycore_checksum_func_resolve(
+): Short
+fun uniffi_pubkycore_checksum_func_resolve_dns_records(
 ): Short
 fun uniffi_pubkycore_checksum_func_resolve_https(
 ): Short
@@ -1190,6 +1202,8 @@ fun uniffi_pubkycore_fn_func_delete_with_session(`url`: RustBuffer.ByValue,`sess
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_derive_grant_encryption_key(`sessionSecret`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_edit_dns_records(`secretKey`: RustBuffer.ByValue,`changesJson`: RustBuffer.ByValue,`knownPacket`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_generate_mnemonic_phrase(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_generate_mnemonic_phrase_and_keypair(uniffi_out_err: UniffiRustCallStatus, 
@@ -1242,7 +1256,11 @@ fun uniffi_pubkycore_fn_func_remove_event_listener(uniffi_out_err: UniffiRustCal
 ): Unit
 fun uniffi_pubkycore_fn_func_republish_homeserver(`secretKey`: RustBuffer.ByValue,`homeserver`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_republish_packet(`publicKey`: RustBuffer.ByValue,`knownPacket`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_resolve(`publicKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_resolve_dns_records(`publicKey`: RustBuffer.ByValue,`knownPacket`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_resolve_https(`publicKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1467,6 +1485,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_func_edit_dns_records() != 9577.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1545,7 +1566,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_republish_homeserver() != 20001.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_func_republish_packet() != 3688.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_func_resolve() != 873.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_func_resolve_dns_records() != 44830.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_resolve_https() != 34852.toShort()) {
@@ -4521,6 +4548,36 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     )
     }
     
+
+        /**
+         * * Adds and removes DNS records and publishes the packet.
+         * *
+         * * `changes_json` is `{"add": [record], "remove": [record]}`, where a record is
+         * * `{"name", "type", "ttl", "value", "priority"?}`. Every other record in the
+         * * packet, including `_pubky`, is kept. If the network cannot be read the edit
+         * * is refused. If a newer packet appears while publishing, the edit is
+         * * re-applied on top of it.
+         * *
+         * * Each edit rewrites the key's whole signed packet. Writes made through this
+         * * library for the same key run one at a time. Other writers are not
+         * * coordinated: the same key on another device or in another app, and the
+         * * SDK's own background homeserver publish after sign-in. If one of them
+         * * writes at about the same time, the later write wins and the other's changes
+         * * are lost without an error. Calling `resolve_dns_records` right before an
+         * * edit and editing a key from one place at a time makes this less likely.
+         * *
+         * * @returns `[error, json]` with the same JSON as `resolve_dns_records` for the
+         * * published packet. Errors start with a `PKDNS_*` code.
+         * *
+         */ fun `editDnsRecords`(`secretKey`: kotlin.String, `changesJson`: kotlin.String, `knownPacket`: kotlin.String?): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_edit_dns_records(
+        FfiConverterString.lower(`secretKey`),FfiConverterString.lower(`changesJson`),FfiConverterOptionalString.lower(`knownPacket`),_status)
+}
+    )
+    }
+    
  fun `generateMnemonicPhrase`(): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
     uniffiRustCall() { _status ->
@@ -4782,6 +4839,27 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     
 
         /**
+         * * Re-announces a key's current packet to the DHT without re-signing it, so
+         * * records do not expire when nobody else republishes them.
+         * *
+         * * Needs no secret key and never changes the packet, so it cannot overwrite a
+         * * newer edit. `known_packet` (a stored `signed_packet`) is re-announced when
+         * * the network no longer has the packet.
+         * *
+         * * @returns `[error, json]` with the same JSON as `resolve_dns_records` plus
+         * * `republished` (false when there is nothing to republish).
+         * *
+         */ fun `republishPacket`(`publicKey`: kotlin.String, `knownPacket`: kotlin.String?): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_republish_packet(
+        FfiConverterString.lower(`publicKey`),FfiConverterOptionalString.lower(`knownPacket`),_status)
+}
+    )
+    }
+    
+
+        /**
          * * Resolve a signed packet from a public key
          * * @param public_key The public key to resolve
          * * @returns A vector with two elements: the first element is a boolean indicating success or failure,
@@ -4792,6 +4870,29 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_resolve(
         FfiConverterString.lower(`publicKey`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * * Reads the A, AAAA, CNAME, MX and TXT records a key publishes.
+         * *
+         * * Records under `_pubky` and other record types are not listed but counted in
+         * * `other_records`; editing never drops them.
+         * *
+         * * `known_packet` is an optional `signed_packet` returned earlier; the most
+         * * recent of it, the network and the local cache is reported.
+         * *
+         * * @returns `[error, json]`. The JSON has `public_key`, `found`, `timestamp`,
+         * * `signed_packet` (hex, to store for `known_packet`), `packet_size` (bytes of
+         * * the 1000 allowed), `records` and `other_records`.
+         * *
+         */ fun `resolveDnsRecords`(`publicKey`: kotlin.String, `knownPacket`: kotlin.String?): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_resolve_dns_records(
+        FfiConverterString.lower(`publicKey`),FfiConverterOptionalString.lower(`knownPacket`),_status)
 }
     )
     }

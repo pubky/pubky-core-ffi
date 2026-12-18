@@ -3717,6 +3717,36 @@ public func deriveGrantEncryptionKey(sessionSecret: String, path: String)throws 
     )
 })
 }
+/**
+ * * Adds and removes DNS records and publishes the packet.
+ * *
+ * * `changes_json` is `{"add": [record], "remove": [record]}`, where a record is
+ * * `{"name", "type", "ttl", "value", "priority"?}`. Every other record in the
+ * * packet, including `_pubky`, is kept. If the network cannot be read the edit
+ * * is refused. If a newer packet appears while publishing, the edit is
+ * * re-applied on top of it.
+ * *
+ * * Each edit rewrites the key's whole signed packet. Writes made through this
+ * * library for the same key run one at a time. Other writers are not
+ * * coordinated: the same key on another device or in another app, and the
+ * * SDK's own background homeserver publish after sign-in. If one of them
+ * * writes at about the same time, the later write wins and the other's changes
+ * * are lost without an error. Calling `resolve_dns_records` right before an
+ * * edit and editing a key from one place at a time makes this less likely.
+ * *
+ * * @returns `[error, json]` with the same JSON as `resolve_dns_records` for the
+ * * published packet. Errors start with a `PKDNS_*` code.
+ * *
+ */
+public func editDnsRecords(secretKey: String, changesJson: String, knownPacket: String?) -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_pubkycore_fn_func_edit_dns_records(
+        FfiConverterString.lower(secretKey),
+        FfiConverterString.lower(changesJson),
+        FfiConverterOptionString.lower(knownPacket),$0
+    )
+})
+}
 public func generateMnemonicPhrase() -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
     uniffi_pubkycore_fn_func_generate_mnemonic_phrase($0
@@ -3923,6 +3953,26 @@ public func republishHomeserver(secretKey: String, homeserver: String) -> [Strin
 })
 }
 /**
+ * * Re-announces a key's current packet to the DHT without re-signing it, so
+ * * records do not expire when nobody else republishes them.
+ * *
+ * * Needs no secret key and never changes the packet, so it cannot overwrite a
+ * * newer edit. `known_packet` (a stored `signed_packet`) is re-announced when
+ * * the network no longer has the packet.
+ * *
+ * * @returns `[error, json]` with the same JSON as `resolve_dns_records` plus
+ * * `republished` (false when there is nothing to republish).
+ * *
+ */
+public func republishPacket(publicKey: String, knownPacket: String?) -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_pubkycore_fn_func_republish_packet(
+        FfiConverterString.lower(publicKey),
+        FfiConverterOptionString.lower(knownPacket),$0
+    )
+})
+}
+/**
  * * Resolve a signed packet from a public key
  * * @param public_key The public key to resolve
  * * @returns A vector with two elements: the first element is a boolean indicating success or failure,
@@ -3933,6 +3983,28 @@ public func resolve(publicKey: String) -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
     uniffi_pubkycore_fn_func_resolve(
         FfiConverterString.lower(publicKey),$0
+    )
+})
+}
+/**
+ * * Reads the A, AAAA, CNAME, MX and TXT records a key publishes.
+ * *
+ * * Records under `_pubky` and other record types are not listed but counted in
+ * * `other_records`; editing never drops them.
+ * *
+ * * `known_packet` is an optional `signed_packet` returned earlier; the most
+ * * recent of it, the network and the local cache is reported.
+ * *
+ * * @returns `[error, json]`. The JSON has `public_key`, `found`, `timestamp`,
+ * * `signed_packet` (hex, to store for `known_packet`), `packet_size` (bytes of
+ * * the 1000 allowed), `records` and `other_records`.
+ * *
+ */
+public func resolveDnsRecords(publicKey: String, knownPacket: String?) -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_pubkycore_fn_func_resolve_dns_records(
+        FfiConverterString.lower(publicKey),
+        FfiConverterOptionString.lower(knownPacket),$0
     )
 })
 }
@@ -4235,6 +4307,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_pubkycore_checksum_func_edit_dns_records() != 9577) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4313,7 +4388,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_republish_homeserver() != 20001) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_pubkycore_checksum_func_republish_packet() != 3688) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_pubkycore_checksum_func_resolve() != 873) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_func_resolve_dns_records() != 44830) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_resolve_https() != 34852) {

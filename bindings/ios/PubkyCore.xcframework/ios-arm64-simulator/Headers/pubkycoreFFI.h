@@ -439,6 +439,11 @@ RustBuffer uniffi_pubkycore_fn_func_delete_with_session(RustBuffer url, RustBuff
 RustBuffer uniffi_pubkycore_fn_func_derive_grant_encryption_key(RustBuffer session_secret, RustBuffer path, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_EDIT_DNS_RECORDS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_EDIT_DNS_RECORDS
+RustBuffer uniffi_pubkycore_fn_func_edit_dns_records(RustBuffer secret_key, RustBuffer changes_json, RustBuffer known_packet, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_GENERATE_MNEMONIC_PHRASE
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_GENERATE_MNEMONIC_PHRASE
 RustBuffer uniffi_pubkycore_fn_func_generate_mnemonic_phrase(RustCallStatus *_Nonnull out_status
@@ -574,9 +579,19 @@ void uniffi_pubkycore_fn_func_remove_event_listener(RustCallStatus *_Nonnull out
 RustBuffer uniffi_pubkycore_fn_func_republish_homeserver(RustBuffer secret_key, RustBuffer homeserver, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_REPUBLISH_PACKET
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_REPUBLISH_PACKET
+RustBuffer uniffi_pubkycore_fn_func_republish_packet(RustBuffer public_key, RustBuffer known_packet, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESOLVE
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESOLVE
 RustBuffer uniffi_pubkycore_fn_func_resolve(RustBuffer public_key, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESOLVE_DNS_RECORDS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESOLVE_DNS_RECORDS
+RustBuffer uniffi_pubkycore_fn_func_resolve_dns_records(RustBuffer public_key, RustBuffer known_packet, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_RESOLVE_HTTPS
@@ -1084,6 +1099,12 @@ uint16_t uniffi_pubkycore_checksum_func_derive_grant_encryption_key(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_EDIT_DNS_RECORDS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_EDIT_DNS_RECORDS
+uint16_t uniffi_pubkycore_checksum_func_edit_dns_records(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_GENERATE_MNEMONIC_PHRASE
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_GENERATE_MNEMONIC_PHRASE
 uint16_t uniffi_pubkycore_checksum_func_generate_mnemonic_phrase(void
@@ -1240,9 +1261,21 @@ uint16_t uniffi_pubkycore_checksum_func_republish_homeserver(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_REPUBLISH_PACKET
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_REPUBLISH_PACKET
+uint16_t uniffi_pubkycore_checksum_func_republish_packet(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESOLVE
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESOLVE
 uint16_t uniffi_pubkycore_checksum_func_resolve(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESOLVE_DNS_RECORDS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_RESOLVE_DNS_RECORDS
+uint16_t uniffi_pubkycore_checksum_func_resolve_dns_records(void
     
 );
 #endif

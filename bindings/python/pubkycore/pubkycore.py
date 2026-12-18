@@ -501,6 +501,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_edit_dns_records() != 9577:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase_and_keypair() != 13119:
@@ -553,7 +555,11 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_republish_homeserver() != 20001:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_republish_packet() != 3688:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_resolve() != 873:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_resolve_dns_records() != 44830:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_resolve_https() != 34852:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -887,6 +893,13 @@ _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_edit_dns_records.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_edit_dns_records.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_generate_mnemonic_phrase.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -1024,11 +1037,23 @@ _UniffiLib.uniffi_pubkycore_fn_func_republish_homeserver.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_republish_homeserver.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_republish_packet.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_republish_packet.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_resolve.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_resolve.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_resolve_dns_records.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_resolve_dns_records.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_resolve_https.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1503,6 +1528,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_delete_with_session.restype = ctypes.c
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_edit_dns_records.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_edit_dns_records.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.restype = ctypes.c_uint16
@@ -1581,9 +1609,15 @@ _UniffiLib.uniffi_pubkycore_checksum_func_remove_event_listener.restype = ctypes
 _UniffiLib.uniffi_pubkycore_checksum_func_republish_homeserver.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_republish_homeserver.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_republish_packet.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_republish_packet.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_resolve.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_resolve.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_resolve_dns_records.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_resolve_dns_records.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_resolve_https.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_resolve_https.restype = ctypes.c_uint16
@@ -4324,6 +4358,41 @@ def derive_grant_encryption_key(session_secret: "str",path: "str") -> "typing.Op
         _UniffiConverterString.lower(path)))
 
 
+def edit_dns_records(secret_key: "str",changes_json: "str",known_packet: "typing.Optional[str]") -> "typing.List[str]":
+    """
+    * Adds and removes DNS records and publishes the packet.
+    *
+    * `changes_json` is `{"add": [record], "remove": [record]}`, where a record is
+    * `{"name", "type", "ttl", "value", "priority"?}`. Every other record in the
+    * packet, including `_pubky`, is kept. If the network cannot be read the edit
+    * is refused. If a newer packet appears while publishing, the edit is
+    * re-applied on top of it.
+    *
+    * Each edit rewrites the key's whole signed packet. Writes made through this
+    * library for the same key run one at a time. Other writers are not
+    * coordinated: the same key on another device or in another app, and the
+    * SDK's own background homeserver publish after sign-in. If one of them
+    * writes at about the same time, the later write wins and the other's changes
+    * are lost without an error. Calling `resolve_dns_records` right before an
+    * edit and editing a key from one place at a time makes this less likely.
+    *
+    * @returns `[error, json]` with the same JSON as `resolve_dns_records` for the
+    * published packet. Errors start with a `PKDNS_*` code.
+    *
+    """
+
+    _UniffiConverterString.check_lower(secret_key)
+    
+    _UniffiConverterString.check_lower(changes_json)
+    
+    _UniffiConverterOptionalString.check_lower(known_packet)
+    
+    return _UniffiConverterSequenceString.lift(_uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_edit_dns_records,
+        _UniffiConverterString.lower(secret_key),
+        _UniffiConverterString.lower(changes_json),
+        _UniffiConverterOptionalString.lower(known_packet)))
+
+
 def generate_mnemonic_phrase() -> "typing.List[str]":
     return _UniffiConverterSequenceString.lift(_uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_generate_mnemonic_phrase,))
 
@@ -4549,6 +4618,29 @@ def republish_homeserver(secret_key: "str",homeserver: "str") -> "typing.List[st
         _UniffiConverterString.lower(homeserver)))
 
 
+def republish_packet(public_key: "str",known_packet: "typing.Optional[str]") -> "typing.List[str]":
+    """
+    * Re-announces a key's current packet to the DHT without re-signing it, so
+    * records do not expire when nobody else republishes them.
+    *
+    * Needs no secret key and never changes the packet, so it cannot overwrite a
+    * newer edit. `known_packet` (a stored `signed_packet`) is re-announced when
+    * the network no longer has the packet.
+    *
+    * @returns `[error, json]` with the same JSON as `resolve_dns_records` plus
+    * `republished` (false when there is nothing to republish).
+    *
+    """
+
+    _UniffiConverterString.check_lower(public_key)
+    
+    _UniffiConverterOptionalString.check_lower(known_packet)
+    
+    return _UniffiConverterSequenceString.lift(_uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_republish_packet,
+        _UniffiConverterString.lower(public_key),
+        _UniffiConverterOptionalString.lower(known_packet)))
+
+
 def resolve(public_key: "str") -> "typing.List[str]":
     """
     * Resolve a signed packet from a public key
@@ -4562,6 +4654,31 @@ def resolve(public_key: "str") -> "typing.List[str]":
     
     return _UniffiConverterSequenceString.lift(_uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_resolve,
         _UniffiConverterString.lower(public_key)))
+
+
+def resolve_dns_records(public_key: "str",known_packet: "typing.Optional[str]") -> "typing.List[str]":
+    """
+    * Reads the A, AAAA, CNAME, MX and TXT records a key publishes.
+    *
+    * Records under `_pubky` and other record types are not listed but counted in
+    * `other_records`; editing never drops them.
+    *
+    * `known_packet` is an optional `signed_packet` returned earlier; the most
+    * recent of it, the network and the local cache is reported.
+    *
+    * @returns `[error, json]`. The JSON has `public_key`, `found`, `timestamp`,
+    * `signed_packet` (hex, to store for `known_packet`), `packet_size` (bytes of
+    * the 1000 allowed), `records` and `other_records`.
+    *
+    """
+
+    _UniffiConverterString.check_lower(public_key)
+    
+    _UniffiConverterOptionalString.check_lower(known_packet)
+    
+    return _UniffiConverterSequenceString.lift(_uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_resolve_dns_records,
+        _UniffiConverterString.lower(public_key),
+        _UniffiConverterOptionalString.lower(known_packet)))
 
 
 def resolve_https(public_key: "str") -> "typing.List[str]":
@@ -4895,6 +5012,7 @@ __all__ = [
     "delete_file",
     "delete_with_session",
     "derive_grant_encryption_key",
+    "edit_dns_records",
     "generate_mnemonic_phrase",
     "generate_mnemonic_phrase_and_keypair",
     "generate_secret_key",
@@ -4921,7 +5039,9 @@ __all__ = [
     "put_with_session",
     "remove_event_listener",
     "republish_homeserver",
+    "republish_packet",
     "resolve",
+    "resolve_dns_records",
     "resolve_https",
     "restore_grant_auth_flow",
     "revalidate_session",
