@@ -1320,16 +1320,24 @@ mod event_notifier_tests {
         // Other tests share the runtime, so count its tasks in a process
         // that runs only this test.
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "event_notifier_tests::generate_secret_key_leaves_no_task_behind",
                     "--test-threads=1",
                 ])
                 .env(CHILD, "1")
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // libtest also exits successfully when --exact matches no test,
+            // so require that exactly this one test ran and passed.
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "child run failed or did not run exactly one test\n\
+                 --- stdout ---\n{stdout}\n--- stderr ---\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         }
         let before = TOKIO_RUNTIME.metrics().num_alive_tasks();
