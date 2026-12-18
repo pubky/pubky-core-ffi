@@ -129,10 +129,10 @@ pip install .
 \`\`\`python
 import json
 
-from pubkycore import *
+from pubkycore.pubkycore import generate_secret_key
 
-# Every call returns [error, payload]. error is "false" on success and
-# "true" on failure.
+# generate_secret_key returns [error, payload]. error is "false" on success
+# and "true" on failure.
 error, payload = generate_secret_key()
 if error == "false":
     keypair = json.loads(payload)
