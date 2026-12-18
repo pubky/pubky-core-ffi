@@ -57,6 +57,9 @@ const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
 /// The store namespace holding approvals the user confirmed and the app has not received yet,
 /// one per identity, keyed by request hash (signer host guide 3.2).
 const PENDING_NS: &str = "pubky-core-ffi/dispatch-pending/";
+/// How long a confirmed approval is kept for delivery: the app's relay channel and auth
+/// request are long gone after it.
+const PENDING_TTL_SECS: u64 = 60 * 60;
 /// The store namespace holding the Dispatch each identity this device signs for is enrolled at,
 /// so a request can be reviewed before the user unlocks the identity's secret key.
 const ORIGIN_NS: &str = "pubky-core-ffi/dispatch-origin";
@@ -112,6 +115,7 @@ pub fn dispatch_review_request(
         let identity = pubky::PublicKey::try_from(public_key.as_str())
             .map_err(|_| validation("not a Pubky public key"))?
             .z32();
+        request.check_signer(&identity)?;
         let store = open_store(&store_dir, &store_key)?;
         let origin = load_origin(&store, &identity)?;
         let enrolled = origin.is_some();
@@ -165,39 +169,22 @@ pub fn dispatch_approve_request(
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
+        request.check_signer(&identity)?;
 
-        let mut signer = match open_signer(&store, &keypair).await? {
+        let home = Arc::new(RootHomeserver::new(keypair.clone()));
+        let mut signer = match open_signer(&store, &keypair, &home).await? {
             Some(signer) => signer,
             None => {
                 let origin = request.origin.as_deref().ok_or_else(|| {
                     validation("the request names no Dispatch and this identity has none yet")
                 })?;
-                Signer::create(signer_env(&store, &keypair)?, keyring(&keypair)?, origin)
+                Signer::create(signer_env(&store, &home)?, keyring(&keypair)?, origin)
                     .await
                     .map_err(signer_error)?
             }
         };
-        // Keep the confirmed request before signing, so a failure after it resumes.
-        let approved = match save_pending(&store, &identity, &request.hash, &auth_url) {
-            Err(error) => Err(error),
-            Ok(()) => match signer.resume().await {
-                Ok(()) => {
-                    match save_origin(&store, &identity, &signer, request.origin.as_deref()) {
-                        Ok(()) => approve(&mut signer, &request).await,
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => Err(signer_error(error)),
-            },
-        };
-        let outcome = match approved {
-            Ok(approved) => {
-                deliver(&mut signer, &keypair, &store, &identity, &request, approved).await
-            }
-            Err(error) => Err(error),
-        };
-        close(signer).await?;
-        outcome
+        let outcome = approve_open(&mut signer, &keypair, &store, &identity, &request).await;
+        close(signer, home, outcome).await
     })
 }
 
@@ -214,13 +201,36 @@ pub fn dispatch_resume(
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
-        let Some(mut signer) = open_signer(&store, &keypair).await? else {
+        let home = Arc::new(RootHomeserver::new(keypair.clone()));
+        let Some(mut signer) = open_signer(&store, &keypair, &home).await? else {
             return Ok(0);
         };
         let outcome = resume_open(&mut signer, &keypair, &store, &identity).await;
-        close(signer).await?;
-        outcome
+        close(signer, home, outcome).await
     })
+}
+
+async fn approve_open(
+    signer: &mut Signer,
+    keypair: &Keypair,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+) -> Result<(), PubkyCoreError> {
+    save_origin(store, identity, signer, request.origin.as_deref())?;
+    // Keep the confirmed request before signing, so a failure after it resumes.
+    save_pending(store, identity, &request.hash, &request.url)?;
+    signer.resume().await.map_err(signer_error)?;
+    save_origin(store, identity, signer, None)?;
+    let approved = match approve_checked(signer, request).await {
+        Ok(approved) => approved,
+        Err(error @ SignerError::Refused(_)) => {
+            drop_pending(store, identity, &request.hash)?;
+            return Err(signer_error(error));
+        }
+        Err(error) => return Err(signer_error(error)),
+    };
+    deliver(signer, keypair, store, identity, request, approved).await
 }
 
 async fn resume_open(
@@ -232,10 +242,17 @@ async fn resume_open(
     signer.resume().await.map_err(signer_error)?;
     save_origin(store, identity, signer, None)?;
     let mut delivered = 0;
-    for (hash, auth_url) in pending(store, identity)? {
+    let mut failure = None;
+    let now = unix_now();
+    for (hash, saved_at, auth_url) in pending(store, identity)? {
         let request = match EnrollmentRequest::parse(&auth_url) {
-            Ok(request) if request.hash == hash => request,
-            // A kept request that no longer reads can't be delivered: drop it.
+            // A kept request that no longer reads, or that the app stopped waiting for,
+            // can't be delivered: drop it.
+            Ok(request)
+                if request.hash == hash && now.saturating_sub(saved_at) < PENDING_TTL_SECS =>
+            {
+                request
+            }
             _ => {
                 drop_pending(store, identity, &hash)?;
                 continue;
@@ -249,25 +266,29 @@ async fn resume_open(
                 drop_pending(store, identity, &hash)?;
                 continue;
             }
-            Err(error) => return Err(signer_error(error)),
+            Err(error) => {
+                failure.get_or_insert(signer_error(error));
+                continue;
+            }
         };
-        deliver(signer, keypair, store, identity, &request, approved).await?;
-        delivered += 1;
+        // One approval that can't be delivered now doesn't hold back the others.
+        match deliver(signer, keypair, store, identity, &request, approved).await {
+            Ok(()) => delivered += 1,
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
     }
     signer.run_due().await.map_err(signer_error)?;
-    Ok(delivered)
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(delivered),
+    }
 }
 
 /// The approval of `request`: the one already signed, or a new one. A request saved for
 /// resumption was confirmed by the user with nothing declined, so a fresh review of it is
 /// what they confirmed (signer host guide 2.5; a review that changed refuses).
-async fn approve(
-    signer: &mut Signer,
-    request: &EnrollmentRequest,
-) -> Result<ApprovedRequest, PubkyCoreError> {
-    approve_checked(signer, request).await.map_err(signer_error)
-}
-
 async fn approve_checked(
     signer: &mut Signer,
     request: &EnrollmentRequest,
@@ -322,9 +343,20 @@ struct EnrollmentRequest {
     auth: AuthRequest,
     relay: Url,
     origin: Option<String>,
+    /// The identity the app asks to approve, when it names one (`spk`).
+    expected_signer: Option<String>,
 }
 
 impl EnrollmentRequest {
+    fn check_signer(&self, identity: &str) -> Result<(), PubkyCoreError> {
+        match &self.expected_signer {
+            Some(expected) if expected != identity => Err(validation(
+                "the app asks another pubky to approve this request",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn parse(auth_url: &str) -> Result<Self, PubkyCoreError> {
         let url = Url::parse(auth_url).map_err(|_| validation("not a URL"))?;
         if url.scheme() != "pubkyauth" {
@@ -347,29 +379,20 @@ impl EnrollmentRequest {
         let link: DeepLink = auth_url
             .parse()
             .map_err(|_| validation("not a Pubky grant request"))?;
-        let (caps, relay, channel, client_id, client_pk) = match link {
-            DeepLink::SigninGrant(link) => {
-                let p = link.params();
-                (
-                    p.capabilities.clone(),
-                    p.relay.clone(),
-                    p.relay_channel,
-                    p.client_id.clone(),
-                    p.client_pk.clone(),
-                )
-            }
-            DeepLink::SignupGrant(link) => {
-                let p = link.params();
-                (
-                    p.capabilities.clone(),
-                    p.relay.clone(),
-                    p.relay_channel,
-                    p.client_id.clone(),
-                    p.client_pk.clone(),
-                )
-            }
-            _ => return Err(validation("only Pubky grant requests can enroll an app")),
+        // A sign-up link is refused: the signer reaches the identity's Homeserver by signing
+        // in, so the identity must have signed up already.
+        let DeepLink::SigninGrant(link) = link else {
+            return Err(validation("only a sign-in grant request can enroll an app"));
         };
+        let p = link.params();
+        let (caps, relay, channel, client_id, client_pk) = (
+            p.capabilities.clone(),
+            p.relay.clone(),
+            p.relay_channel,
+            p.client_id.clone(),
+            p.client_pk.clone(),
+        );
+        let expected_signer = p.expected_signer.as_ref().map(pubky::PublicKey::z32);
         let GrantRelayChannel::SharedSecret(secret) = channel else {
             return Err(validation(
                 "a Dispatch enrollment needs a shared-secret grant request",
@@ -414,6 +437,7 @@ impl EnrollmentRequest {
             auth,
             relay,
             origin,
+            expected_signer,
         })
     }
 }
@@ -488,16 +512,30 @@ fn open_store(store_dir: &str, store_key: &str) -> Result<Arc<SqliteStore>, Pubk
 async fn open_signer(
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
+    home: &Arc<RootHomeserver>,
 ) -> Result<Option<Signer>, PubkyCoreError> {
-    match Signer::open(signer_env(store, keypair)?, keyring(keypair)?).await {
+    match Signer::open(signer_env(store, home)?, keyring(keypair)?).await {
         Ok(signer) => Ok(Some(signer)),
         Err(SignerError::Refused(Refusal::NotSetUp)) => Ok(None),
         Err(error) => Err(signer_error(error)),
     }
 }
 
-async fn close(signer: Signer) -> Result<(), PubkyCoreError> {
-    signer.close().await.map_err(signer_error)
+/// Close the signer, then end the Homeserver session it signed in with, so no session is
+/// left behind. The outcome's error comes first.
+async fn close<T>(
+    signer: Signer,
+    home: Arc<RootHomeserver>,
+    outcome: Result<T, PubkyCoreError>,
+) -> Result<T, PubkyCoreError> {
+    let closed = signer.close().await.map_err(signer_error);
+    if let Ok(home) = Arc::try_unwrap(home) {
+        if let Some(session) = home.session.into_inner() {
+            let _ = session.signout().await;
+        }
+    }
+    let value = outcome?;
+    closed.map(|()| value)
 }
 
 fn stored_origin(signer: &Signer) -> Option<String> {
@@ -511,7 +549,10 @@ fn stored_origin(signer: &Signer) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn signer_env(store: &Arc<SqliteStore>, keypair: &Keypair) -> Result<SignerEnv, PubkyCoreError> {
+fn signer_env(
+    store: &Arc<SqliteStore>,
+    home: &Arc<RootHomeserver>,
+) -> Result<SignerEnv, PubkyCoreError> {
     let transport =
         HttpTransport::new(HttpConfig::default()).map_err(|error| PubkyCoreError::Build {
             details: format!("Dispatch transport: {error}"),
@@ -520,7 +561,7 @@ fn signer_env(store: &Arc<SqliteStore>, keypair: &Keypair) -> Result<SignerEnv, 
         store: StoreHandle::blocking(store.clone() as Arc<dyn StateStore>),
         clock: Arc::new(SystemClock),
         transport: Arc::new(transport),
-        homeserver: Arc::new(RootHomeserver::new(keypair.clone())),
+        homeserver: home.clone(),
         protocols: paykit_protocols()?,
     })
 }
@@ -645,13 +686,12 @@ fn save_pending(
     hash: &[u8; 32],
     auth_url: &str,
 ) -> Result<(), PubkyCoreError> {
+    // The value is the save time (seconds, big-endian) followed by the auth URL.
+    let mut value = unix_now().to_be_bytes().to_vec();
+    value.extend_from_slice(auth_url.as_bytes());
     let mut batch = WriteBatch::new();
     batch
-        .put(
-            &pending_ns(identity),
-            hash.to_vec(),
-            auth_url.as_bytes().to_vec(),
-        )
+        .put(&pending_ns(identity), hash.to_vec(), value)
         .map_err(|error| validation(format!("pending approval: {error}")))?;
     store.commit(batch).map_err(store_error)
 }
@@ -668,17 +708,41 @@ fn drop_pending(
     store.commit(batch).map_err(store_error)
 }
 
+/// The kept approvals: request hash, save time and auth URL. An entry that doesn't read comes
+/// back with save time 0, so it is dropped as expired.
 fn pending(
     store: &Arc<SqliteStore>,
     identity: &str,
-) -> Result<Vec<([u8; 32], String)>, PubkyCoreError> {
+) -> Result<Vec<([u8; 32], u64, String)>, PubkyCoreError> {
     let entries = store
         .scan(&pending_ns(identity), &[], None, 64)
         .map_err(store_error)?;
     Ok(entries
         .into_iter()
-        .filter_map(|(key, value)| Some((key.try_into().ok()?, String::from_utf8(value).ok()?)))
+        .filter_map(|(key, value)| {
+            let hash: [u8; 32] = key.try_into().ok()?;
+            let parsed = (value.len() > 8)
+                .then(|| {
+                    let (time, url) = value.split_at(8);
+                    Some((
+                        u64::from_be_bytes(time.try_into().ok()?),
+                        String::from_utf8(url.to_vec()).ok()?,
+                    ))
+                })
+                .flatten();
+            Some(match parsed {
+                Some((saved_at, url)) => (hash, saved_at, url),
+                None => (hash, 0, String::new()),
+            })
+        })
         .collect())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 fn save_origin(
@@ -829,6 +893,51 @@ mod tests {
         let (link, _) = bitkit_link(&["paykit_pay"]);
         let other = link.replace("cid=to.bitkit", "cid=evil.example");
         assert!(EnrollmentRequest::parse(&other).is_err());
+    }
+
+    #[test]
+    fn a_request_for_another_pubky_is_refused() {
+        let (link, _) = bitkit_link(&["paykit_pay"]);
+        let other = Keypair::random().public_key().z32();
+        let request = EnrollmentRequest::parse(&format!("{link}&spk={other}")).unwrap();
+        assert!(request.check_signer(&other).is_ok());
+        let me = Keypair::random().public_key().z32();
+        assert!(request.check_signer(&me).is_err());
+    }
+
+    #[test]
+    fn sign_up_links_and_repeated_parameters_are_refused() {
+        let (link, _) = bitkit_link(&["paykit_pay"]);
+        let signup = link.replace("signin_grant", "signup_grant");
+        assert!(EnrollmentRequest::parse(&signup).is_err());
+        let repeated = format!("{link}&{CLAIM_PARAM}={CLAIM_TYPE}");
+        assert!(EnrollmentRequest::parse(&repeated).is_err());
+        let bad_origin = link.replace("https://dispatch.staging.pubky.app", "dispatch");
+        assert!(EnrollmentRequest::parse(&bad_origin).is_err());
+    }
+
+    #[test]
+    fn kept_approvals_round_trip_with_their_save_time() {
+        let dir = std::env::temp_dir().join(format!("dispatch-signer-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let hash = [3u8; 32];
+        save_pending(&store, "me", &hash, "pubkyauth://kept").unwrap();
+        let kept = pending(&store, "me").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].0, kept[0].2.as_str()), (hash, "pubkyauth://kept"));
+        assert!(unix_now() - kept[0].1 < 60);
+        assert!(pending(&store, "someone-else").unwrap().is_empty());
+        drop_pending(&store, "me", &hash).unwrap();
+        assert!(pending(&store, "me").unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn unix_now_nanos() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     }
 
     #[test]
