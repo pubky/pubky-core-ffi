@@ -51,7 +51,10 @@ impl DiscoveryConfig {
             if let Some(relays) = &self.relays {
                 if relays.is_empty() {
                     p.no_relays();
-                } else if p.relays(relays).is_err() {
+                } else if p
+                    .relays(&relays.iter().map(|r| relay_base(r)).collect::<Vec<_>>())
+                    .is_err()
+                {
                     result = Err(PubkyCoreError::Validation {
                         details: "Invalid PKARR relay URL".into(),
                     });
@@ -63,6 +66,19 @@ impl DiscoveryConfig {
             p
         });
         result
+    }
+}
+
+/// pkarr appends the key as a path segment, so a prefix ending in `/` would
+/// request `/prefix//<key>`. Drop trailing separators after a non-root path.
+fn relay_base(relay: &str) -> String {
+    match url::Url::parse(relay) {
+        Ok(mut url) if url.path().len() > 1 && url.path().ends_with('/') => {
+            let path = url.path().trim_end_matches('/').to_owned();
+            url.set_path(&path);
+            url.into()
+        }
+        _ => relay.to_owned(),
     }
 }
 
@@ -180,7 +196,10 @@ impl ClientSettings {
 }
 
 pub struct NetworkClient {
-    state: Mutex<NetworkState>,
+    /// `None` until the first client is needed. Configuring before then builds
+    /// only the requested client, so a relay-only app never starts the default
+    /// DHT node.
+    state: Mutex<Option<NetworkState>>,
 }
 
 struct NetworkState {
@@ -198,26 +217,30 @@ impl NetworkState {
             http,
         })
     }
+
+    fn initial() -> Self {
+        #[cfg(test)]
+        if let Some(http) = TEST_HTTP.get() {
+            return Self {
+                settings: ClientSettings::default(),
+                client: Arc::new(Pubky::with_client(http.clone())),
+                http: http.clone(),
+            };
+        }
+        Self::build(ClientSettings::default()).expect("the default Pubky client must build")
+    }
 }
 
 impl NetworkClient {
     fn new() -> Self {
-        #[cfg(test)]
-        if let Some(http) = TEST_HTTP.get() {
-            return Self {
-                state: Mutex::new(NetworkState {
-                    settings: ClientSettings::default(),
-                    client: Arc::new(Pubky::with_client(http.clone())),
-                    http: http.clone(),
-                }),
-            };
-        }
         Self {
-            state: Mutex::new(
-                NetworkState::build(ClientSettings::default())
-                    .expect("the default Pubky client must build"),
-            ),
+            state: Mutex::new(None),
         }
+    }
+
+    fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
+        let mut state = self.state.lock().unwrap();
+        read(state.get_or_insert_with(NetworkState::initial))
     }
 
     /// Build a client from settings derived from the current ones. The lock is
@@ -228,8 +251,11 @@ impl NetworkClient {
         update: impl FnOnce(&ClientSettings) -> Result<ClientSettings, PubkyCoreError>,
     ) -> Result<(), PubkyCoreError> {
         let mut state = self.state.lock().unwrap();
-        let settings = update(&state.settings)?;
-        *state = NetworkState::build(settings)?;
+        let settings = match state.as_ref() {
+            Some(current) => update(&current.settings)?,
+            None => update(&ClientSettings::default())?,
+        };
+        *state = Some(NetworkState::build(settings)?);
         Ok(())
     }
 
@@ -255,16 +281,16 @@ impl NetworkClient {
     }
 
     pub fn get_client(&self) -> Arc<Pubky> {
-        self.state.lock().unwrap().client.clone()
+        self.with_state(|state| state.client.clone())
     }
 
     pub fn get_http_client(&self) -> PubkyHttpClient {
-        self.state.lock().unwrap().http.clone()
+        self.with_state(|state| state.http.clone())
     }
 
     #[cfg(test)]
     fn settings(&self) -> ClientSettings {
-        self.state.lock().unwrap().settings.clone()
+        self.with_state(|state| state.settings.clone())
     }
 }
 
@@ -335,25 +361,24 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_testnet_and_back_restores_discovery() {
+    fn configuring_first_builds_only_the_requested_client() {
         let client = NetworkClient::new();
+        assert!(client.state.lock().unwrap().is_none());
         let discovery = DiscoveryConfig {
             use_dht: false,
-            relays: None,
-            relay_timeout_ms: Some(2_000),
+            relays: Some(vec!["http://127.0.0.1:9".into()]),
+            relay_timeout_ms: Some(500),
         };
         client
             .rebuild(|old| {
+                assert_eq!(old, &ClientSettings::default());
                 Ok(ClientSettings {
                     discovery: Some(discovery.clone()),
                     ..old.clone()
                 })
             })
             .unwrap();
-        client.switch_network(true).unwrap();
-        client.switch_network(false).unwrap();
         assert_eq!(client.settings().discovery, Some(discovery));
-        assert_eq!(client.settings().network, ClientNetwork::Mainnet);
     }
 
     fn configured() -> PubkyClientConfig {
@@ -549,7 +574,7 @@ mod discovery_tests {
     async fn relay_only_uses_the_supplied_relay_without_bootstrapping_dht() {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", relay.local_addr().unwrap());
+        let url = format!("http://{}/pkarr/", relay.local_addr().unwrap());
         let signed = packet();
         let payload = signed.to_relay_payload();
         let key = signed.public_key().to_z32();
@@ -560,7 +585,7 @@ mod discovery_tests {
                 assert!(request.len() < 8192);
                 request.push(socket.read_u8().await.unwrap());
             }
-            assert!(request.starts_with(format!("GET /{key}?").as_bytes()));
+            assert!(request.starts_with(format!("GET /pkarr/{key}?").as_bytes()));
             let headers=format!("HTTP/1.1 200 OK\r\nContent-Type: application/pkarr.org/relays#payload\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",payload.len());
             socket.write_all(headers.as_bytes()).await.unwrap();
             socket.write_all(&payload).await.unwrap();
@@ -629,5 +654,79 @@ mod discovery_tests {
                 .await
                 .is_err()
         );
+    }
+
+    async fn request_head(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 8192);
+            request.push(socket.read_u8().await.unwrap());
+        }
+        String::from_utf8(request).unwrap()
+    }
+
+    /// Testnet does not inherit mainnet discovery, and switching back uses the
+    /// configured relay rather than the defaults.
+    #[tokio::test]
+    async fn switching_networks_routes_lookups_through_each_networks_discovery() {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", relay.local_addr().unwrap());
+        let client = NetworkClient::new();
+        client
+            .rebuild(|old| {
+                Ok(ClientSettings {
+                    discovery: Some(DiscoveryConfig {
+                        use_dht: false,
+                        relays: Some(vec![url]),
+                        relay_timeout_ms: Some(1_000),
+                    }),
+                    ..old.clone()
+                })
+            })
+            .unwrap();
+        let key = Keypair::random().public_key();
+
+        client.switch_network(true).unwrap();
+        let testnet = client.get_http_client();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            testnet.pkarr().resolve(&key, ResolvePolicy::CacheFirst),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), relay.accept())
+                .await
+                .is_err(),
+            "testnet used the mainnet relay"
+        );
+
+        client.switch_network(false).unwrap();
+        let mainnet = client.get_http_client();
+        let lookup_key = key.clone();
+        let lookup = tokio::spawn(async move {
+            mainnet
+                .pkarr()
+                .resolve(&lookup_key, ResolvePolicy::CacheFirst)
+                .await
+        });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), relay.accept())
+            .await
+            .expect("mainnet did not use the configured relay")
+            .unwrap();
+        let head = request_head(&mut socket).await;
+        assert!(
+            head.starts_with(&format!("GET /{}?", key.to_z32())),
+            "{head}"
+        );
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(5), lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok();
     }
 }

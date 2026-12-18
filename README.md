@@ -90,9 +90,14 @@ Kotlin, and Python bindings:
   an invalid relay URL or a zero timeout is rejected and the current client
   stays in use. Testnet always uses its local routes, and `switch_network`
   back to mainnet restores the configured discovery. `configure_client`
-  resets discovery to the SDK defaults. Storage locks and event streams that
-  are already open keep the client they were created with. Every other call
-  uses the new client.
+  resets discovery to the SDK defaults. Configuring before any other call
+  builds only the requested client, so a relay-only app never starts the
+  default DHT node. Storage locks, event streams and pending Grant auth flows
+  keep the client they were created with. Every other call uses the new
+  client. A pending flow cannot safely move to a new client, because the SDK
+  may already have taken the approval from the relay. To complete sign-in
+  through new routes, configure discovery before starting the flow, or cancel
+  and start it again.
 - Storage: public and authenticated reads, public and private paths, raw bytes,
   existence checks, metadata, paginated listings, writes, and deletes.
 - Authentication: Grant signin and signup flows, relay and callback
