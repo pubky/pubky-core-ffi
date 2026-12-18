@@ -298,11 +298,13 @@ pub fn dispatch_resume(
         let mut signer = match open_signer(&store, &keypair, &home).await? {
             Some(signer) => signer,
             None => {
-                // No signer: nothing was signed, so a kept revocation only drops what is kept.
+                // No signer: a kept revocation with nothing signed for the app only drops what is
+                // kept. One with enrolled apps waits for the signer an approval just created.
                 for client_id in revoking_apps(&store, &identity)? {
-                    drop_kept_for_app(&store, &identity, &client_id)?;
-                    forget_apps(&store, &identity, &client_id)?;
-                    set_revoking(&store, &identity, &client_id, false)?;
+                    if enrolled_apps(&store, &identity, &client_id)?.is_empty() {
+                        drop_kept_for_app(&store, &identity, &client_id)?;
+                        set_revoking(&store, &identity, &client_id, false)?;
+                    }
                 }
                 // A first approval kept before its signer was created finishes here, unless it
                 // expired or no longer reads.
@@ -2217,6 +2219,75 @@ mod tests {
         assert!(pending(&store, &keypair.public_key().z32())
             .unwrap()
             .is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_approval_at_another_dispatch_than_shown_is_refused_before_resuming() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-origin-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        let key = "cd".repeat(32);
+        // A first enrollment started at one Dispatch (creating it sends nothing)…
+        run({
+            let (path, key, keypair) = (path.clone(), key.clone(), keypair.clone());
+            async move {
+                let store = open_store(&path, &key)?;
+                let home = Arc::new(RootHomeserver::new(keypair.clone()));
+                let signer = open_or_create(
+                    &store,
+                    &keypair,
+                    &home,
+                    Some("https://dispatch.staging.pubky.app"),
+                )
+                .await?;
+                close(signer, home, Ok(())).await
+            }
+        })
+        .unwrap();
+        // …and a review that showed another one.
+        let error = dispatch_approve_request(
+            link,
+            hex::encode(keypair.secret_key()),
+            path.clone(),
+            key.clone(),
+            false,
+            "https://dispatch.pubky.app".into(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("dispatch-refused/origin: "), "{error}");
+        let store = open_store(&path, &key).unwrap();
+        assert!(pending(&store, &identity).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_without_a_signer_starts_nothing_for_a_revoked_app() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-tomb-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        let key = "cd".repeat(32);
+        let app_id = request.app_request.body().app_id;
+        {
+            let store = open_store(&path, &key).unwrap();
+            save_pending(&store, &identity, &request.hash, &Pending::confirmed(&link)).unwrap();
+            mark_revoked(&store, &identity, &[app_id]).unwrap();
+        }
+        let resumed = dispatch_resume(hex::encode(keypair.secret_key()), path.clone(), key.clone());
+        assert_eq!(resumed.unwrap(), 0);
+        let store = open_store(&path, &key).unwrap();
+        assert!(pending(&store, &identity).unwrap().is_empty());
+        assert!(revoked(&store, &identity, &app_id).unwrap());
+        // No signer was created: no origin was bound.
+        assert!(load_origin(&store, &identity).unwrap().is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
