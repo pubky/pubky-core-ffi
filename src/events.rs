@@ -1,7 +1,4 @@
-use crate::{
-    get_pubky_client, get_pubky_http_client, EventStreamConfig, PubkyCoreError, PubkyStorageEvent,
-    TOKIO_RUNTIME,
-};
+use crate::{EventStreamConfig, PubkyCoreError, PubkyStorageEvent, NETWORK_CLIENT, TOKIO_RUNTIME};
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use pubky::{EventCursor, EventStreamBuilder, PublicKey};
@@ -36,7 +33,8 @@ pub fn start_event_stream(
     config: EventStreamConfig,
     listener: Box<dyn PubkyEventStreamListener>,
 ) -> Result<String, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    let secret = config.session_secret.clone();
+    let result = TOKIO_RUNTIME.block_on(async {
         if config.users.is_empty() {
             return Err(PubkyCoreError::Validation {
                 details: "at least one event-stream user is required".to_string(),
@@ -54,14 +52,15 @@ pub fn start_event_stream(
             })
             .collect::<Result<Vec<_>, PubkyCoreError>>()?;
 
+        let scope = NETWORK_CLIENT.scope();
         let mut builder = if let Some(homeserver) = config.homeserver.as_deref() {
             let homeserver = parse_public_key(homeserver, "homeserver")?;
-            EventStreamBuilder::for_homeserver(get_pubky_http_client(), &homeserver)
+            EventStreamBuilder::for_homeserver(scope.0.client().clone(), &homeserver)
                 .add_users(users.iter().map(|(user, cursor)| (user, *cursor)))?
         } else {
             let (first_user, first_cursor) = &users[0];
             let builder =
-                EventStreamBuilder::for_user(get_pubky_http_client(), first_user, *first_cursor);
+                EventStreamBuilder::for_user(scope.0.client().clone(), first_user, *first_cursor);
             builder.add_users(users.iter().skip(1).map(|(user, cursor)| (user, *cursor)))?
         };
 
@@ -83,10 +82,13 @@ pub fn start_event_stream(
         if config.reverse {
             builder = builder.reverse();
         }
-        if let Some(secret) = config.session_secret {
-            let session = get_pubky_client().restore_session(&secret).await?;
-            builder = builder.session(&session);
-        }
+        let session = if let Some(secret) = config.session_secret {
+            let slot = crate::session::import(scope, &secret, true).await?;
+            builder = builder.session(slot.get().unwrap());
+            Some(slot)
+        } else {
+            None
+        };
 
         let mut stream = builder.subscribe().await?;
         let listener: Arc<dyn PubkyEventStreamListener> = listener.into();
@@ -98,6 +100,7 @@ pub fn start_event_stream(
         let task_listener = listener.clone();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let task = TOKIO_RUNTIME.spawn(async move {
+            let _session = session;
             if start_rx.await.is_err() {
                 return;
             }
@@ -126,7 +129,11 @@ pub fn start_event_stream(
         EVENT_STREAM_TASKS.lock().unwrap().insert(id.clone(), task);
         let _ = start_tx.send(());
         Ok(id)
-    })
+    });
+    if let Some(secret) = &secret {
+        crate::session::forget_if_rejected(secret, &result);
+    }
+    result
 }
 
 #[uniffi::export]

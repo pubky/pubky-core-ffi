@@ -111,6 +111,17 @@ class ObjectCallPatchTest(unittest.TestCase):
         compile(patched, "<patched>", "exec")
         self.assertEqual(object_calls.patch(patched), (patched, 0))
 
+    def test_async_future_lowers_arguments_before_cloning(self):
+        self.check(CALL_PRELUDE + """
+async def put(self, path):
+    return await _uniffi_rust_call_async(
+        _UniffiLib.uniffi_pubkycore_fn_method_nativesession_upload_file(
+            self._uniffi_clone_pointer(),
+            _UniffiConverterString.lower(path)
+        )
+    )
+""", 1)
+
     def test_raw_call(self):
         self.check(RAW_CALL, 1)
 

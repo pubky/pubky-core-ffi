@@ -2,6 +2,11 @@
 
 The Pubky Core Mobile SDK provides native bindings for iOS and Android platforms to interact with Pubky. This SDK allows you to perform operations like publishing content, retrieving data and managing authentication.
 
+See [Native sessions and transfers](NATIVE_SESSIONS.md) for reusable session
+handles, async authentication, bounded reads, file uploads and cancellation.
+Secret-based storage calls now retain up to eight recent grant sessions per
+client. Use `forget_session` when unlinking locally.
+
 ## String Contracts
 
 These output formats are intentional and relied upon by downstream consumers
@@ -229,9 +234,9 @@ To check the generated bindings offline, without a homeserver:
 bash tests/bindings/check_header_layouts.sh
 python3 tests/bindings/test_python_patches.py
 python3 tests/bindings/test_python_bindings.py bindings/python
-kotlinc -cp "$JNA_JAR" -d /tmp/pubkycore-lifetime \
+kotlinc -cp "$JNA_JAR:$COROUTINES_JAR" -d /tmp/pubkycore-lifetime \
   bindings/android/pubkycore.kt tests/bindings/ObjectLifetime.kt
-kotlin -cp "/tmp/pubkycore-lifetime:$JNA_JAR" ObjectLifetimeKt
+kotlin -cp "/tmp/pubkycore-lifetime:$JNA_JAR:$COROUTINES_JAR" ObjectLifetimeKt
 ```
 
 To test the shipped Swift and Kotlin bindings on macOS, start the default
@@ -240,7 +245,9 @@ and run the following with Swift and Kotlin installed. Each run creates a
 fresh local account to test approval, key scopes, listing and revocation.
 
 ```sh
-JNA_JAR=/path/to/jna-5.18.1.jar bash tests/native/run.sh
+JNA_JAR=/path/to/jna-5.18.1.jar \
+COROUTINES_JAR=/path/to/kotlinx-coroutines-core-jvm-1.10.2.jar \
+bash tests/native/run.sh
 ```
 
 ## iOS Integration
@@ -377,9 +384,10 @@ R8 snippets.
 
    - Copy bindings/android/pubkycore.kt and bindings/android/RustlsInit.kt to your project's source directory
 
-3. Add JNA 5.18.1 or a compatible newer release:
+3. Add JNA and Kotlin coroutines:
 
    - `implementation("net.java.dev.jna:jna:5.18.1@aar")`
+   - `implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")`
 
 4. Add the certificate verifier's JVM component, the
    `rustls:rustls-platform-verifier` AAR. It is not on Maven Central; it ships

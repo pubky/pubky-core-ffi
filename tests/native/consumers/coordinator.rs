@@ -75,11 +75,12 @@ fn driver(language: &str) -> Command {
         let mut java = Command::new("java");
         let lib = std::env::var("NATIVE_LIB").unwrap();
         let jar = std::env::var("JNA_JAR").unwrap();
+        let coroutines = std::env::var("COROUTINES_JAR").unwrap();
         java.args([
             "-Xmx768m",
             &format!("-Duniffi.component.pubkycore.libraryOverride={lib}"),
             "-cp",
-            &format!("{dir}/driver.jar:{jar}"),
+            &format!("{dir}/driver.jar:{jar}:{coroutines}"),
             "ConsumerKt",
         ]);
         java
