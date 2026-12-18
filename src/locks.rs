@@ -80,7 +80,7 @@ pub fn session_lock(
     session_secret: String,
     timeout_seconds: u64,
 ) -> Result<Arc<PubkyStorageLock>, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    crate::storage::with_session(&session_secret, async {
         let slot =
             crate::session::import(crate::NETWORK_CLIENT.scope(), &session_secret, true).await?;
         let session = slot.get().unwrap();

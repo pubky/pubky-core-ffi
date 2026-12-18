@@ -4271,7 +4271,7 @@ fileprivate func uniffiRustCallAsync<F, T>(
         cancellation.disarm()
         freeFunc(rustFuture)
     }
-    try await withTaskCancellationHandler(operation: {
+    await withTaskCancellationHandler(operation: {
         var pollResult: Int8
         repeat {
             pollResult = await withUnsafeContinuation {
@@ -4282,13 +4282,15 @@ fileprivate func uniffiRustCallAsync<F, T>(
                 )
             }
         } while pollResult != UNIFFI_RUST_FUTURE_POLL_READY
-        try Task.checkCancellation()
     }, onCancel: { cancellation.cancel() })
 
-    return try liftFunc(makeRustCall(
-        { completeFunc(rustFuture, $0) },
-        errorHandler: errorHandler
-    ))
+    var callStatus = RustCallStatus.init()
+    let value = completeFunc(rustFuture, &callStatus)
+    if callStatus.code == CALL_CANCELLED {
+        throw CancellationError()
+    }
+    try uniffiCheckCallStatus(callStatus: callStatus, errorHandler: errorHandler)
+    return try liftFunc(value)
 }
 
 // Callback handlers for an async calls.  These are invoked by Rust when the future is ready.  They

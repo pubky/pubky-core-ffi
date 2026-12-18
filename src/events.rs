@@ -33,7 +33,8 @@ pub fn start_event_stream(
     config: EventStreamConfig,
     listener: Box<dyn PubkyEventStreamListener>,
 ) -> Result<String, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    let secret = config.session_secret.clone();
+    let result = TOKIO_RUNTIME.block_on(async {
         if config.users.is_empty() {
             return Err(PubkyCoreError::Validation {
                 details: "at least one event-stream user is required".to_string(),
@@ -128,7 +129,11 @@ pub fn start_event_stream(
         EVENT_STREAM_TASKS.lock().unwrap().insert(id.clone(), task);
         let _ = start_tx.send(());
         Ok(id)
-    })
+    });
+    if let Some(secret) = &secret {
+        crate::session::forget_if_rejected(secret, &result);
+    }
+    result
 }
 
 #[uniffi::export]

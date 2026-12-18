@@ -55,6 +55,9 @@ mkdir -p target
 export JNA_JAR="$PWD/target/jna-5.18.1.jar"
 curl -fsSL https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar -o "$JNA_JAR"
 echo "260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557  $JNA_JAR" | shasum -a 256 -c -
+export COROUTINES_JAR="$PWD/target/kotlinx-coroutines-core-jvm-1.10.2.jar"
+curl -fsSL https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar -o "$COROUTINES_JAR"
+echo "5ca175b38df331fd64155b35cd8cae1251fa9ee369709b36d42e0a288ccce3fd  $COROUTINES_JAR" | shasum -a 256 -c -
 bash tests/native/consumers/run.sh
 ```
 

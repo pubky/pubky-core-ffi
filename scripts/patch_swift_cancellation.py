@@ -53,14 +53,27 @@ fileprivate func uniffiRustCallAsync<F, T>(""")
         cancellation.disarm()
         freeFunc(rustFuture)
     }
-    try await withTaskCancellationHandler(operation: {
+    await withTaskCancellationHandler(operation: {
         var pollResult: Int8""")
     start = source.index("    repeat {", source.index("let cancellation = PubkyFutureCancellation"))
     end = source.index("\n\n    return try liftFunc", start)
     loop = source[start:end]
     change(loop, "\n".join("    " + line for line in loop.splitlines()) + """
-        try Task.checkCancellation()
     }, onCancel: { cancellation.cancel() })""")
+    # Rust reports a future cancelled before it finished as CALL_CANCELLED,
+    # which UniFFI's status check treats as fatal. A result that finished
+    # first is still lifted and returned: dropping it unlifted would leak the
+    # object or buffer it owns.
+    change("""    return try liftFunc(makeRustCall(
+        { completeFunc(rustFuture, $0) },
+        errorHandler: errorHandler
+    ))""", """    var callStatus = RustCallStatus.init()
+    let value = completeFunc(rustFuture, &callStatus)
+    if callStatus.code == CALL_CANCELLED {
+        throw CancellationError()
+    }
+    try uniffiCheckCallStatus(callStatus: callStatus, errorHandler: errorHandler)
+    return try liftFunc(value)""")
     return source
 
 

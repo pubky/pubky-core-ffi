@@ -3552,6 +3552,7 @@ dependencies = [
  "bip39",
  "futures-util",
  "hex",
+ "http",
  "jni",
  "mainline",
  "once_cell",
@@ -5008,6 +5009,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -5337,6 +5339,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f38a9a27529ccff732f8efddb831b65b1e07f7dea3fd4cacd4a35a8c4b253b98"
 dependencies = [
  "anyhow",
+ "async-compat",
  "bytes",
  "once_cell",
  "static_assertions",

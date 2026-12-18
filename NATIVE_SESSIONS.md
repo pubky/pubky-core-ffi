@@ -64,8 +64,10 @@ reference. Dropping or closing a handle does not sign out remotely.
 
 Rust modules in the same library can depend on the rlib and borrow
 `NativeSession::sdk_session()` for the duration of a migration. A module that
-already holds a live grant session can pass it to `NativeSession::adopt`; while
-the returned handle is alive, the secret-based calls reuse that session. Pass the
+already holds a live grant session can pass it to `NativeSession::adopt`,
+together with the client from `get_pubky_client()` that created it. While the
+returned handle is alive, the secret-based calls reuse that session. A session
+from a client that has since been replaced is rejected. Pass the
 existing handle to the module. Do not restore again or exchange Rust pointers
 between separately compiled dynamic libraries. See [the downstream compile
 test](tests/rust_consumer.rs).
@@ -85,8 +87,14 @@ that attempt, including an active wait. A cancelled wait cannot be continued.
 For a UI that only pauses waiting, poll and retain the pending object. A local
 cancellation cannot retract approval already sent by a signer.
 
+A poll that finds the approval takes it from the relay and then exchanges it
+for a session. If that poll is cancelled during the exchange, the attempt ends
+and the user must approve again. Let a poll that has started finish.
+
 Task cancellation propagates through the async bindings. Swift uses a
-generator patch in [the iOS build](build_ios.sh). The blocking legacy auth
+generator patch in [the iOS build](build_ios.sh). A call that has already
+finished when its Swift task is cancelled still returns its result, so the
+object or buffer it carries is released normally. The blocking legacy auth
 functions still share one slot. Cancelling or replacing it now wakes the
 previous active wait.
 

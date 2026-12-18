@@ -47,7 +47,7 @@ impl<T: Clone + Send + Sync + 'static> Slot<T> {
         self.value.get_or_init(|| value)
     }
 
-    async fn get_or_restore<F, Fut>(&self, restore: F) -> Result<&T, PubkyCoreError>
+    async fn get_or_restore<F, Fut>(self: &Arc<Self>, restore: F) -> Result<&T, PubkyCoreError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, PubkyCoreError>> + Send + 'static,
@@ -70,7 +70,19 @@ impl<T: Clone + Send + Sync + 'static> Slot<T> {
             }
             current
                 .get_or_insert_with(|| {
-                    let task = TOKIO_RUNTIME.spawn(restore());
+                    let restore = restore();
+                    // The task keeps the slot, and so its registry entry,
+                    // alive until the restore finishes, even after every
+                    // caller has left. A caller who retries meanwhile joins
+                    // this restore instead of starting another.
+                    let slot = Arc::clone(self);
+                    let task = TOKIO_RUNTIME.spawn(async move {
+                        let result = restore.await;
+                        if let Ok(value) = &result {
+                            slot.fill(value.clone());
+                        }
+                        result
+                    });
                     async move {
                         task.await.unwrap_or_else(|error| {
                             Err(PubkyCoreError::State {
@@ -162,13 +174,30 @@ pub(crate) async fn import(
         return Ok(Arc::new(Slot::ready(client.restore_session(secret).await?)));
     }
     let id = key(secret);
-    let slot = registry.lock().unwrap().slot(id);
     let owned = secret.to_owned();
-    slot.get_or_restore(move || async move { Ok(client.restore_session(&owned).await?) })
-        .await?;
+    let slot = restore_shared(&registry, id, move || async move {
+        Ok(client.restore_session(&owned).await?)
+    })
+    .await?;
     if legacy {
         registry.lock().unwrap().retain(id, &slot);
     }
+    Ok(slot)
+}
+
+/// The registry's slot for `id`, restored if it holds no session yet.
+async fn restore_shared<T, F, Fut>(
+    registry: &Arc<Mutex<Sessions<T>>>,
+    id: Key,
+    restore: F,
+) -> Result<Arc<Slot<T>>, PubkyCoreError>
+where
+    T: Clone + Send + Sync + 'static,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, PubkyCoreError>> + Send + 'static,
+{
+    let slot = registry.lock().unwrap().slot(id);
+    slot.get_or_restore(restore).await?;
     Ok(slot)
 }
 
@@ -220,11 +249,18 @@ impl NativeSession {
         self.slot.get().unwrap()
     }
     /// Share a live SDK session that Rust code already holds with the
-    /// bindings on the current client. While the returned handle is alive,
-    /// secret-based calls for the same grant reuse this session instead of
-    /// restoring their own. Only grant sessions can be shared.
-    pub async fn adopt(session: PubkySession) -> Result<Arc<Self>, PubkyCoreError> {
-        Self::from_sdk(session, &NETWORK_CLIENT.scope().1).await
+    /// bindings. `client` must be the client the session was created with,
+    /// obtained from [`crate::get_pubky_client`]. While the returned handle is
+    /// alive, secret-based calls for the same grant reuse this session instead
+    /// of restoring their own. If the bindings' client has been replaced
+    /// since, the session would use the previous network and routes, so it is
+    /// rejected. Only grant sessions can be shared.
+    pub async fn adopt(
+        session: PubkySession,
+        client: &Arc<pubky::Pubky>,
+    ) -> Result<Arc<Self>, PubkyCoreError> {
+        let registry = NETWORK_CLIENT.registry_for(client)?;
+        Self::from_sdk(session, &registry).await
     }
 
     pub(crate) async fn from_sdk(
@@ -339,27 +375,30 @@ mod tests {
         assert_eq!(*restored, 7);
     }
 
+    /// Every caller leaves while the restore is pending, so only the
+    /// registry could still reach it. A retry joins it instead of restoring
+    /// again.
     #[tokio::test]
-    async fn a_cancelled_caller_neither_aborts_nor_repeats_the_restore() {
-        let slot = Arc::new(Slot::<usize>::new());
+    async fn a_retry_after_every_caller_left_joins_the_pending_restore() {
+        let registry = Arc::new(Mutex::new(Sessions::<usize>::default()));
+        let id = key("cold");
         let attempts = Arc::new(AtomicUsize::new(0));
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let counted = attempts.clone();
-        let first = slot.get_or_restore(move || async move {
+        let mut first = Box::pin(restore_shared(&registry, id, move || async move {
             counted.fetch_add(1, Ordering::SeqCst);
             let _ = released.await;
             Ok(3)
-        });
-        let mut first = Box::pin(first);
+        }));
         assert!(futures_util::poll!(&mut first).is_pending());
         drop(first);
         let counted = attempts.clone();
-        let second = slot.get_or_restore(move || async move {
+        let second = restore_shared(&registry, id, move || async move {
             counted.fetch_add(1, Ordering::SeqCst);
             Ok(9)
         });
         release.send(()).unwrap();
-        assert_eq!(*second.await.unwrap(), 3);
+        assert_eq!(*second.await.unwrap().get().unwrap(), 3);
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 

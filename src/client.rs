@@ -289,6 +289,22 @@ impl NetworkClient {
         self.with_state(|state| (state.client.clone(), state.sessions.clone()))
     }
 
+    /// The session registry of `client`, if it is still the current client.
+    pub(crate) fn registry_for(
+        &self,
+        client: &Arc<Pubky>,
+    ) -> Result<crate::session::Registry, PubkyCoreError> {
+        let (current, registry) = self.scope();
+        if Arc::ptr_eq(client, &current) {
+            Ok(registry)
+        } else {
+            Err(PubkyCoreError::State {
+                details: "The session belongs to a client that has since been replaced"
+                    .to_string(),
+            })
+        }
+    }
+
     pub fn get_client(&self) -> Arc<Pubky> {
         self.with_state(|state| state.client.clone())
     }
@@ -382,6 +398,17 @@ mod tests {
             }))
             .is_err());
         assert!(Arc::ptr_eq(&testnet, &client.scope().1));
+    }
+
+    #[test]
+    fn only_the_current_client_can_register_sessions() {
+        let client = NetworkClient::new();
+        let (first, registry) = client.scope();
+        assert!(Arc::ptr_eq(&client.registry_for(&first).unwrap(), &registry));
+        client.switch_network(true).unwrap();
+        assert!(client.registry_for(&first).is_err());
+        let (current, registry) = client.scope();
+        assert!(Arc::ptr_eq(&client.registry_for(&current).unwrap(), &registry));
     }
 
     #[test]

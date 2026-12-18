@@ -11,5 +11,7 @@ fn shared_session_can_be_used_by_a_rust_consumer() {
     send_sync::<NativeSession>();
     let _: fn(&NativeSession) -> &pubky::PubkySession = migration_session;
     // A consumer that already holds a session can share it with the bindings.
-    let _ = |session: pubky::PubkySession| NativeSession::adopt(session);
+    let _ = |session: pubky::PubkySession, client: std::sync::Arc<pubky::Pubky>| async move {
+        NativeSession::adopt(session, &client).await
+    };
 }
