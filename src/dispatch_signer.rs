@@ -238,6 +238,11 @@ pub fn dispatch_approve_request(
         let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
         request.check_signer(&identity)?;
+        if !reachable_origin(&dispatch_origin) {
+            return Err(validation(
+                "dispatch_origin must be the Dispatch the review showed",
+            ));
+        }
         // Keep the confirmed request before the signer is opened or created, so whatever fails
         // after this (a busy signer, a crash during a first enrollment) leaves it for
         // `dispatch_resume`. A retry of a request already kept goes on from where it stopped.
@@ -251,21 +256,34 @@ pub fn dispatch_approve_request(
             if earlier.is_none_or(|earlier| earlier.consent.is_none() && !earlier.granted) {
                 let mut confirmed = Pending::confirmed(&request.url);
                 confirmed.renews_shown = renews;
-                confirmed.origin_shown = Some(dispatch_origin).filter(|o| !o.is_empty());
+                confirmed.origin_shown = Some(dispatch_origin.clone());
                 put_pending(&store, &identity, &request.hash, &confirmed)?;
             }
         }
+        // Checked again just before a first enrollment may start: a revocation that came in
+        // meanwhile stops it.
+        {
+            let _kept = kept_lock();
+            stop_revoked(&store, &identity, &request)?;
+            if kept_approval(&store, &identity, &request.hash)?.is_none() {
+                return Err(refused(
+                    REFUSED_REQUEST,
+                    "the kept approval finished or was dropped meanwhile: ask the app again if it has no access",
+                ));
+            }
+        }
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let mut signer =
-            match open_or_create(&store, &keypair, &home, request.origin.as_deref()).await {
-                Ok(signer) => signer,
-                Err(error) => {
-                    if is_refusal(&error) {
-                        drop_pending(&store, &identity, &request.hash)?;
-                    }
-                    return Err(error);
+        // A first enrollment starts at the Dispatch the review showed.
+        let mut signer = match open_or_create(&store, &keypair, &home, Some(&dispatch_origin)).await
+        {
+            Ok(signer) => signer,
+            Err(error) => {
+                if is_refusal(&error) {
+                    drop_pending(&store, &identity, &request.hash)?;
                 }
-            };
+                return Err(error);
+            }
+        };
         let outcome = approve_open(&mut signer, &keypair, &store, &identity, &request).await;
         close(signer, home, outcome).await
     })
@@ -303,13 +321,15 @@ pub fn dispatch_resume(
                 let now = unix_now();
                 let mut origin = None;
                 for (hash, kept) in pending(&store, &identity)? {
+                    // At the Dispatch its review showed, or for a record kept before that was
+                    // recorded, the one its request names.
                     let live = kept.as_ref().and_then(|kept| {
                         let request = EnrollmentRequest::parse(&kept.url).ok()?;
                         (request.hash == hash
                             && now.saturating_sub(kept.saved_at) < PENDING_TTL_SECS)
-                            .then_some(request)
+                            .then(|| kept.origin_shown.clone().or(request.origin))
                     });
-                    match live.map(|request| request.origin) {
+                    match live {
                         Some(Some(found)) => {
                             origin.get_or_insert(found);
                         }
@@ -317,7 +337,10 @@ pub fn dispatch_resume(
                         Some(None) | None => drop_pending(&store, &identity, &hash)?,
                     }
                 }
-                let Some(origin) = origin else {
+                // A revocation may have dropped what was found: start nothing for it.
+                let Some(origin) = origin
+                    .filter(|_| pending(&store, &identity).is_ok_and(|kept| !kept.is_empty()))
+                else {
                     return Ok(0);
                 };
                 match open_or_create(&store, &keypair, &home, Some(&origin)).await {
@@ -1792,6 +1815,8 @@ mod tests {
         let hash = [3u8; 32];
         let mut kept = Pending::confirmed("pubkyauth://kept");
         kept.granted = true;
+        kept.renews_shown = true;
+        kept.origin_shown = Some("https://dispatch.staging.pubky.app".into());
         save_pending(&store, "me", &hash, &kept).unwrap();
         let read = pending(&store, "me").unwrap();
         assert_eq!(read.len(), 1);
@@ -1802,7 +1827,19 @@ mod tests {
             (hash, "pubkyauth://kept", true)
         );
         assert!(read.consent.is_none());
+        assert!(read.renews_shown);
+        assert_eq!(
+            read.origin_shown.as_deref(),
+            Some("https://dispatch.staging.pubky.app")
+        );
         assert!(unix_now() - read.saved_at < 60);
+        // The store made its own folder, readable by this user only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         assert!(pending(&store, "someone-else").unwrap().is_empty());
         drop_pending(&store, "me", &hash).unwrap();
         assert!(pending(&store, "me").unwrap().is_empty());
@@ -2080,7 +2117,7 @@ mod tests {
             path.clone(),
             key.clone(),
             false,
-            String::new(),
+            "https://dispatch.staging.pubky.app".into(),
         )
         .err()
         .unwrap()
@@ -2118,7 +2155,7 @@ mod tests {
             path.clone(),
             key.clone(),
             false,
-            String::new(),
+            "https://dispatch.staging.pubky.app".into(),
         )
         .unwrap_err()
         .to_string();
