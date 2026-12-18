@@ -1316,14 +1316,26 @@ mod event_notifier_tests {
 
     #[test]
     fn generate_secret_key_leaves_no_task_behind() {
-        let before = TOKIO_RUNTIME.metrics().num_alive_tasks();
-        for _ in 0..200 {
-            assert_eq!(generate_secret_key()[0], "false");
+        const CHILD: &str = "PUBKYCORE_TASK_COUNT_CHILD";
+        // Other tests share the runtime, so count its tasks in a process
+        // that runs only this test.
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "event_notifier_tests::generate_secret_key_leaves_no_task_behind",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
         }
-        let after = TOKIO_RUNTIME.metrics().num_alive_tasks();
-        // Other tests share the runtime, so allow a little noise. Before the
-        // fix every call left one task running forever.
-        assert!(after < before + 20, "{before} -> {after} tasks");
+        let before = TOKIO_RUNTIME.metrics().num_alive_tasks();
+        assert_eq!(generate_secret_key()[0], "false");
+        // Before the fix every call left one task running forever.
+        assert_eq!(TOKIO_RUNTIME.metrics().num_alive_tasks(), before);
     }
 
     struct RemovesItself {
