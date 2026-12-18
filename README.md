@@ -446,11 +446,12 @@ class PubkyManager(context: Context) {
 ### Example Implementation
 ```kotlin   
 class MainActivity : AppCompatActivity() {
-    private val pubkyManager = PubkyManager()
+    private lateinit var pubkyManager: PubkyManager
     
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        pubkyManager = PubkyManager(this)
         
         lifecycleScope.launch {
             try {
@@ -639,15 +640,25 @@ on failure. Typed methods such as `grant_delegation_support` throw a
 
 ## Network Configuration
 
-You can switch between default and testnet:
+You can switch between default and testnet. Pass `true` for testnet and `false`
+for the default network. A failed switch keeps the current client and returns
+the reason:
 ```swift
 // iOS
-try switchNetwork(useTestnet: true) // For testnet
-try switchNetwork(useTestnet: false) // For default
+func useTestnet(_ enabled: Bool) throws {
+    let result = switchNetwork(useTestnet: enabled)
+    if result[0] == "true" {
+        throw NSError(domain: "PubkyError", code: -1, userInfo: [NSLocalizedDescriptionKey: result[1]])
+    }
+}
 ```
 
 ```kotlin
 // Android
-switchNetwork(true) // For testnet
-switchNetwork(false) // For default
+fun useTestnet(enabled: Boolean) {
+    val result = switchNetwork(enabled)
+    if (result[0] == "true") {
+        throw Exception(result[1])
+    }
+}
 ```

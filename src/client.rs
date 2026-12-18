@@ -137,7 +137,10 @@ impl ClientSettings {
 }
 
 pub struct NetworkClient {
+    /// The client in use. Held only to read it or to swap in a built one.
     state: Mutex<NetworkState>,
+    /// Held for a whole rebuild, so rebuilds apply in order.
+    rebuild_lock: Mutex<()>,
 }
 
 struct NetworkState {
@@ -167,6 +170,7 @@ impl NetworkClient {
                     client: Arc::new(Pubky::with_client(http.clone())),
                     http: http.clone(),
                 }),
+                rebuild_lock: Mutex::new(()),
             };
         }
         Self {
@@ -174,19 +178,26 @@ impl NetworkClient {
                 NetworkState::build(ClientSettings::default())
                     .expect("the default Pubky client must build"),
             ),
+            rebuild_lock: Mutex::new(()),
         }
     }
 
-    /// Build a client from settings derived from the current ones. The lock is
-    /// held throughout, so concurrent changes apply in order and none is lost.
-    /// A failed build keeps the current client.
+    /// Build a client from settings derived from the current ones. Rebuilds
+    /// run one at a time, so concurrent changes apply in order and none is
+    /// lost. Readers keep the current client while a rebuild runs and see the
+    /// new one once it is swapped in. A failed build keeps the current client.
     fn rebuild(
         &self,
         update: impl FnOnce(&ClientSettings) -> Result<ClientSettings, PubkyCoreError>,
     ) -> Result<(), PubkyCoreError> {
-        let mut state = self.state.lock().unwrap();
-        let settings = update(&state.settings)?;
-        *state = NetworkState::build(settings)?;
+        // Guards no data, so a panic in an earlier rebuild leaves nothing to repair.
+        let _rebuilding = self
+            .rebuild_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.state.lock().unwrap().settings.clone();
+        let next = NetworkState::build(update(&current)?)?;
+        *self.state.lock().unwrap() = next;
         Ok(())
     }
 
@@ -389,6 +400,82 @@ mod tests {
         );
         client.switch_network(false).unwrap();
         assert_eq!(client.settings().network, ClientNetwork::Mainnet);
+    }
+
+    /// Reading the client does not wait for a rebuild, and a second rebuild
+    /// waits for the first and starts from its settings.
+    #[test]
+    fn reads_do_not_wait_for_a_rebuild() {
+        use std::sync::mpsc;
+
+        let client = Arc::new(NetworkClient::new());
+        let before = client.get_client();
+        let (entered, rebuild_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                client.rebuild(|current| {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(ClientSettings {
+                        user_agent_extra: Some("first/1".to_string()),
+                        ..current.clone()
+                    })
+                })
+            }
+        });
+        rebuild_entered.recv().unwrap();
+
+        // The first rebuild is blocked. Reads return the current client.
+        let (read, reads_done) = mpsc::channel();
+        let reader = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                read.send((client.get_client(), client.settings())).unwrap();
+            }
+        });
+        let (during, settings) = reads_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reading the client waited for a rebuild");
+        reader.join().unwrap();
+        assert!(Arc::ptr_eq(&before, &during));
+        assert_eq!(settings, ClientSettings::default());
+
+        // A second rebuild waits for the first instead of starting from the
+        // settings the first is replacing.
+        let (second_seen, seen) = mpsc::channel();
+        let second = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                client.rebuild(|current| {
+                    second_seen.send(current.clone()).unwrap();
+                    Ok(ClientSettings {
+                        network: ClientNetwork::Testnet { host: None },
+                        ..current.clone()
+                    })
+                })
+            }
+        });
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second rebuild ran during the first"
+        );
+
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        let started_from = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        second.join().unwrap().unwrap();
+        assert_eq!(started_from.user_agent_extra.as_deref(), Some("first/1"));
+        assert_eq!(
+            client.settings(),
+            ClientSettings {
+                network: ClientNetwork::Testnet { host: None },
+                user_agent_extra: Some("first/1".to_string()),
+                ..ClientSettings::default()
+            }
+        );
+        assert!(!Arc::ptr_eq(&before, &client.get_client()));
     }
 
     /// A rebuilt client sends the configured user agent and enforces the
