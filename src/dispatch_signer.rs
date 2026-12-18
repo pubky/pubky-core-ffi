@@ -16,8 +16,10 @@
 //! [`dispatch_app_enrolled`] and [`dispatch_revoke_app`] find and revoke the enrollment an
 //! approval gave an app, when the user revokes its access.
 //!
-//! A refused request's error details start with `dispatch-refused/<code>: `, so the host can
-//! explain it in the user's language; the codes are the `REFUSED_*` constants.
+//! A refused request's error details start with `dispatch-refused/<code>: `, and an approval
+//! kept for [`dispatch_resume`] after a failure that may clear up starts with
+//! `dispatch-pending/<code>: `, so the host can explain it in the user's language; the codes
+//! are the `REFUSED_*` and `PENDING_*` constants.
 //!
 //! The signer's records live in an encrypted SQLite store in `store_dir`, under the host's
 //! 32-byte `store_key` (hex): keep the key in device-bound storage that isn't backed up, apart from
@@ -43,8 +45,9 @@ use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::records::{check_caps, is_origin, AppRequest, AuthRequest};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AddOutcome, ApprovedRequest, Homeserver, IdentityKeyring, IdentitySecret, Protocols, Refusal,
-    SecretVault, Signer, SignerEnv, SignerError, UserConfirmed, VaultError,
+    AddOutcome, AppReview, ApprovalConsent, ApprovedRequest, Homeserver, IdentityKeyring,
+    IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv, SignerError, UserConfirmed,
+    VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
 use url::Url;
@@ -67,6 +70,8 @@ const PENDING_TTL_SECS: u64 = 60 * 60;
 /// The store namespace holding the Dispatch each identity this device signs for is enrolled at,
 /// so a request can be reviewed before the user unlocks the identity's secret key.
 const ORIGIN_NS: &str = "pubky-core-ffi/dispatch-origin";
+/// The store namespace marking each identity whose enrollment at its Dispatch went through.
+const ENROLLED_NS: &str = "pubky-core-ffi/dispatch-enrolled";
 /// The store namespace holding, per identity, the App IDs each client was enrolled with, so
 /// revoking the client's access also revokes its enrollment.
 const APPS_NS: &str = "pubky-core-ffi/dispatch-apps/";
@@ -80,6 +85,18 @@ pub const REFUSED_OUTSIDE_PATHS: &str = "outside-paths";
 pub const REFUSED_SIGNATURE: &str = "signature";
 /// The link isn't a shared-secret sign-in grant request.
 pub const REFUSED_LINK: &str = "link";
+/// The Dispatch origin isn't one this signer can reach (an `https` origin on port 443).
+pub const REFUSED_ORIGIN: &str = "origin";
+/// The signer refused the request itself, or the review changed since the user saw it.
+pub const REFUSED_REQUEST: &str = "request";
+/// The identity's first enrollment is held for the user at its Dispatch (Dispatch account
+/// binding 3): no approval goes on until it is dealt with.
+pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
+/// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
+/// that may clear up (network, Dispatch, Homeserver).
+pub const PENDING_RETRY: &str = "retry";
+/// The approval is kept, but the device clock disagrees with the Dispatch: correct the clock.
+pub const PENDING_CLOCK: &str = "clock";
 /// The client ID of the root session the signer writes its Homeserver files with.
 const SIGNER_CLIENT_ID: &str = "pubky.ring.dispatch-signer";
 
@@ -112,8 +129,8 @@ pub struct DispatchEnrollmentReview {
     pub capabilities: String,
     /// The Dispatch the identity is enrolled at, or will be enrolled at on approval.
     pub dispatch_origin: String,
-    /// Whether this device's signer already holds the identity. When false, approving first
-    /// enrolls the identity at `dispatch_origin`.
+    /// Whether the identity's enrollment at `dispatch_origin` went through on this device.
+    /// When false, approving first enrolls it there, or finishes an enrollment started there.
     pub enrolled: bool,
 }
 
@@ -134,21 +151,24 @@ pub fn dispatch_review_request(
             .map_err(|_| validation("not a Pubky public key"))?
             .z32();
         request.check_signer(&identity)?;
-        let origin = if store_key.is_empty() {
-            None
+        let (origin, enrolled) = if store_key.is_empty() {
+            (None, false)
         } else {
-            load_origin(&open_store(&store_dir, &store_key)?, &identity)?
+            let store = open_store(&store_dir, &store_key)?;
+            (
+                load_origin(&store, &identity)?,
+                is_enrolled(&store, &identity)?,
+            )
         };
-        let enrolled = origin.is_some();
         let dispatch_origin = origin
             .or_else(|| request.origin.clone())
             .ok_or_else(no_dispatch)?;
         let body = request.app_request.body();
         let protocols = paykit_protocols()?;
-        let terms = protocols.terms(&body.scopes).map_err(signer_error)?;
+        let terms = protocols.terms(&body.scopes).map_err(review_error)?;
         let grant_paths = protocols
             .grant_paths(&body.app_id, &body.scopes)
-            .map_err(signer_error)?;
+            .map_err(review_error)?;
         let review = DispatchEnrollmentReview {
             app_id: zbase32_encode(&body.app_id),
             client_id: request.auth.client_id.clone(),
@@ -209,13 +229,17 @@ pub fn dispatch_approve_request(
 
 /// Finish the approvals of this identity that were confirmed but not delivered, then run the
 /// signer's periodic work (signer host guide 2.14, 3.1, 3.2). Returns how many approvals it
-/// delivered. Call it at each start and from time to time.
+/// delivered. Call it at each start and from time to time. An empty `store_key` means no store
+/// yet: nothing to do, and nothing is created.
 #[uniffi::export]
 pub fn dispatch_resume(
     secret_key: String,
     store_dir: String,
     store_key: String,
 ) -> Result<u32, PubkyCoreError> {
+    if store_key.is_empty() {
+        return Ok(0);
+    }
     run(async move {
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
@@ -284,6 +308,8 @@ async fn revoke_open(
     client_id: &str,
     apps: &[[u8; 16]],
 ) -> Result<bool, PubkyCoreError> {
+    // Finish what an earlier call left, or revoke refuses with a flow in progress.
+    signer.resume().await.map_err(signer_error)?;
     for app_id in apps {
         match signer
             .revoke(*app_id, None, UserConfirmed::shown_and_confirmed())
@@ -306,19 +332,38 @@ async fn approve_open(
     request: &EnrollmentRequest,
 ) -> Result<(), PubkyCoreError> {
     save_origin(store, identity, signer, request.origin.as_deref())?;
-    // Keep the confirmed request before signing, so a failure after it resumes.
-    save_pending(store, identity, &request.hash, &request.url)?;
-    signer.resume().await.map_err(signer_error)?;
-    save_origin(store, identity, signer, None)?;
-    let approved = match approve_checked(signer, request).await {
-        Ok(approved) => approved,
-        Err(error @ SignerError::Refused(_)) => {
+    // Keep the confirmed request before anything is sent, so a failure after it resumes.
+    let mut kept = Pending::confirmed(&request.url);
+    save_pending(store, identity, &request.hash, &kept)?;
+    if let Err(error) = signer.resume().await {
+        // A first enrollment held for the user won't finish on its own: nothing to resume.
+        if matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld)) {
             drop_pending(store, identity, &request.hash)?;
-            return Err(signer_error(error));
         }
-        Err(error) => return Err(signer_error(error)),
+        return Err(signer_error(error));
+    }
+    mark_enrolled(store, identity)?;
+    save_origin(store, identity, signer, None)?;
+    let approved = match signer.approved(&request.hash).map_err(signer_error)? {
+        Some(approved) => approved,
+        None => {
+            // The user is here and confirmed this request: a fresh review is what they saw.
+            let review = match signer.review(&request.signed, &request.auth) {
+                Ok(review) => review,
+                Err(error) => {
+                    drop_pending(store, identity, &request.hash)?;
+                    return Err(review_error(error));
+                }
+            };
+            kept.consent = Some(review.consent());
+            save_pending(store, identity, &request.hash, &kept)?;
+            // Before signing: an approval that lists the app and then fails must still be
+            // found when the user revokes it.
+            remember_app(store, identity, &request.auth.client_id, review.app_id)?;
+            approve(signer, store, identity, &request.hash, review).await?
+        }
     };
-    deliver(signer, keypair, store, identity, request, approved).await
+    deliver(signer, keypair, store, identity, request, approved, kept).await
 }
 
 async fn resume_open(
@@ -328,16 +373,23 @@ async fn resume_open(
     identity: &str,
 ) -> Result<u32, PubkyCoreError> {
     signer.resume().await.map_err(signer_error)?;
+    mark_enrolled(store, identity)?;
     save_origin(store, identity, signer, None)?;
     let mut delivered = 0;
     let mut failure = None;
     let now = unix_now();
-    for (hash, saved_at, auth_url) in pending(store, identity)? {
-        let request = match EnrollmentRequest::parse(&auth_url) {
-            // A kept request that no longer reads, or that the app stopped waiting for,
-            // can't be delivered: drop it.
-            Ok(request)
-                if request.hash == hash && now.saturating_sub(saved_at) < PENDING_TTL_SECS =>
+    for (hash, kept) in pending(store, identity)? {
+        // A kept request that no longer reads, or that the app stopped waiting for, can't be
+        // delivered: drop it.
+        let request = match kept
+            .as_ref()
+            .map(|kept| EnrollmentRequest::parse(&kept.url))
+        {
+            Some(Ok(request))
+                if request.hash == hash
+                    && kept.as_ref().is_some_and(|kept| {
+                        now.saturating_sub(kept.saved_at) < PENDING_TTL_SECS
+                    }) =>
             {
                 request
             }
@@ -346,22 +398,11 @@ async fn resume_open(
                 continue;
             }
         };
-        let approved = match approve_checked(signer, &request).await {
-            Ok(approved) => approved,
-            // The signer refused the request for good (it expired, or the review changed):
-            // the app asks again.
-            Err(SignerError::Refused(_)) => {
-                drop_pending(store, identity, &hash)?;
-                continue;
-            }
-            Err(error) => {
-                failure.get_or_insert(signer_error(error));
-                continue;
-            }
-        };
-        // One approval that can't be delivered now doesn't hold back the others.
-        match deliver(signer, keypair, store, identity, &request, approved).await {
-            Ok(()) => delivered += 1,
+        let Some(kept) = kept else { continue };
+        // One approval that can't be finished now doesn't hold back the others.
+        match resume_one(signer, keypair, store, identity, &request, kept).await {
+            Ok(true) => delivered += 1,
+            Ok(false) => {}
             Err(error) => {
                 failure.get_or_insert(error);
             }
@@ -374,22 +415,79 @@ async fn resume_open(
     }
 }
 
-/// The approval of `request`: the one already signed, or a new one. A request saved for
-/// resumption was confirmed by the user with nothing declined, so a fresh review of it is
-/// what they confirmed (signer host guide 2.5; a review that changed refuses).
-async fn approve_checked(
+/// Finish one kept approval. `Ok(false)` when it was dropped: the review refused, or the
+/// user's choice no longer matches it.
+async fn resume_one(
     signer: &mut Signer,
+    keypair: &Keypair,
+    store: &Arc<SqliteStore>,
+    identity: &str,
     request: &EnrollmentRequest,
-) -> Result<ApprovedRequest, SignerError> {
-    if let Some(approved) = signer.approved(&request.hash)? {
-        return Ok(approved);
+    kept: Pending,
+) -> Result<bool, PubkyCoreError> {
+    let approved = signer.approved(&request.hash).map_err(signer_error)?;
+    if kept.granted {
+        // The app has its grant: only the signer's record of delivery is left. Granting again
+        // would issue a second grant.
+        if let Some(approved) = approved {
+            signer
+                .claim_delivered(&approved.request)
+                .await
+                .map_err(signer_error)?;
+        }
+        drop_pending(store, identity, &request.hash)?;
+        return Ok(true);
     }
-    let review = signer.review(&request.signed, &request.auth)?;
-    signer.approve(review).await
+    let approved = match approved {
+        Some(approved) => approved,
+        None => {
+            let review = match signer.review(&request.signed, &request.auth) {
+                Ok(review) => review,
+                Err(_) => {
+                    drop_pending(store, identity, &request.hash)?;
+                    return Ok(false);
+                }
+            };
+            // Sign only what the user confirmed (signer host guide 3.2): their saved choice,
+            // or, saved before the review, a first approval with nothing to renew.
+            let review = match &kept.consent {
+                Some(consent) => consent.apply_to(review).ok(),
+                None => (!review.renews).then_some(review),
+            };
+            let Some(review) = review else {
+                drop_pending(store, identity, &request.hash)?;
+                return Ok(false);
+            };
+            remember_app(store, identity, &request.auth.client_id, review.app_id)?;
+            approve(signer, store, identity, &request.hash, review).await?
+        }
+    };
+    deliver(signer, keypair, store, identity, request, approved, kept).await?;
+    Ok(true)
+}
+
+/// Sign the reviewed approval. A refusal here may clear up (the clock, a held claim, records
+/// behind), so the approval stays kept for [`dispatch_resume`], except a changed review.
+async fn approve(
+    signer: &mut Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    hash: &[u8; 32],
+    review: AppReview,
+) -> Result<ApprovedRequest, PubkyCoreError> {
+    match signer.approve(review).await {
+        Ok(approved) => Ok(approved),
+        Err(error @ SignerError::Refused(Refusal::ApprovalChanged)) => {
+            drop_pending(store, identity, hash)?;
+            Err(review_error(error))
+        }
+        Err(error) => Err(signer_error(error)),
+    }
 }
 
 /// Post the claim to the relay, then grant the approved capabilities, then tell the signer
-/// (signer host guide 3.2: claim first, exactly `caps`, `claim_delivered` last).
+/// (signer host guide 3.2: claim first, exactly `caps`, `claim_delivered` last). The kept
+/// approval is marked granted in between, so a restart doesn't grant twice.
 async fn deliver(
     signer: &mut Signer,
     keypair: &Keypair,
@@ -397,6 +495,7 @@ async fn deliver(
     identity: &str,
     request: &EnrollmentRequest,
     approved: ApprovedRequest,
+    mut kept: Pending,
 ) -> Result<(), PubkyCoreError> {
     // Before anything leaves: an enrollment the app may hold is one revoking it must find.
     remember_app(store, identity, &request.auth.client_id, approved.app_id)?;
@@ -409,14 +508,16 @@ async fn deliver(
     channel
         .produce(get_pubky_client().client(), &sealed)
         .await
-        .map_err(sdk_error)?;
+        .map_err(|error| pending_error(PubkyCoreError::from(error)))?;
     let caps = Capabilities::try_from(approved.caps.as_str())
         .map_err(|error| validation(format!("approved capabilities: {error}")))?;
     get_pubky_client()
         .signer(keypair.clone())
         .approve_auth_with_capabilities(&request.url, &caps)
         .await
-        .map_err(sdk_error)?;
+        .map_err(|error| pending_error(PubkyCoreError::from(error)))?;
+    kept.granted = true;
+    save_pending(store, identity, &request.hash, &kept)?;
     signer
         .claim_delivered(&approved.request)
         .await
@@ -463,8 +564,11 @@ impl EnrollmentRequest {
             .ok_or_else(|| validation("the request carries no Dispatch app request"))?;
         let origin = unique_query(&url, ORIGIN_PARAM)?;
         if let Some(origin) = &origin {
-            if !is_origin(origin) {
-                return Err(validation("the Dispatch origin isn't valid"));
+            if !reachable_origin(origin) {
+                return Err(refused(
+                    REFUSED_ORIGIN,
+                    "the Dispatch origin isn't an https origin on port 443",
+                ));
             }
         }
 
@@ -521,7 +625,7 @@ impl EnrollmentRequest {
         let protocols = paykit_protocols()?;
         let grant_paths = protocols
             .grant_paths(&body.app_id, &body.scopes)
-            .map_err(signer_error)?;
+            .map_err(review_error)?;
         let extra: Vec<&str> = grant_paths.iter().map(|p| p.path.as_str()).collect();
         check_caps(&body.caps, &body.app_id, &extra).map_err(|_| {
             refused(
@@ -541,6 +645,16 @@ impl EnrollmentRequest {
             expected_signer,
         })
     }
+}
+
+/// An origin the signer's transport accepts with its default settings, checked before the
+/// identity is bound to it: a valid origin with no port other than 443 (Dispatch wire 7.1).
+fn reachable_origin(origin: &str) -> bool {
+    is_origin(origin)
+        && origin
+            .strip_prefix("https://")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .is_none_or(|(_, port)| port == "443")
 }
 
 fn unique_query(url: &Url, name: &str) -> Result<Option<String>, PubkyCoreError> {
@@ -781,15 +895,40 @@ fn transport_error(error: SdkError) -> TransportError {
     TransportError::Other(error.to_string())
 }
 
+/// A confirmed approval kept until the app has it (signer host guide 3.2).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pending {
+    /// When the user confirmed it, Unix seconds.
+    saved_at: u64,
+    /// The auth URL carrying the request.
+    url: String,
+    /// The review the user confirmed, once the signer made it; applied before signing on
+    /// resume, so a changed review or a renewal nobody confirmed is refused.
+    consent: Option<ApprovalConsent>,
+    /// The grant was issued: only the signer's record of delivery is left.
+    granted: bool,
+}
+
+impl Pending {
+    fn confirmed(url: &str) -> Self {
+        Self {
+            saved_at: unix_now(),
+            url: url.to_owned(),
+            consent: None,
+            granted: false,
+        }
+    }
+}
+
 fn save_pending(
     store: &Arc<SqliteStore>,
     identity: &str,
     hash: &[u8; 32],
-    auth_url: &str,
+    kept: &Pending,
 ) -> Result<(), PubkyCoreError> {
-    // The value is the save time (seconds, big-endian) followed by the auth URL.
-    let mut value = unix_now().to_be_bytes().to_vec();
-    value.extend_from_slice(auth_url.as_bytes());
+    let value = serde_json::to_vec(kept).map_err(|error| PubkyCoreError::DecodeJson {
+        details: error.to_string(),
+    })?;
     let mut batch = WriteBatch::new();
     batch
         .put(&pending_ns(identity), hash.to_vec(), value)
@@ -809,12 +948,11 @@ fn drop_pending(
     store.commit(batch).map_err(store_error)
 }
 
-/// The kept approvals: request hash, save time and auth URL. An entry that doesn't read comes
-/// back with save time 0, so it is dropped as expired.
-fn pending(
-    store: &Arc<SqliteStore>,
-    identity: &str,
-) -> Result<Vec<([u8; 32], u64, String)>, PubkyCoreError> {
+/// A kept approval's request hash, and the approval; `None` when it doesn't read.
+type KeptApproval = ([u8; 32], Option<Pending>);
+
+/// The kept approvals; one that doesn't read is to be dropped.
+fn pending(store: &Arc<SqliteStore>, identity: &str) -> Result<Vec<KeptApproval>, PubkyCoreError> {
     let entries = store
         .scan(&pending_ns(identity), &[], None, 64)
         .map_err(store_error)?;
@@ -822,21 +960,29 @@ fn pending(
         .into_iter()
         .filter_map(|(key, value)| {
             let hash: [u8; 32] = key.try_into().ok()?;
-            let parsed = (value.len() > 8)
-                .then(|| {
-                    let (time, url) = value.split_at(8);
-                    Some((
-                        u64::from_be_bytes(time.try_into().ok()?),
-                        String::from_utf8(url.to_vec()).ok()?,
-                    ))
-                })
-                .flatten();
-            Some(match parsed {
-                Some((saved_at, url)) => (hash, saved_at, url),
-                None => (hash, 0, String::new()),
-            })
+            Some((hash, serde_json::from_slice(&value).ok()))
         })
         .collect())
+}
+
+/// Record that the identity's enrollment at its Dispatch went through: until then a review
+/// says it isn't enrolled, whatever origin it is bound to.
+fn mark_enrolled(store: &Arc<SqliteStore>, identity: &str) -> Result<(), PubkyCoreError> {
+    if is_enrolled(store, identity)? {
+        return Ok(());
+    }
+    let mut batch = WriteBatch::new();
+    batch
+        .put(ENROLLED_NS, identity.as_bytes().to_vec(), vec![1])
+        .map_err(|error| validation(format!("enrollment: {error}")))?;
+    store.commit(batch).map_err(store_error)
+}
+
+fn is_enrolled(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCoreError> {
+    Ok(store
+        .get(ENROLLED_NS, identity.as_bytes())
+        .map_err(store_error)?
+        .is_some())
 }
 
 fn unix_now() -> u64 {
@@ -960,9 +1106,30 @@ fn no_dispatch() -> PubkyCoreError {
     )
 }
 
+/// A signer error, coded for the host: a first enrollment held for the user refuses; a
+/// wrong clock and anything else leaves the work kept for [`dispatch_resume`].
 fn signer_error(error: SignerError) -> PubkyCoreError {
+    let code = match &error {
+        SignerError::Refused(Refusal::FirstEnrollmentHeld) => {
+            return refused(REFUSED_FIRST_ENROLLMENT_HELD, &format!("signer: {error}"));
+        }
+        SignerError::Refused(Refusal::ClockOff { .. }) => PENDING_CLOCK,
+        _ => PENDING_RETRY,
+    };
     PubkyCoreError::State {
-        details: format!("signer: {error}"),
+        details: format!("dispatch-pending/{code}: signer: {error}"),
+    }
+}
+
+/// The signer refused the request itself: the app asks again.
+fn review_error(error: SignerError) -> PubkyCoreError {
+    refused(REFUSED_REQUEST, &format!("signer: {error}"))
+}
+
+/// A network failure after the approval was kept: [`dispatch_resume`] finishes it.
+fn pending_error(error: PubkyCoreError) -> PubkyCoreError {
+    PubkyCoreError::State {
+        details: format!("dispatch-pending/{PENDING_RETRY}: {error}"),
     }
 }
 
@@ -1082,19 +1249,82 @@ mod tests {
     }
 
     #[test]
-    fn kept_approvals_round_trip_with_their_save_time() {
+    fn kept_approvals_round_trip() {
         let dir = std::env::temp_dir().join(format!("dispatch-signer-test-{}", unix_now_nanos()));
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let hash = [3u8; 32];
-        save_pending(&store, "me", &hash, "pubkyauth://kept").unwrap();
-        let kept = pending(&store, "me").unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!((kept[0].0, kept[0].2.as_str()), (hash, "pubkyauth://kept"));
-        assert!(unix_now() - kept[0].1 < 60);
+        let mut kept = Pending::confirmed("pubkyauth://kept");
+        kept.granted = true;
+        save_pending(&store, "me", &hash, &kept).unwrap();
+        let read = pending(&store, "me").unwrap();
+        assert_eq!(read.len(), 1);
+        let (read_hash, read) = &read[0];
+        let read = read.as_ref().unwrap();
+        assert_eq!(
+            (*read_hash, read.url.as_str(), read.granted),
+            (hash, "pubkyauth://kept", true)
+        );
+        assert!(read.consent.is_none());
+        assert!(unix_now() - read.saved_at < 60);
         assert!(pending(&store, "someone-else").unwrap().is_empty());
         drop_pending(&store, "me", &hash).unwrap();
         assert!(pending(&store, "me").unwrap().is_empty());
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_origin_the_transport_refuses_is_refused_before_anything_is_kept() {
+        let (link, _) = bitkit_link(&["paykit_pay"]);
+        for origin in ["https://dispatch.example:1", "https://first.example:8443"] {
+            let bad = link.replace("https://dispatch.staging.pubky.app", origin);
+            let error = EnrollmentRequest::parse(&bad).err().unwrap().to_string();
+            assert!(error.contains("dispatch-refused/origin: "), "{error}");
+        }
+        let explicit = link.replace(
+            "https://dispatch.staging.pubky.app",
+            "https://dispatch.staging.pubky.app:443",
+        );
+        assert!(EnrollmentRequest::parse(&explicit).is_ok());
+    }
+
+    #[test]
+    fn a_bound_origin_reads_as_not_enrolled_until_enrollment_went_through() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-enrolled-test-{}", unix_now_nanos()));
+        let key = "ef".repeat(32);
+        let review = |store_key: &str| -> serde_json::Value {
+            let json = dispatch_review_request(
+                link.clone(),
+                identity.clone(),
+                dir.to_str().unwrap().to_owned(),
+                store_key.to_owned(),
+            )
+            .unwrap();
+            serde_json::from_str(&json).unwrap()
+        };
+        assert_eq!(review("")["enrolled"], false);
+        {
+            let store = open_store(dir.to_str().unwrap(), &key).unwrap();
+            let mut batch = WriteBatch::new();
+            batch
+                .put(
+                    ORIGIN_NS,
+                    identity.as_bytes().to_vec(),
+                    b"https://bound.example".to_vec(),
+                )
+                .unwrap();
+            store.commit(batch).unwrap();
+        }
+        let bound = review(&key);
+        assert_eq!(
+            (bound["enrolled"].clone(), bound["dispatchOrigin"].clone()),
+            (false.into(), "https://bound.example".into())
+        );
+        mark_enrolled(&open_store(dir.to_str().unwrap(), &key).unwrap(), &identity).unwrap();
+        assert_eq!(review(&key)["enrolled"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1116,6 +1346,46 @@ mod tests {
         let signup = link.replace("signin_grant", "signup_grant");
         let error = EnrollmentRequest::parse(&signup).err().unwrap().to_string();
         assert!(error.contains("dispatch-refused/link: "), "{error}");
+    }
+
+    #[test]
+    fn review_refusals_carry_their_code() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let identity = Keypair::random().public_key().z32();
+        let review = |url: String| {
+            dispatch_review_request(url, identity.clone(), "/unused".into(), String::new())
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        let no_origin = link.replace(
+            "&x-pubky-dispatch-origin=https://dispatch.staging.pubky.app",
+            "",
+        );
+        assert!(review(no_origin).contains("dispatch-refused/no-dispatch: "));
+        let (other, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let swapped = format!(
+            "{}{}",
+            &link[..link.find("&x-pubky-dispatch-request=").unwrap()],
+            &other[other.find("&x-pubky-dispatch-request=").unwrap()..]
+        );
+        assert!(review(swapped).contains("dispatch-refused/signature: "));
+        assert!(!dispatch_app_enrolled(
+            "bitkit".into(),
+            identity.clone(),
+            "/unused".into(),
+            String::new()
+        )
+        .unwrap());
+        assert_eq!(
+            dispatch_resume(
+                hex::encode(Keypair::random().secret_key()),
+                "/unused".into(),
+                String::new()
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
