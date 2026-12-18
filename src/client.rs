@@ -49,6 +49,11 @@ impl TryFrom<PubkyClientConfig> for ClientSettings {
 
     fn try_from(config: PubkyClientConfig) -> Result<Self, Self::Error> {
         let network = match config.testnet_host {
+            Some(host) if host.trim().is_empty() => {
+                return Err(PubkyCoreError::Validation {
+                    details: "testnet_host must not be empty".to_string(),
+                })
+            }
             Some(host) => ClientNetwork::Testnet { host: Some(host) },
             None if config.use_testnet => ClientNetwork::Testnet { host: None },
             None => ClientNetwork::Mainnet,
@@ -101,7 +106,22 @@ impl ClientSettings {
     }
 
     /// The only place the bindings build a `PubkyHttpClient`.
+    ///
+    /// The SDK panics on some inputs, for example a testnet host that makes an
+    /// invalid relay URL. Clients are built while the client lock is held, so a
+    /// panic unwinding through it would poison the lock for every later call.
+    /// A panic is reported as a build error instead, and the caller keeps its
+    /// current client.
     pub(crate) fn build(&self) -> Result<PubkyHttpClient, PubkyCoreError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_client()))
+            .unwrap_or_else(|_| {
+                Err(PubkyCoreError::Build {
+                    details: "The Pubky client could not be built from these settings".to_string(),
+                })
+            })
+    }
+
+    fn build_client(&self) -> Result<PubkyHttpClient, PubkyCoreError> {
         #[allow(unused_mut)]
         let mut builder = self.builder();
         #[cfg(target_os = "android")]
@@ -324,6 +344,51 @@ mod tests {
                 host: Some("10.0.2.2".to_string())
             })
         );
+    }
+
+    #[test]
+    fn an_empty_testnet_host_is_rejected() {
+        let error = ClientSettings::try_from(PubkyClientConfig {
+            testnet_host: Some(" ".to_string()),
+            ..PubkyClientConfig::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, PubkyCoreError::Validation { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// The SDK panics while building a client for an empty testnet host. The
+    /// panic must not poison the client lock: the current client stays in use
+    /// and later configuration still works.
+    #[test]
+    fn a_panicking_build_keeps_the_current_client_usable() {
+        let client = NetworkClient::new();
+        client.configure(configured()).unwrap();
+        let before = client.get_client();
+
+        let error = client
+            .rebuild(|current| {
+                Ok(ClientSettings {
+                    network: ClientNetwork::Testnet {
+                        host: Some(String::new()),
+                    },
+                    ..current.clone()
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(error, PubkyCoreError::Build { .. }), "{error:?}");
+        assert!(!client.state.is_poisoned());
+        assert!(Arc::ptr_eq(&before, &client.get_client()));
+        assert_eq!(
+            client.settings(),
+            expected_settings(ClientNetwork::Testnet {
+                host: Some("10.0.2.2".to_string())
+            })
+        );
+        client.switch_network(false).unwrap();
+        assert_eq!(client.settings().network, ClientNetwork::Mainnet);
     }
 
     /// A rebuilt client sends the configured user agent and enforces the

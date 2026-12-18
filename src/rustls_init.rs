@@ -1,16 +1,18 @@
 //! Android initialization for `rustls-platform-verifier`.
 //!
 //! reqwest 0.13's `rustls` feature verifies certificates with `rustls-platform-verifier`
-//! for every client that is not given its own TLS configuration. Here that is pkarr's
-//! relay HTTP client and the client `get_signup_token` builds. On Android that crate must
-//! be handed the `JavaVM` + application `Context` once, before any TLS handshake, or the
-//! first verification panics with "Expect rustls-platform-verifier to be initialized".
-//! iOS/macOS use Security.framework and need no initialization, so this is Android-only.
+//! for every client that is not given its own TLS configuration. Here that is the client
+//! `get_signup_token` builds. On Android that crate must be handed the `JavaVM` +
+//! application `Context` once, before any TLS handshake, or the first verification panics
+//! with "Expect rustls-platform-verifier to be initialized". iOS/macOS use
+//! Security.framework and need no initialization, so this is Android-only.
 //!
 //! The SDK's own ICANN client has not used the platform verifier since pubky 0.9.3
-//! (pubky-core#456). pkarr#262 was closed without a change: pkarr uses the platform
-//! verifier unless its consumer passes a client through `ClientBuilder::reqwest_client`,
-//! and neither pubky 0.20 nor this crate does. This init therefore remains required.
+//! (pubky-core#456). pkarr's relay requests would use it by default, but on Android
+//! this crate passes pkarr a dedicated relay client through
+//! `ClientBuilder::reqwest_client` that trusts bundled roots instead (see `relay_tls`).
+//! The signup-token client still uses the platform verifier, so this init remains
+//! required.
 //!
 //! The uniffi bindings load `libpubkycore.so` via JNA, so `JNI_OnLoad` never fires and
 //! we can't capture the `JavaVM` automatically. Instead we expose a plain JNI entrypoint
