@@ -42,12 +42,13 @@ use pubky_dispatch_client::clock::SystemClock;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, TransportError};
 use pubky_dispatch_core::enc::zbase32_encode;
+use pubky_dispatch_core::net::{check_url, UrlUse};
 use pubky_dispatch_core::records::{check_caps, is_origin, AppRequest, AuthRequest};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     AddOutcome, AppReview, ApprovalConsent, ApprovedRequest, Homeserver, IdentityKeyring,
-    IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv, SignerError, UserConfirmed,
-    VaultError,
+    IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus,
+    UserConfirmed, VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
 use url::Url;
@@ -283,6 +284,9 @@ pub fn dispatch_revoke_app(
     store_dir: String,
     store_key: String,
 ) -> Result<bool, PubkyCoreError> {
+    if store_key.is_empty() {
+        return Ok(false);
+    }
     run(async move {
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
@@ -308,8 +312,20 @@ async fn revoke_open(
     client_id: &str,
     apps: &[[u8; 16]],
 ) -> Result<bool, PubkyCoreError> {
+    // Approvals for this app still kept must not finish after the user revoked it.
+    for (hash, kept) in pending(store, identity)? {
+        let for_app = kept
+            .as_ref()
+            .and_then(|kept| EnrollmentRequest::parse(&kept.url).ok())
+            .is_some_and(|request| request.auth.client_id == client_id);
+        if for_app {
+            drop_pending(store, identity, &hash)?;
+        }
+    }
     // Finish what an earlier call left, or revoke refuses with a flow in progress.
     signer.resume().await.map_err(signer_error)?;
+    // Revoke each App ID even when one fails, so none is skipped; report the first failure.
+    let mut failure = None;
     for app_id in apps {
         match signer
             .revoke(*app_id, None, UserConfirmed::shown_and_confirmed())
@@ -317,8 +333,13 @@ async fn revoke_open(
         {
             // Already gone from the newest version: nothing left to revoke.
             Ok(_) | Err(SignerError::Refused(Refusal::NotListed)) => {}
-            Err(error) => return Err(signer_error(error)),
+            Err(error) => {
+                failure.get_or_insert(signer_error(error));
+            }
         }
+    }
+    if let Some(error) = failure {
+        return Err(error);
     }
     forget_apps(store, identity, client_id)?;
     Ok(true)
@@ -333,17 +354,40 @@ async fn approve_open(
 ) -> Result<(), PubkyCoreError> {
     save_origin(store, identity, signer, request.origin.as_deref())?;
     // Keep the confirmed request before anything is sent, so a failure after it resumes.
+    // A retry of a request already kept goes on from where it stopped: its consent and whether
+    // the grant went out stay as they were.
+    let earlier = pending(store, identity)?
+        .into_iter()
+        .find_map(|(hash, kept)| kept.filter(|_| hash == request.hash));
     let mut kept = Pending::confirmed(&request.url);
-    save_pending(store, identity, &request.hash, &kept)?;
+    if earlier.is_none() {
+        save_pending(store, identity, &request.hash, &kept)?;
+    }
     if let Err(error) = signer.resume().await {
-        // A first enrollment held for the user won't finish on its own: nothing to resume.
-        if matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld)) {
+        // A first enrollment stopped for the user won't finish on its own: nothing to resume.
+        let held = matches!(
+            error,
+            SignerError::Refused(Refusal::FirstEnrollmentHeld | Refusal::FirstAccountPresent)
+        ) || matches!(
+            signer.status(),
+            SignerStatus::FirstEnrollmentHeld | SignerStatus::FirstAccountPresent
+        );
+        if held {
             drop_pending(store, identity, &request.hash)?;
+            return Err(refused(
+                REFUSED_FIRST_ENROLLMENT_HELD,
+                &format!("signer: {error}"),
+            ));
         }
         return Err(signer_error(error));
     }
     mark_enrolled(store, identity)?;
     save_origin(store, identity, signer, None)?;
+    if let Some(earlier) = earlier {
+        return resume_one(signer, keypair, store, identity, request, earlier)
+            .await
+            .map(|_| ());
+    }
     let approved = match signer.approved(&request.hash).map_err(signer_error)? {
         Some(approved) => approved,
         None => {
@@ -394,6 +438,13 @@ async fn resume_open(
                 request
             }
             _ => {
+                // An expired approval whose grant went out leaves only the signer's record of
+                // delivery: clear it, so the signer doesn't hold the claim.
+                if kept.as_ref().is_some_and(|kept| kept.granted) {
+                    if let Ok(Some(approved)) = signer.approved(&hash) {
+                        let _ = signer.claim_delivered(&approved.request).await;
+                    }
+                }
                 drop_pending(store, identity, &hash)?;
                 continue;
             }
@@ -649,12 +700,16 @@ impl EnrollmentRequest {
 
 /// An origin the signer's transport accepts with its default settings, checked before the
 /// identity is bound to it: a valid origin with no port other than 443 (Dispatch wire 7.1).
+/// An origin the signer's transport accepts: the transport's own check, with no extra ports.
 fn reachable_origin(origin: &str) -> bool {
     is_origin(origin)
-        && origin
-            .strip_prefix("https://")
-            .and_then(|rest| rest.rsplit_once(':'))
-            .is_none_or(|(_, port)| port == "443")
+        && check_url(
+            origin,
+            &UrlUse::DispatchOrigin {
+                extra_ports: Vec::new(),
+            },
+        )
+        .is_ok()
 }
 
 fn unique_query(url: &Url, name: &str) -> Result<Option<String>, PubkyCoreError> {
@@ -1110,7 +1165,7 @@ fn no_dispatch() -> PubkyCoreError {
 /// wrong clock and anything else leaves the work kept for [`dispatch_resume`].
 fn signer_error(error: SignerError) -> PubkyCoreError {
     let code = match &error {
-        SignerError::Refused(Refusal::FirstEnrollmentHeld) => {
+        SignerError::Refused(Refusal::FirstEnrollmentHeld | Refusal::FirstAccountPresent) => {
             return refused(REFUSED_FIRST_ENROLLMENT_HELD, &format!("signer: {error}"));
         }
         SignerError::Refused(Refusal::ClockOff { .. }) => PENDING_CLOCK,
@@ -1276,7 +1331,12 @@ mod tests {
     #[test]
     fn an_origin_the_transport_refuses_is_refused_before_anything_is_kept() {
         let (link, _) = bitkit_link(&["paykit_pay"]);
-        for origin in ["https://dispatch.example:1", "https://first.example:8443"] {
+        for origin in [
+            "https://dispatch.example:1",
+            "https://first.example:8443",
+            "https://127.0.0.1",
+            "https://10.0.0.1",
+        ] {
             let bad = link.replace("https://dispatch.staging.pubky.app", origin);
             let error = EnrollmentRequest::parse(&bad).err().unwrap().to_string();
             assert!(error.contains("dispatch-refused/origin: "), "{error}");
