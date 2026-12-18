@@ -28,6 +28,18 @@ reqwest = { version = "0.13.0", default-features = false, features = ["rustls"] 
 pubky = "0.20.0"
 pubky-common = "0.20.0"
 bip39 = { version = "2.2.0", features = ["rand"] }
+# Pubky Dispatch enrollment signing with Paykit's protocol rules (src/dispatch_signer.rs).
+# Paykit pins an older Dispatch revision; the [patch] below builds it against this one, whose
+# signer, records and protocol interface it uses unchanged. Cargo only patches a git source
+# with another source, hence the www form of the same repository there.
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008", features = ["tokio"] }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
+pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
+paykit-lib = { git = "https://github.com/pubky/paykit-rs", tag = "v0.2.0-rc1", features = ["signer"] }
+blake3 = "1"
+crypto_secretbox = "0.1"
+zeroize = "1"
 
 # Android-only: pkarr's relay HTTP client (via reqwest 0.13's `rustls` feature) uses
 # rustls-platform-verifier, which must be handed the JVM + app Context once at startup
@@ -43,3 +55,9 @@ jni = "0.22.4"
 tokio = { version = "1.40.0", features = ["full"] }
 serde_json = "1.0.114"
 hex = "0.4.3"
+
+[patch."https://github.com/pubky/pubky-dispatch"]
+pubky-dispatch-core = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
+pubky-dispatch-client = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
+pubky-dispatch-signer = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
+pubky-dispatch-store-sqlite = { git = "https://www.github.com/pubky/pubky-dispatch", rev = "4965b618f369c40db685aa105f8b8a2a5b171008" }
