@@ -319,30 +319,51 @@ pub fn dispatch_resume(
                 // A first approval kept before its signer was created finishes here, unless it
                 // expired or no longer reads.
                 let now = unix_now();
-                let mut origin = None;
+                let mut first = None;
                 for (hash, kept) in pending(&store, &identity)? {
-                    // At the Dispatch its review showed, or for a record kept before that was
-                    // recorded, the one its request names.
                     let live = kept.as_ref().and_then(|kept| {
                         let request = EnrollmentRequest::parse(&kept.url).ok()?;
                         (request.hash == hash
                             && now.saturating_sub(kept.saved_at) < PENDING_TTL_SECS)
-                            .then(|| kept.origin_shown.clone().or(request.origin))
+                            .then_some((request, kept.origin_shown.clone()))
                     });
-                    match live {
-                        Some(Some(found)) => {
-                            origin.get_or_insert(found);
+                    let Some((request, shown)) = live else {
+                        drop_pending(&store, &identity, &hash)?;
+                        continue;
+                    };
+                    // An approval of an app the user is revoking or revoked starts nothing.
+                    match stop_revoked(&store, &identity, &request) {
+                        Ok(()) => {}
+                        Err(error) if is_refusal(&error) => {
+                            drop_pending(&store, &identity, &hash)?;
+                            continue;
                         }
-                        // Without a signer, one with no origin can never start.
-                        Some(None) | None => drop_pending(&store, &identity, &hash)?,
+                        Err(error) => return Err(error),
+                    }
+                    // At the Dispatch its review showed, or for a record kept before that was
+                    // recorded, the one its request names. Without one it can never start.
+                    match shown.or_else(|| request.origin.clone()) {
+                        Some(origin) if first.is_none() => first = Some((request, origin)),
+                        Some(_) => {}
+                        None => drop_pending(&store, &identity, &hash)?,
                     }
                 }
-                // A revocation may have dropped what was found: start nothing for it.
-                let Some(origin) = origin
-                    .filter(|_| pending(&store, &identity).is_ok_and(|kept| !kept.is_empty()))
-                else {
+                let Some((request, origin)) = first else {
                     return Ok(0);
                 };
+                // Checked again just before the first enrollment starts: a revocation that came
+                // in meanwhile stops it.
+                {
+                    let _kept = kept_lock();
+                    if kept_approval(&store, &identity, &request.hash)?.is_none() {
+                        return Ok(0);
+                    }
+                    match stop_revoked(&store, &identity, &request) {
+                        Ok(()) => {}
+                        Err(error) if is_refusal(&error) => return Ok(0),
+                        Err(error) => return Err(error),
+                    }
+                }
                 match open_or_create(&store, &keypair, &home, Some(&origin)).await {
                     Ok(signer) => signer,
                     Err(error) => {
@@ -518,6 +539,14 @@ async fn approve_open(
     kept.renews_shown = earlier.renews_shown;
     kept.origin_shown = earlier.origin_shown.clone();
     let earlier = Some(earlier).filter(|earlier| earlier.consent.is_some() || earlier.granted);
+    // Before the signer finishes anything at a Dispatch the user didn't see.
+    if earlier.is_none() && !at_shown_origin(signer, &kept) {
+        drop_pending(store, identity, &request.hash)?;
+        return Err(refused(
+            REFUSED_ORIGIN,
+            "the identity is enrolled at another Dispatch than the review showed",
+        ));
+    }
     if let Err(error) = signer.resume().await {
         // A first enrollment stopped for the user won't finish on its own: nothing to resume.
         if let Some(code) = first_enrollment_stopped(signer, &error) {
@@ -608,14 +637,17 @@ async fn resume_open(
     let mut delivered = 0;
     let mut failure = None;
     // Revocations the user confirmed come first, so nothing below finishes a revoked app.
-    for client_id in revoking_apps(store, identity)? {
-        if let Err(error) = revoke_kept(signer, store, identity, &client_id).await {
-            // A failure may leave the signer's newest version unpublished: finish it before
-            // anything else is signed, or stop here.
-            if signer.resume().await.is_err() {
-                return Err(failure.unwrap_or(error));
-            }
+    let revocations = revoking_apps(store, identity)?;
+    for client_id in &revocations {
+        if let Err(error) = revoke_kept(signer, store, identity, client_id).await {
             failure.get_or_insert(error);
+        }
+    }
+    // A revocation, done or failed, may leave the signer's newest version unpublished: finish
+    // it before anything else is signed, or stop here.
+    if !revocations.is_empty() {
+        if let Err(error) = signer.resume().await {
+            return Err(failure.unwrap_or_else(|| signer_error(error)));
         }
     }
     let now = unix_now();
@@ -707,14 +739,11 @@ async fn resume_one(
                 Some(consent) => consent.apply_to(review).ok(),
                 None => (!renews || kept.renews_shown).then_some(review),
             };
-            // An approval signed before (its consent is saved) whose claim the signer still
-            // withholds (recovering, handing over) reads as a renewal of its own certificate:
-            // wait for the claim instead of dropping it. Nothing is signed on this path.
-            if review.is_none()
-                && renews
-                && kept.consent.is_some()
-                && !matches!(signer.status(), SignerStatus::Signing)
-            {
+            // An approval signed before (its consent is saved) reads as a renewal of its own
+            // certificate while the signer withholds its claim (recovering, handing over) or its
+            // newest version isn't published yet: wait for it, until the approval expires,
+            // instead of dropping it. Nothing is signed on this path.
+            if review.is_none() && renews && kept.consent.is_some() {
                 return Err(pending_error(validation(
                     "the signer holds this approval's claim for now",
                 )));
@@ -2172,6 +2201,44 @@ mod tests {
         assert!(stop_revoked(&store, &identity, &fresh).is_ok());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn approval_needs_the_dispatch_the_review_showed() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let keypair = Keypair::random();
+        let dir = std::env::temp_dir().join(format!("dispatch-shown-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        let key = "cd".repeat(32);
+        for shown in ["", "http://dispatch.staging.pubky.app"] {
+            let error = dispatch_approve_request(
+                link.clone(),
+                hex::encode(keypair.secret_key()),
+                path.clone(),
+                key.clone(),
+                false,
+                shown.into(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("the Dispatch the review showed"), "{error}");
+        }
+        let store = open_store(&path, &key).unwrap();
+        assert!(pending(&store, &keypair.public_key().z32())
+            .unwrap()
+            .is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paykit_scope_rules_are_checked_when_the_request_is_read() {
+        let (link, _) = bitkit_link(&["paykit_pay"]);
+        let error = EnrollmentRequest::parse(&link).err().unwrap().to_string();
+        assert!(
+            error.contains("dispatch-refused/request: ") && error.contains("paykit_contacts"),
+            "{error}"
+        );
     }
 
     #[test]
