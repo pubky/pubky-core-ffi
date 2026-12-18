@@ -47,6 +47,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 webpki-roots = "1"
 
 [dev-dependencies]
+# For the discovery tests in src/client.rs.
+mainline = { version = "8", default-features = false, features = ["async"] }
 # For the relay TLS tests in src/relay_tls.rs.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 webpki-roots = "1"
