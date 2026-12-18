@@ -2035,6 +2035,7 @@ dependencies = [
  "futures-util",
  "hex",
  "jni",
+ "mainline",
  "once_cell",
  "pubky",
  "pubky-common",

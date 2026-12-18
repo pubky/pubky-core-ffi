@@ -82,6 +82,17 @@ Kotlin, and Python bindings:
   network, between mainnet and the `localhost` testnet, and keeps the other
   settings from `configure_client`. If the new client cannot be built, both
   return an error and the current client stays in use.
+- PKARR discovery: `configure_client_discovery(config, discovery)` replaces
+  the mainnet client like `configure_client` and also sets how keys are
+  resolved. `use_dht` turns the DHT on or off. `relays` is `None` for the SDK's
+  default relays, an empty list for no relays, or your own relay URLs.
+  `relay_timeout_ms` bounds each relay request. A configuration with no route,
+  an invalid relay URL or a zero timeout is rejected and the current client
+  stays in use. Testnet always uses its local routes, and `switch_network`
+  back to mainnet restores the configured discovery. `configure_client`
+  resets discovery to the SDK defaults. Storage locks and event streams that
+  are already open keep the client they were created with. Every other call
+  uses the new client.
 - Storage: public and authenticated reads, public and private paths, raw bytes,
   existence checks, metadata, paginated listings, writes, and deletes.
 - Authentication: Grant signin and signup flows, relay and callback
