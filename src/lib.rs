@@ -1333,7 +1333,9 @@ mod event_notifier_tests {
             return;
         }
         let before = TOKIO_RUNTIME.metrics().num_alive_tasks();
-        assert_eq!(generate_secret_key()[0], "false");
+        for _ in 0..200 {
+            assert_eq!(generate_secret_key()[0], "false");
+        }
         // Before the fix every call left one task running forever.
         assert_eq!(TOKIO_RUNTIME.metrics().num_alive_tasks(), before);
     }
