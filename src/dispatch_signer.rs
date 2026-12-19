@@ -1461,10 +1461,9 @@ fn save_pending(
 }
 
 /// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
-/// consent or granted goes on from where it stopped. With the user here again, through the same
-/// link and shown the same renewal, an ungranted one's hour starts now, also when the first ran
-/// out on a clock since corrected. Another link, or a renewal of another certificate, leaves it
-/// to expire: neither an old relay nor a consent that no longer applies gets another hour.
+/// consent or granted goes on from where it stopped, within its hour: confirming it again
+/// doesn't extend that, so neither an old relay nor a consent that no longer applies is retried
+/// longer. Once it expires and is dropped, the user approves afresh.
 fn keep_confirmed(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -1472,18 +1471,7 @@ fn keep_confirmed(
     confirmed: Pending,
 ) -> Result<(), PubkyCoreError> {
     match kept_approval(store, identity, hash)? {
-        Some(earlier) if earlier.granted => Ok(()),
-        Some(mut earlier) if earlier.consent.is_some() => {
-            let shown = |kept: &Pending| {
-                kept.renews_shown
-                    .then(|| kept.renews_certificate_shown.clone())
-            };
-            if earlier.url != confirmed.url || shown(&earlier) != shown(&confirmed) {
-                return Ok(());
-            }
-            earlier.saved_at = confirmed.saved_at;
-            put_pending(store, identity, hash, &earlier)
-        }
+        Some(earlier) if earlier.granted || earlier.consent.is_some() => Ok(()),
         _ => put_pending(store, identity, hash, &confirmed),
     }
 }
@@ -3103,38 +3091,30 @@ mod tests {
             );
             kept
         };
-        // Confirmed again through the same link: consent kept, hour restarted.
+        // Confirmed again, through the same link or another, or shown another renewal: kept as it
+        // was, its hour not extended.
         let first = consented();
-        save_pending(&store, "me", &[1u8; 32], &first).unwrap();
-        keep_confirmed(&store, "me", &[1u8; 32], Pending::confirmed(&first.url)).unwrap();
-        let again = kept_approval(&store, "me", &[1u8; 32]).unwrap().unwrap();
-        assert!(again.consent.is_some() && again.saved_at > 10_000);
-        // Through another link (a new relay), or shown another renewal: left to expire.
-        save_pending(&store, "me", &[3u8; 32], &first).unwrap();
-        keep_confirmed(
-            &store,
-            "me",
-            &[3u8; 32],
-            Pending::confirmed("pubkyauth://again"),
-        )
-        .unwrap();
-        let other = kept_approval(&store, "me", &[3u8; 32]).unwrap().unwrap();
-        assert_eq!(
-            (other.saved_at, other.url.as_str()),
-            (10_000, first.url.as_str())
-        );
         let mut changed = Pending::confirmed(&first.url);
         changed.renews_shown = true;
         changed.renews_certificate_shown = Some(hex::encode([6u8; 32]));
-        save_pending(&store, "me", &[4u8; 32], &first).unwrap();
-        keep_confirmed(&store, "me", &[4u8; 32], changed).unwrap();
-        assert_eq!(
-            kept_approval(&store, "me", &[4u8; 32])
-                .unwrap()
-                .unwrap()
-                .saved_at,
-            10_000
-        );
+        for (n, again) in [
+            Pending::confirmed(&first.url),
+            Pending::confirmed("pubkyauth://again"),
+            changed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hash = [n as u8 + 10; 32];
+            save_pending(&store, "me", &hash, &first).unwrap();
+            keep_confirmed(&store, "me", &hash, again).unwrap();
+            let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
+            assert_eq!(
+                (kept.saved_at, kept.url.as_str()),
+                (10_000, first.url.as_str())
+            );
+            assert!(kept.consent.is_some());
+        }
         // A granted one is left as it is.
         let mut granted = consented();
         granted.granted = true;
