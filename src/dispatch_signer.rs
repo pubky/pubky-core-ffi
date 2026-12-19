@@ -510,6 +510,9 @@ async fn revoke_open(
     // version must not keep an app enrolled); if it fails too, the revocation stays kept for
     // `dispatch_resume`.
     let resumed = signer.resume().await;
+    if let Err(error) = &resumed {
+        note_clock_all(store, identity, error)?;
+    }
     revoke_kept(signer, store, identity, client_id, resumed.is_ok()).await
 }
 
@@ -546,6 +549,7 @@ async fn revoke_kept(
                 )));
             }
             Err(error) => {
+                note_clock_all(store, identity, &error)?;
                 failure.get_or_insert(signer_error(error));
             }
         }
@@ -1557,6 +1561,9 @@ fn note_clock_all(
     identity: &str,
     error: &SignerError,
 ) -> Result<(), PubkyCoreError> {
+    if !matches!(error, SignerError::Refused(Refusal::ClockOff { .. })) {
+        return Ok(());
+    }
     for (hash, _) in pending(store, identity)? {
         note_clock(store, identity, &hash, error)?;
     }
