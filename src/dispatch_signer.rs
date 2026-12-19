@@ -1461,8 +1461,10 @@ fn save_pending(
 }
 
 /// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
-/// consent or granted goes on from where it stopped; with the user here again, an ungranted one's
-/// hour starts now, also when the first ran out on a clock since corrected.
+/// consent or granted goes on from where it stopped. With the user here again, through the same
+/// link and shown the same renewal, an ungranted one's hour starts now, also when the first ran
+/// out on a clock since corrected. Another link, or a renewal of another certificate, leaves it
+/// to expire: neither an old relay nor a consent that no longer applies gets another hour.
 fn keep_confirmed(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -1472,6 +1474,11 @@ fn keep_confirmed(
     match kept_approval(store, identity, hash)? {
         Some(earlier) if earlier.granted => Ok(()),
         Some(mut earlier) if earlier.consent.is_some() => {
+            if earlier.url != confirmed.url
+                || earlier.renews_certificate_shown != confirmed.renews_certificate_shown
+            {
+                return Ok(());
+            }
             earlier.saved_at = confirmed.saved_at;
             put_pending(store, identity, hash, &earlier)
         }
@@ -3077,7 +3084,7 @@ mod tests {
         row["clock_behind_secs"] = serde_json::json!(7_200);
         let read: Pending = serde_json::from_value(row).unwrap();
         assert!(!read.is_live(10_000 + 2 * 60 * 60));
-        // Confirmed again: consent kept, hour restarted; a granted one is left as it is.
+        // A granted one is left as it is.
         let dir =
             std::env::temp_dir().join(format!("dispatch-reconfirm-test-{}", unix_now_nanos()));
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
@@ -3095,17 +3102,36 @@ mod tests {
             );
             kept
         };
-        save_pending(&store, "me", &[1u8; 32], &consented()).unwrap();
+        // Confirmed again through the same link: consent kept, hour restarted.
+        let first = consented();
+        save_pending(&store, "me", &[1u8; 32], &first).unwrap();
+        keep_confirmed(&store, "me", &[1u8; 32], Pending::confirmed(&first.url)).unwrap();
+        let again = kept_approval(&store, "me", &[1u8; 32]).unwrap().unwrap();
+        assert!(again.consent.is_some() && again.saved_at > 10_000);
+        // Through another link (a new relay), or shown another renewal: left to expire.
+        save_pending(&store, "me", &[3u8; 32], &first).unwrap();
         keep_confirmed(
             &store,
             "me",
-            &[1u8; 32],
+            &[3u8; 32],
             Pending::confirmed("pubkyauth://again"),
         )
         .unwrap();
-        let again = kept_approval(&store, "me", &[1u8; 32]).unwrap().unwrap();
-        assert!(
-            again.consent.is_some() && again.saved_at > 10_000 && again.url != "pubkyauth://again"
+        let other = kept_approval(&store, "me", &[3u8; 32]).unwrap().unwrap();
+        assert_eq!(
+            (other.saved_at, other.url.as_str()),
+            (10_000, first.url.as_str())
+        );
+        let mut changed = Pending::confirmed(&first.url);
+        changed.renews_certificate_shown = Some(hex::encode([6u8; 32]));
+        save_pending(&store, "me", &[4u8; 32], &first).unwrap();
+        keep_confirmed(&store, "me", &[4u8; 32], changed).unwrap();
+        assert_eq!(
+            kept_approval(&store, "me", &[4u8; 32])
+                .unwrap()
+                .unwrap()
+                .saved_at,
+            10_000
         );
         let mut granted = consented();
         granted.granted = true;
