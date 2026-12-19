@@ -54,8 +54,11 @@ fi
 
 echo "Using Android NDK $ANDROID_NDK_VERSION at $ANDROID_NDK_HOME"
 
-echo "Removing previous Android bindings..."
-rm -rf "$BASE_DIR"
+echo "Removing previously generated Android bindings..."
+# Remove only what this script generates. RustlsInit.kt, consumer-rules.pro and
+# README.md in $BASE_DIR are maintained by hand and must survive every build.
+rm -rf "$JNILIBS_DIR"
+rm -f "$BASE_DIR/pubkycore.kt"
 mkdir -p "$JNILIBS_DIR"
 
 echo "Building host library for UniFFI binding generation..."

@@ -1,0 +1,549 @@
+//! Construction of the process-wide Pubky client.
+//!
+//! The initial client, `configure_client` and `switch_network` all build
+//! through [`ClientSettings::build`], so a setting applied on one path is kept
+//! when another path replaces the client. Certificate trust and TLS setup are
+//! the Pubky SDK's defaults on every path, except that on Android pkarr relay
+//! requests use the client from [`relay_tls`].
+
+use crate::{PubkyClientConfig, PubkyCoreError};
+use once_cell::sync::Lazy;
+use pubky::{Pubky, PubkyHttpClient, PubkyHttpClientBuilder};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// Only this module builds clients, so the relay TLS policy lives beside it.
+#[cfg(any(target_os = "android", test))]
+#[path = "relay_tls.rs"]
+mod relay_tls;
+
+/// The network the client resolves keys and records on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClientNetwork {
+    #[default]
+    Mainnet,
+    /// A Pubky testnet. `None` is the SDK's default host, `localhost`.
+    Testnet { host: Option<String> },
+}
+
+/// Everything the bindings set when building a client. The default is
+/// `PubkyHttpClient::new()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientSettings {
+    pub(crate) network: ClientNetwork,
+    pub(crate) request_timeout: Option<Duration>,
+    pub(crate) read_timeout: Option<Duration>,
+    pub(crate) pool_max_idle_per_host: Option<usize>,
+    pub(crate) max_error_body_bytes: Option<usize>,
+    pub(crate) user_agent_extra: Option<String>,
+}
+
+fn platform_usize(value: u64, name: &str) -> Result<usize, PubkyCoreError> {
+    usize::try_from(value).map_err(|_| PubkyCoreError::Validation {
+        details: format!("{name} exceeds the platform limit"),
+    })
+}
+
+impl TryFrom<PubkyClientConfig> for ClientSettings {
+    type Error = PubkyCoreError;
+
+    fn try_from(config: PubkyClientConfig) -> Result<Self, Self::Error> {
+        let network = match config.testnet_host {
+            Some(host) if host.trim().is_empty() => {
+                return Err(PubkyCoreError::Validation {
+                    details: "testnet_host must not be empty".to_string(),
+                })
+            }
+            Some(host) => ClientNetwork::Testnet { host: Some(host) },
+            None if config.use_testnet => ClientNetwork::Testnet { host: None },
+            None => ClientNetwork::Mainnet,
+        };
+        Ok(Self {
+            network,
+            request_timeout: config.request_timeout_ms.map(Duration::from_millis),
+            read_timeout: config.read_timeout_ms.map(Duration::from_millis),
+            pool_max_idle_per_host: config
+                .pool_max_idle_per_host
+                .map(|max| platform_usize(max, "pool_max_idle_per_host"))
+                .transpose()?,
+            max_error_body_bytes: config
+                .max_error_body_bytes
+                .map(|limit| platform_usize(limit, "max_error_body_bytes"))
+                .transpose()?,
+            user_agent_extra: config.user_agent_extra,
+        })
+    }
+}
+
+impl ClientSettings {
+    fn builder(&self) -> PubkyHttpClientBuilder {
+        let mut builder = PubkyHttpClient::builder();
+        match &self.network {
+            ClientNetwork::Mainnet => {}
+            ClientNetwork::Testnet { host: None } => {
+                builder.testnet();
+            }
+            ClientNetwork::Testnet { host: Some(host) } => {
+                builder.testnet_with_host(host);
+            }
+        }
+        if let Some(timeout) = self.request_timeout {
+            builder.request_timeout(timeout);
+        }
+        if let Some(timeout) = self.read_timeout {
+            builder.read_timeout(timeout);
+        }
+        if let Some(max) = self.pool_max_idle_per_host {
+            builder.pool_max_idle_per_host(max);
+        }
+        if let Some(limit) = self.max_error_body_bytes {
+            builder.max_error_body_bytes(limit);
+        }
+        if let Some(extra) = &self.user_agent_extra {
+            builder.user_agent_extra(extra.clone());
+        }
+        builder
+    }
+
+    /// The only place the bindings build a `PubkyHttpClient`.
+    ///
+    /// The SDK panics on some inputs, for example a testnet host that makes an
+    /// invalid relay URL. Clients are built while the client lock is held, so a
+    /// panic unwinding through it would poison the lock for every later call.
+    /// A panic is reported as a build error instead, and the caller keeps its
+    /// current client.
+    pub(crate) fn build(&self) -> Result<PubkyHttpClient, PubkyCoreError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_client()))
+            .unwrap_or_else(|_| {
+                Err(PubkyCoreError::Build {
+                    details: "The Pubky client could not be built from these settings".to_string(),
+                })
+            })
+    }
+
+    fn build_client(&self) -> Result<PubkyHttpClient, PubkyCoreError> {
+        #[allow(unused_mut)]
+        let mut builder = self.builder();
+        #[cfg(target_os = "android")]
+        {
+            let relay_http =
+                relay_tls::relay_http_client().map_err(|error| PubkyCoreError::Build {
+                    details: format!("pkarr relay HTTP client: {error}"),
+                })?;
+            builder.pkarr(|pkarr| pkarr.reqwest_client(relay_http));
+        }
+        Ok(builder.build()?)
+    }
+}
+
+pub struct NetworkClient {
+    /// The client in use. Held only to read it or to swap in a built one.
+    state: Mutex<NetworkState>,
+    /// Held for a whole rebuild, so rebuilds apply in order.
+    rebuild_lock: Mutex<()>,
+}
+
+struct NetworkState {
+    settings: ClientSettings,
+    client: Arc<Pubky>,
+    http: PubkyHttpClient,
+}
+
+impl NetworkState {
+    fn build(settings: ClientSettings) -> Result<Self, PubkyCoreError> {
+        let http = settings.build()?;
+        Ok(Self {
+            settings,
+            client: Arc::new(Pubky::with_client(http.clone())),
+            http,
+        })
+    }
+}
+
+impl NetworkClient {
+    fn new() -> Self {
+        #[cfg(test)]
+        if let Some(http) = TEST_HTTP.get() {
+            return Self {
+                state: Mutex::new(NetworkState {
+                    settings: ClientSettings::default(),
+                    client: Arc::new(Pubky::with_client(http.clone())),
+                    http: http.clone(),
+                }),
+                rebuild_lock: Mutex::new(()),
+            };
+        }
+        Self {
+            state: Mutex::new(
+                NetworkState::build(ClientSettings::default())
+                    .expect("the default Pubky client must build"),
+            ),
+            rebuild_lock: Mutex::new(()),
+        }
+    }
+
+    /// Build a client from settings derived from the current ones. Rebuilds
+    /// run one at a time, so concurrent changes apply in order and none is
+    /// lost. Readers keep the current client while a rebuild runs and see the
+    /// new one once it is swapped in. A failed build keeps the current client.
+    fn rebuild(
+        &self,
+        update: impl FnOnce(&ClientSettings) -> Result<ClientSettings, PubkyCoreError>,
+    ) -> Result<(), PubkyCoreError> {
+        // Guards no data, so a panic in an earlier rebuild leaves nothing to repair.
+        let _rebuilding = self
+            .rebuild_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.state.lock().unwrap().settings.clone();
+        let next = NetworkState::build(update(&current)?)?;
+        *self.state.lock().unwrap() = next;
+        Ok(())
+    }
+
+    /// Switch between mainnet and the default `localhost` testnet. Settings
+    /// from `configure` other than the network are kept.
+    pub fn switch_network(&self, use_testnet: bool) -> Result<(), PubkyCoreError> {
+        self.rebuild(|current| {
+            Ok(ClientSettings {
+                network: if use_testnet {
+                    ClientNetwork::Testnet { host: None }
+                } else {
+                    ClientNetwork::Mainnet
+                },
+                ..current.clone()
+            })
+        })
+    }
+
+    /// Replace every setting, including the network.
+    pub fn configure(&self, config: PubkyClientConfig) -> Result<(), PubkyCoreError> {
+        let settings = ClientSettings::try_from(config)?;
+        self.rebuild(|_| Ok(settings))
+    }
+
+    pub fn get_client(&self) -> Arc<Pubky> {
+        self.state.lock().unwrap().client.clone()
+    }
+
+    pub fn get_http_client(&self) -> PubkyHttpClient {
+        self.state.lock().unwrap().http.clone()
+    }
+
+    #[cfg(test)]
+    fn settings(&self) -> ClientSettings {
+        self.state.lock().unwrap().settings.clone()
+    }
+}
+
+// Inject an ephemeral client before the first binding call in isolated tests.
+#[cfg(test)]
+pub(crate) static TEST_HTTP: std::sync::OnceLock<PubkyHttpClient> = std::sync::OnceLock::new();
+
+pub(crate) static NETWORK_CLIENT: Lazy<NetworkClient> = Lazy::new(NetworkClient::new);
+
+pub fn get_pubky_client() -> Arc<Pubky> {
+    NETWORK_CLIENT.get_client()
+}
+
+pub fn get_pubky_http_client() -> PubkyHttpClient {
+    NETWORK_CLIENT.get_http_client()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    fn configured() -> PubkyClientConfig {
+        PubkyClientConfig {
+            use_testnet: false,
+            testnet_host: Some("10.0.2.2".to_string()),
+            request_timeout_ms: Some(1_500),
+            read_timeout_ms: Some(1_000),
+            pool_max_idle_per_host: Some(2),
+            max_error_body_bytes: Some(512),
+            user_agent_extra: Some("pubkycore-client-test/1".to_string()),
+        }
+    }
+
+    fn expected_settings(network: ClientNetwork) -> ClientSettings {
+        ClientSettings {
+            network,
+            request_timeout: Some(Duration::from_millis(1_500)),
+            read_timeout: Some(Duration::from_millis(1_000)),
+            pool_max_idle_per_host: Some(2),
+            max_error_body_bytes: Some(512),
+            user_agent_extra: Some("pubkycore-client-test/1".to_string()),
+        }
+    }
+
+    #[test]
+    fn config_selects_network_as_before() {
+        let network = |use_testnet, testnet_host: Option<&str>| {
+            ClientSettings::try_from(PubkyClientConfig {
+                use_testnet,
+                testnet_host: testnet_host.map(str::to_string),
+                ..PubkyClientConfig::default()
+            })
+            .unwrap()
+            .network
+        };
+        assert_eq!(network(false, None), ClientNetwork::Mainnet);
+        assert_eq!(network(true, None), ClientNetwork::Testnet { host: None });
+        // A host selects that testnet with or without `use_testnet`.
+        for use_testnet in [false, true] {
+            assert_eq!(
+                network(use_testnet, Some("example.test")),
+                ClientNetwork::Testnet {
+                    host: Some("example.test".to_string())
+                }
+            );
+        }
+        assert_eq!(
+            ClientSettings::try_from(PubkyClientConfig::default()).unwrap(),
+            ClientSettings::default()
+        );
+    }
+
+    #[test]
+    fn switching_network_keeps_configured_settings() {
+        let client = NetworkClient::new();
+        assert_eq!(client.settings(), ClientSettings::default());
+
+        client.configure(configured()).unwrap();
+        assert_eq!(
+            client.settings(),
+            expected_settings(ClientNetwork::Testnet {
+                host: Some("10.0.2.2".to_string())
+            })
+        );
+
+        client.switch_network(false).unwrap();
+        assert_eq!(client.settings(), expected_settings(ClientNetwork::Mainnet));
+
+        client.switch_network(true).unwrap();
+        assert_eq!(
+            client.settings(),
+            expected_settings(ClientNetwork::Testnet { host: None })
+        );
+
+        // Configuring again replaces every setting.
+        client.configure(PubkyClientConfig::default()).unwrap();
+        assert_eq!(client.settings(), ClientSettings::default());
+    }
+
+    #[test]
+    fn failed_configuration_keeps_the_current_client() {
+        let client = NetworkClient::new();
+        client.configure(configured()).unwrap();
+        let before = client.get_client();
+
+        let error = client
+            .configure(PubkyClientConfig {
+                request_timeout_ms: Some(u64::MAX),
+                ..PubkyClientConfig::default()
+            })
+            .unwrap_err();
+        assert!(matches!(error, PubkyCoreError::Build { .. }), "{error:?}");
+        assert!(Arc::ptr_eq(&before, &client.get_client()));
+        assert_eq!(
+            client.settings(),
+            expected_settings(ClientNetwork::Testnet {
+                host: Some("10.0.2.2".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_testnet_host_is_rejected() {
+        let error = ClientSettings::try_from(PubkyClientConfig {
+            testnet_host: Some(" ".to_string()),
+            ..PubkyClientConfig::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, PubkyCoreError::Validation { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// The SDK panics while building a client for an empty testnet host. The
+    /// panic must not poison the client lock: the current client stays in use
+    /// and later configuration still works.
+    #[test]
+    fn a_panicking_build_keeps_the_current_client_usable() {
+        let client = NetworkClient::new();
+        client.configure(configured()).unwrap();
+        let before = client.get_client();
+
+        let error = client
+            .rebuild(|current| {
+                Ok(ClientSettings {
+                    network: ClientNetwork::Testnet {
+                        host: Some(String::new()),
+                    },
+                    ..current.clone()
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(error, PubkyCoreError::Build { .. }), "{error:?}");
+        assert!(!client.state.is_poisoned());
+        assert!(Arc::ptr_eq(&before, &client.get_client()));
+        assert_eq!(
+            client.settings(),
+            expected_settings(ClientNetwork::Testnet {
+                host: Some("10.0.2.2".to_string())
+            })
+        );
+        client.switch_network(false).unwrap();
+        assert_eq!(client.settings().network, ClientNetwork::Mainnet);
+    }
+
+    /// Reading the client does not wait for a rebuild, and a second rebuild
+    /// waits for the first and starts from its settings.
+    #[test]
+    fn reads_do_not_wait_for_a_rebuild() {
+        use std::sync::mpsc;
+
+        let client = Arc::new(NetworkClient::new());
+        let before = client.get_client();
+        let (entered, rebuild_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                client.rebuild(|current| {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(ClientSettings {
+                        user_agent_extra: Some("first/1".to_string()),
+                        ..current.clone()
+                    })
+                })
+            }
+        });
+        rebuild_entered.recv().unwrap();
+
+        // The first rebuild is blocked. Reads return the current client.
+        let (read, reads_done) = mpsc::channel();
+        let reader = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                read.send((client.get_client(), client.settings())).unwrap();
+            }
+        });
+        let (during, settings) = reads_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reading the client waited for a rebuild");
+        reader.join().unwrap();
+        assert!(Arc::ptr_eq(&before, &during));
+        assert_eq!(settings, ClientSettings::default());
+
+        // A second rebuild waits for the first instead of starting from the
+        // settings the first is replacing.
+        let (second_seen, seen) = mpsc::channel();
+        let second = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                client.rebuild(|current| {
+                    second_seen.send(current.clone()).unwrap();
+                    Ok(ClientSettings {
+                        network: ClientNetwork::Testnet { host: None },
+                        ..current.clone()
+                    })
+                })
+            }
+        });
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second rebuild ran during the first"
+        );
+
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        let started_from = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        second.join().unwrap().unwrap();
+        assert_eq!(started_from.user_agent_extra.as_deref(), Some("first/1"));
+        assert_eq!(
+            client.settings(),
+            ClientSettings {
+                network: ClientNetwork::Testnet { host: None },
+                user_agent_extra: Some("first/1".to_string()),
+                ..ClientSettings::default()
+            }
+        );
+        assert!(!Arc::ptr_eq(&before, &client.get_client()));
+    }
+
+    /// A rebuilt client sends the configured user agent and enforces the
+    /// configured deadline after a network switch, not only after `configure`.
+    #[test]
+    fn switched_client_applies_configured_http_settings() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = NetworkClient::new();
+        client
+            .configure(PubkyClientConfig {
+                request_timeout_ms: Some(300),
+                user_agent_extra: Some("pubkycore-client-test/1".to_string()),
+                ..PubkyClientConfig::default()
+            })
+            .unwrap();
+        client.switch_network(true).unwrap();
+        client.switch_network(false).unwrap();
+        let http = client.get_http_client();
+
+        // Answers once and reports the request head it received.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut buffer = [0; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0, "connection closed before the request head");
+                head.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        });
+        let response = runtime
+            .block_on(async {
+                http.request(reqwest::Method::GET, &format!("http://{address}/"))
+                    .send()
+                    .await
+            })
+            .unwrap();
+        assert!(response.status().is_success());
+        let head = server.join().unwrap();
+        assert!(
+            head.lines().any(|line| line.starts_with("user-agent:")
+                && line.ends_with(" pubkycore-client-test/1")),
+            "{head}"
+        );
+
+        // Accepts the connection and never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        let hold = std::thread::spawn(move || silent.accept().map(|(stream, _)| stream));
+        let started = Instant::now();
+        let error = runtime
+            .block_on(async {
+                http.request(reqwest::Method::GET, &format!("http://{address}/"))
+                    .send()
+                    .await
+            })
+            .expect_err("a silent server must time out");
+        assert!(error.is_timeout(), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(hold.join());
+    }
+}
