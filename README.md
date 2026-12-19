@@ -150,7 +150,9 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   `first-account-present`. Show the user why; nothing is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
-  user to correct the device clock). `dispatch_resume` finishes it.
+  user to correct the device clock). `dispatch_resume` finishes it within an
+  hour of its approval, counted on the device clock: one approved on a slow
+  clock may expire once the clock is corrected, and the user approves again.
 - `first-enrollment-held` and `first-account-present` don't clear up on this
   device yet: tell the user instead of offering the approval again.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke

@@ -510,9 +510,6 @@ async fn revoke_open(
     // version must not keep an app enrolled); if it fails too, the revocation stays kept for
     // `dispatch_resume`.
     let resumed = signer.resume().await;
-    if let Err(error) = &resumed {
-        note_clock_all(store, identity, error)?;
-    }
     revoke_kept(signer, store, identity, client_id, resumed.is_ok()).await
 }
 
@@ -549,7 +546,6 @@ async fn revoke_kept(
                 )));
             }
             Err(error) => {
-                note_clock_all(store, identity, &error)?;
                 failure.get_or_insert(signer_error(error));
             }
         }
@@ -624,7 +620,6 @@ async fn approve_open(
             drop_pending(store, identity, &request.hash)?;
             return Err(refused(code, &format!("signer: {error}")));
         }
-        note_clock_all(store, identity, &error)?;
         return Err(signer_error(error));
     }
     mark_enrolled(store, identity)?;
@@ -707,7 +702,6 @@ async fn resume_open(
         for client_id in revoking_apps(store, identity)? {
             let _ = revoke_kept(signer, store, identity, &client_id, false).await;
         }
-        note_clock_all(store, identity, &error)?;
         return Err(signer_error(error));
     }
     mark_enrolled(store, identity)?;
@@ -725,7 +719,6 @@ async fn resume_open(
     // it before anything else is signed, or stop here.
     if !revocations.is_empty() {
         if let Err(error) = signer.resume().await {
-            note_clock_all(store, identity, &error)?;
             return Err(failure.unwrap_or_else(|| signer_error(error)));
         }
     }
@@ -769,8 +762,7 @@ async fn resume_open(
             Ok(false) => {}
             Err(error) => {
                 // As above: the next approval is read against a published version, or waits.
-                if let Err(resumed) = signer.resume().await {
-                    note_clock_all(store, identity, &resumed)?;
+                if signer.resume().await.is_err() {
                     return Err(failure.unwrap_or(error));
                 }
                 failure.get_or_insert(error);
@@ -778,7 +770,6 @@ async fn resume_open(
         }
     }
     if let Err(error) = signer.run_due().await {
-        note_clock_all(store, identity, &error)?;
         return Err(signer_error(error));
     }
     match failure {
@@ -878,10 +869,7 @@ async fn approve(
             forget_unlisted(signer, store, identity, request)?;
             Err(review_error(error))
         }
-        Err(error) => {
-            note_clock_all(store, identity, &error)?;
-            Err(signer_error(error))
-        }
+        Err(error) => Err(signer_error(error)),
     }
 }
 
@@ -1436,11 +1424,6 @@ struct Pending {
     /// The certificate the renewal the user confirmed replaces, hex.
     #[serde(default)]
     renews_certificate_shown: Option<String>,
-    /// How far the device clock was behind the Dispatch's when the signer first refused it,
-    /// in seconds: `saved_at` was read off that clock, so its age is counted from the
-    /// Dispatch's time once the user corrects it.
-    #[serde(default)]
-    clock_behind_secs: Option<i64>,
 }
 
 impl Pending {
@@ -1453,16 +1436,15 @@ impl Pending {
             renews_shown: false,
             origin_shown: None,
             renews_certificate_shown: None,
-            clock_behind_secs: None,
         }
     }
 
     /// Whether the app is still waiting for it at `now`.
+    /// Its age is read off the device clock: one confirmed on a slow clock expires once the clock
+    /// is corrected, and the user confirms again. Crediting the gap could revive an approval
+    /// saved on a right clock, which the signer can't tell apart.
     fn is_live(&self, now: u64) -> bool {
-        let saved = self
-            .saved_at
-            .saturating_add_signed(self.clock_behind_secs.unwrap_or(0));
-        now.saturating_sub(saved) < PENDING_TTL_SECS
+        now.saturating_sub(self.saved_at) < PENDING_TTL_SECS
     }
 }
 
@@ -1478,15 +1460,6 @@ fn save_pending(
     kept: &Pending,
 ) -> Result<(), PubkyCoreError> {
     let _kept = kept_lock();
-    // A clock gap noted since `kept` was read stays: it is decided once.
-    let noted = kept_approval(store, identity, hash)?
-        .filter(|stored| stored.saved_at == kept.saved_at)
-        .and_then(|stored| stored.clock_behind_secs);
-    if kept.clock_behind_secs.is_none() && noted.is_some() {
-        let mut kept = kept.clone();
-        kept.clock_behind_secs = noted;
-        return put_pending(store, identity, hash, &kept);
-    }
     put_pending(store, identity, hash, kept)
 }
 
@@ -1539,63 +1512,6 @@ fn drop_pending_as_read(
         .delete(&pending_ns(identity), hash.to_vec())
         .map_err(|error| validation(format!("pending approval: {error}")))?;
     store.commit(batch).map_err(store_error)
-}
-
-/// When the signer refused the device clock, note on the kept approval how far behind it was,
-/// once: its age then counts from the Dispatch's time.
-fn note_clock(
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    hash: &[u8; 32],
-    error: &SignerError,
-) -> Result<(), PubkyCoreError> {
-    let SignerError::Refused(Refusal::ClockOff {
-        device_ms,
-        dispatch_ms,
-    }) = error
-    else {
-        return Ok(());
-    };
-    let _kept = kept_lock();
-    match kept_approval(store, identity, hash)? {
-        // Decided at the first refusal it sees, and kept. Only an approval dated around or before
-        // the refused clock's reading was saved on it; one saved under a clock right then, or
-        // ahead, keeps its own age, also after the slow clock passes its date.
-        Some(mut kept) if kept.clock_behind_secs.is_none() => {
-            // Already past its hour on that clock, it stays expired. A minute's slack: one saved
-            // on that clock just after it was read counts too.
-            let read = device_ms / 1000;
-            let saved_on_it =
-                kept.saved_at <= read + 60 && read.saturating_sub(kept.saved_at) < PENDING_TTL_SECS;
-            kept.clock_behind_secs = Some(match saved_on_it {
-                true => clock_behind_secs(*device_ms, *dispatch_ms),
-                false => 0,
-            });
-            put_pending(store, identity, hash, &kept)
-        }
-        _ => Ok(()),
-    }
-}
-
-/// [`note_clock`] on every kept approval of the identity.
-fn note_clock_all(
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    error: &SignerError,
-) -> Result<(), PubkyCoreError> {
-    if !matches!(error, SignerError::Refused(Refusal::ClockOff { .. })) {
-        return Ok(());
-    }
-    for (hash, _) in pending(store, identity)? {
-        note_clock(store, identity, &hash, error)?;
-    }
-    Ok(())
-}
-
-/// Only a clock behind counts: one ahead dates the approval later, which keeps it longer, never
-/// shorter.
-fn clock_behind_secs(device_ms: u64, dispatch_ms: u64) -> i64 {
-    (dispatch_ms.saturating_sub(device_ms) / 1000) as i64
 }
 
 /// A kept approval's request hash, and the approval; `None` when it doesn't read.
@@ -2345,86 +2261,6 @@ mod tests {
             ),
             (true.into(), hex::encode(cert).into())
         );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_slow_clock_corrected_later_doesnt_expire_a_fresh_approval() {
-        let dir = std::env::temp_dir().join(format!("dispatch-clock-test-{}", unix_now_nanos()));
-        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
-        let hash = [4u8; 32];
-        // Confirmed on a device two hours slow.
-        let mut kept = Pending::confirmed("pubkyauth://kept");
-        kept.saved_at -= 2 * 60 * 60;
-        save_pending(&store, "me", &hash, &kept).unwrap();
-        // Refused on that slow clock, a moment later.
-        let slow_ms = (kept.saved_at + 5) * 1000;
-        let behind = SignerError::Refused(Refusal::ClockOff {
-            device_ms: slow_ms,
-            dispatch_ms: slow_ms + 2 * 60 * 60 * 1000,
-        });
-        note_clock(&store, "me", &hash, &behind).unwrap();
-        // Noted once: a later refusal doesn't move it.
-        let later = SignerError::Refused(Refusal::ClockOff {
-            device_ms: slow_ms + 60_000,
-            dispatch_ms: slow_ms + 9_000_000,
-        });
-        note_clock(&store, "me", &hash, &later).unwrap();
-        let read = kept_approval(&store, "me", &hash).unwrap().unwrap();
-        assert_eq!(read.clock_behind_secs, Some(2 * 60 * 60));
-        // A clock ahead never shortens it.
-        assert_eq!(clock_behind_secs(5_000_000, 1_000_000), 0);
-        // One saved while the clock was right isn't stretched when it falls behind later.
-        let mut right = Pending::confirmed("pubkyauth://right");
-        right.saved_at = 3_000;
-        save_pending(&store, "me", &[8u8; 32], &right).unwrap();
-        let fell_behind = SignerError::Refused(Refusal::ClockOff {
-            device_ms: 2_000_000,
-            dispatch_ms: 2_000_000 + 24 * 60 * 60 * 1000,
-        });
-        note_clock_all(&store, "me", &fell_behind).unwrap();
-        let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
-        assert_eq!(read_right.clock_behind_secs, Some(0));
-        // Nor once the slow clock passes its date.
-        let passed = SignerError::Refused(Refusal::ClockOff {
-            device_ms: 4_000_000,
-            dispatch_ms: 4_000_000 + 24 * 60 * 60 * 1000,
-        });
-        note_clock_all(&store, "me", &passed).unwrap();
-        let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
-        assert_eq!(read_right.clock_behind_secs, Some(0));
-        // One saved on the slow clock just after it was read counts as saved on it.
-        let mut just_after = Pending::confirmed("pubkyauth://after");
-        just_after.saved_at = 2_000 + 30;
-        save_pending(&store, "me", &[10u8; 32], &just_after).unwrap();
-        let read_at = SignerError::Refused(Refusal::ClockOff {
-            device_ms: 2_000 * 1000,
-            dispatch_ms: 2_000 * 1000 + 3_600_000,
-        });
-        note_clock(&store, "me", &[10u8; 32], &read_at).unwrap();
-        let read_after = kept_approval(&store, "me", &[10u8; 32]).unwrap().unwrap();
-        assert_eq!(read_after.clock_behind_secs, Some(3_600));
-        // A copy read before the gap was noted doesn't write it away.
-        let mut stale = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
-        stale.clock_behind_secs = None;
-        save_pending(&store, "me", &[8u8; 32], &stale).unwrap();
-        let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
-        assert_eq!(read_right.clock_behind_secs, Some(0));
-        // One already past its hour on the slow clock stays expired.
-        let mut old = Pending::confirmed("pubkyauth://old");
-        old.saved_at = 1_000;
-        save_pending(&store, "me", &[9u8; 32], &old).unwrap();
-        let late = SignerError::Refused(Refusal::ClockOff {
-            device_ms: (1_000 + PENDING_TTL_SECS + 10) * 1000,
-            dispatch_ms: (1_000 + PENDING_TTL_SECS + 10) * 1000 + 3_600_000,
-        });
-        note_clock(&store, "me", &[9u8; 32], &late).unwrap();
-        let read_old = kept_approval(&store, "me", &[9u8; 32]).unwrap().unwrap();
-        assert_eq!(read_old.clock_behind_secs, Some(0));
-        // With the clock corrected, it is minutes old, not two hours.
-        assert!(read.is_live(unix_now()));
-        assert!(!read.is_live(unix_now() + PENDING_TTL_SECS));
-        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 
