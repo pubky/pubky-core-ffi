@@ -2432,7 +2432,17 @@ mod tests {
         remember_app(&store, "me", "to.bitkit.renewed", [3u8; 16]).unwrap();
         remember_app(&store, "me", "to.bitkit.renewed", [4u8; 16]).unwrap();
         remember_app(&store, "me", "to.bitkit", [5u8; 16]).unwrap();
+        remember_app(&store, "me", "only.revoked", [3u8; 16]).unwrap();
+        remember_app(&store, "me", "unrelated", [6u8; 16]).unwrap();
         forget_revoked_apps(&store, "me", "to.bitkit", &[[3u8; 16]]).unwrap();
+        assert!(store
+            .get(&apps_ns("me"), b"only.revoked")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            enrolled_apps(&store, "me", "unrelated").unwrap(),
+            vec![[6u8; 16]]
+        );
         assert!(enrolled_apps(&store, "me", "to.bitkit").unwrap().is_empty());
         assert_eq!(
             enrolled_apps(&store, "me", "to.bitkit.renewed").unwrap(),
