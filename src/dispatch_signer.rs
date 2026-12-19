@@ -670,9 +670,13 @@ async fn approve_open(
             kept.consent = Some(review.consent());
             save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             // Before signing: an approval that lists the app and then fails must still be
-            // found when the user revokes it.
-            remember_app(store, identity, &request.auth.client_id, review.app_id)
-                .map_err(pending_error)?;
+            // found when the user revokes it. An App ID the signer lists already is found under
+            // the client it was approved for; this client records it only once its grant goes
+            // out, so a renewal refused here doesn't read as enrolled for it.
+            if !is_listed(signer, review.app_id)? {
+                remember_app(store, identity, &request.auth.client_id, review.app_id)
+                    .map_err(pending_error)?;
+            }
             approve(signer, store, identity, request, review).await?
         }
     };
@@ -850,7 +854,10 @@ async fn resume_one(
                 kept.consent = Some(review.consent());
                 save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             }
-            remember_app(store, identity, &request.auth.client_id, review.app_id)?;
+            // As in `approve_open`: a listed App ID is recorded here once its grant goes out.
+            if !is_listed(signer, review.app_id)? {
+                remember_app(store, identity, &request.auth.client_id, review.app_id)?;
+            }
             let approved = approve(signer, store, identity, request, review).await?;
             return deliver(signer, keypair, store, identity, request, approved, kept)
                 .await
@@ -1939,12 +1946,7 @@ fn forget_unlisted(
     request: &EnrollmentRequest,
 ) -> Result<(), PubkyCoreError> {
     let app_id = request.app_request.body().app_id;
-    let listed = signer
-        .apps()
-        .map_err(signer_error)?
-        .iter()
-        .any(|app| app.app_id == app_id && app.listed_cert.is_some());
-    if listed {
+    if is_listed(signer, app_id)? {
         return Ok(());
     }
     forget_app(store, identity, &request.auth.client_id, app_id)
@@ -1978,6 +1980,15 @@ fn forget_revoked_apps(
         write.map_err(|error| validation(format!("enrolled app: {error}")))?;
     }
     store.commit(batch).map_err(store_error)
+}
+
+/// Whether the signer's newest version lists `app_id`.
+fn is_listed(signer: &Signer, app_id: [u8; 16]) -> Result<bool, PubkyCoreError> {
+    Ok(signer
+        .apps()
+        .map_err(signer_error)?
+        .iter()
+        .any(|app| app.app_id == app_id && app.listed_cert.is_some()))
 }
 
 /// Forget one App ID of `client_id`.
