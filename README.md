@@ -158,8 +158,10 @@ doc comments in `src/dispatch_signer.rs` say what each does.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
   the app's Homeserver grants. An approval still sending at that moment can
   hand the app a token it exchanges for a grant later: that grant shows in
-  `list_grants` once the app uses it, and the host revokes it there. Its App ID
-  is revoked at the Dispatch all the same.
+  `list_grants` once the app uses it, which can be any time later. Note each
+  revoked app, and after each `dispatch_resume` revoke what `list_grants` shows
+  for it; drop the note when the user approves that app again. Its App ID is
+  revoked at the Dispatch all the same.
 
 ## Building the SDK
 
