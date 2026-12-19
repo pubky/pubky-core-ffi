@@ -1549,10 +1549,15 @@ fn note_clock(
     };
     let _kept = kept_lock();
     match kept_approval(store, identity, hash)? {
-        // Only an approval dated no later than the refused clock reads now was saved on it: one
-        // saved under a clock right then, or ahead, keeps its own age.
-        Some(mut kept) if kept.clock_behind_secs.is_none() && kept.saved_at <= device_ms / 1000 => {
-            kept.clock_behind_secs = Some(clock_behind_secs(*device_ms, *dispatch_ms));
+        // Decided at the first refusal it sees, and kept. Only an approval dated no later than
+        // the refused clock reads now was saved on it; one saved under a clock right then, or
+        // ahead, keeps its own age, also after the slow clock passes its date.
+        Some(mut kept) if kept.clock_behind_secs.is_none() => {
+            let saved_on_it = kept.saved_at <= device_ms / 1000;
+            kept.clock_behind_secs = Some(match saved_on_it {
+                true => clock_behind_secs(*device_ms, *dispatch_ms),
+                false => 0,
+            });
             put_pending(store, identity, hash, &kept)
         }
         _ => Ok(()),
@@ -2366,7 +2371,15 @@ mod tests {
         });
         note_clock_all(&store, "me", &fell_behind).unwrap();
         let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
-        assert_eq!(read_right.clock_behind_secs, None);
+        assert_eq!(read_right.clock_behind_secs, Some(0));
+        // Nor once the slow clock passes its date.
+        let passed = SignerError::Refused(Refusal::ClockOff {
+            device_ms: 4_000_000,
+            dispatch_ms: 4_000_000 + 24 * 60 * 60 * 1000,
+        });
+        note_clock_all(&store, "me", &passed).unwrap();
+        let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
+        assert_eq!(read_right.clock_behind_secs, Some(0));
         // With the clock corrected, it is minutes old, not two hours.
         assert!(read.is_live(unix_now()));
         assert!(!read.is_live(unix_now() + PENDING_TTL_SECS));
