@@ -1439,9 +1439,10 @@ impl Pending {
     /// Whether the app is still waiting for it at `now`.
     /// Its age is read off the device clock: one confirmed on a slow clock expires once the clock
     /// is corrected, and the user confirms again. Crediting the gap could revive an approval
-    /// saved on a right clock, which the signer can't tell apart.
+    /// saved on a right clock, which the signer can't tell apart. One dated more than a minute
+    /// ahead was saved on a fast clock since corrected: expired too.
     fn is_live(&self, now: u64) -> bool {
-        now.saturating_sub(self.saved_at) < PENDING_TTL_SECS
+        self.saved_at <= now + 60 && now.saturating_sub(self.saved_at) < PENDING_TTL_SECS
     }
 }
 
@@ -3073,6 +3074,8 @@ mod tests {
         kept.saved_at = 10_000;
         assert!(kept.is_live(10_000 + PENDING_TTL_SECS - 1));
         assert!(!kept.is_live(10_000 + PENDING_TTL_SECS));
+        // Saved on a clock two hours fast, it has expired once the clock is corrected.
+        assert!(kept.is_live(10_000 - 60) && !kept.is_live(10_000 - 2 * 60 * 60));
         // Saved on a clock two hours slow, it has expired once the clock is corrected.
         assert!(!kept.is_live(10_000 + 2 * 60 * 60));
         // A row written with the former clock note still reads, and the note is ignored.
