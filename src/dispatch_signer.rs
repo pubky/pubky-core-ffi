@@ -535,7 +535,7 @@ async fn revoke_kept(
     mark_revoked(store, identity, &apps)?;
     // Revoke each App ID even when one fails, so none is skipped; report the first failure.
     let mut failure = None;
-    for app_id in apps.clone() {
+    for &app_id in &apps {
         match signer
             .revoke(app_id, None, UserConfirmed::shown_and_confirmed())
             .await
@@ -557,10 +557,9 @@ async fn revoke_kept(
     if let Some(error) = failure {
         return Err(error);
     }
-    forget_apps(store, identity, client_id)?;
     // A renewal under another client's ID may have recorded the same App ID there: it is
-    // gone from the Dispatch for every client.
-    forget_app_ids(store, identity, &apps)?;
+    // gone from the Dispatch for every client. One write, so a crash leaves all or none.
+    forget_revoked_apps(store, identity, client_id, &apps)?;
     set_revoking(store, identity, client_id, false)?;
     Ok(true)
 }
@@ -1931,23 +1930,34 @@ fn forget_unlisted(
     forget_app(store, identity, &request.auth.client_id, app_id)
 }
 
-/// Forget these App IDs under every client of the identity.
-fn forget_app_ids(
+/// Forget the app `client_id`, and the App IDs revoked with it under every other client of the
+/// identity, in one write.
+fn forget_revoked_apps(
     store: &Arc<SqliteStore>,
     identity: &str,
+    client_id: &str,
     app_ids: &[[u8; 16]],
 ) -> Result<(), PubkyCoreError> {
-    for (client, _) in scan_all(store, &apps_ns(identity))? {
-        let Ok(client) = String::from_utf8(client) else {
+    let ns = apps_ns(identity);
+    let mut batch = WriteBatch::new();
+    for (client, value) in scan_all(store, &ns)? {
+        let kept: Vec<[u8; 16]> = value
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .filter(|app_id| !app_ids.contains(app_id))
+            .copied()
+            .collect();
+        let write = if client == client_id.as_bytes() || kept.is_empty() {
+            batch.delete(&ns, client)
+        } else if kept.len() * 16 != value.len() {
+            batch.put(&ns, client, kept.concat())
+        } else {
             continue;
         };
-        for app_id in app_ids {
-            if enrolled_apps(store, identity, &client)?.contains(app_id) {
-                forget_app(store, identity, &client, *app_id)?;
-            }
-        }
+        write.map_err(|error| validation(format!("enrolled app: {error}")))?;
     }
-    Ok(())
+    store.commit(batch).map_err(store_error)
 }
 
 /// Forget one App ID of `client_id`.
@@ -2421,7 +2431,8 @@ mod tests {
         remember_app(&store, "me", "to.bitkit", [3u8; 16]).unwrap();
         remember_app(&store, "me", "to.bitkit.renewed", [3u8; 16]).unwrap();
         remember_app(&store, "me", "to.bitkit.renewed", [4u8; 16]).unwrap();
-        forget_app_ids(&store, "me", &[[3u8; 16]]).unwrap();
+        remember_app(&store, "me", "to.bitkit", [5u8; 16]).unwrap();
+        forget_revoked_apps(&store, "me", "to.bitkit", &[[3u8; 16]]).unwrap();
         assert!(enrolled_apps(&store, "me", "to.bitkit").unwrap().is_empty());
         assert_eq!(
             enrolled_apps(&store, "me", "to.bitkit.renewed").unwrap(),
