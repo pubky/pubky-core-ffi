@@ -293,12 +293,23 @@ pub fn dispatch_approve_request(
             let _kept = kept_lock();
             stop_revoked(&store, &identity, &request)?;
             let earlier = kept_approval(&store, &identity, &request.hash)?;
-            if earlier.is_none_or(|earlier| earlier.consent.is_none() && !earlier.granted) {
-                let mut confirmed = Pending::confirmed(&request.url);
-                confirmed.renews_shown = renews;
-                confirmed.renews_certificate_shown = renews_certificate.clone();
-                confirmed.origin_shown = Some(dispatch_origin.clone());
-                put_pending(&store, &identity, &request.hash, &confirmed)?;
+            match earlier {
+                Some(earlier) if earlier.consent.is_some() || earlier.granted => {
+                    // Confirmed again with the user here: its hour starts now, also when the
+                    // first one ran out on a clock since corrected.
+                    if !earlier.granted {
+                        let mut earlier = earlier;
+                        earlier.saved_at = unix_now();
+                        put_pending(&store, &identity, &request.hash, &earlier)?;
+                    }
+                }
+                _ => {
+                    let mut confirmed = Pending::confirmed(&request.url);
+                    confirmed.renews_shown = renews;
+                    confirmed.renews_certificate_shown = renews_certificate.clone();
+                    confirmed.origin_shown = Some(dispatch_origin.clone());
+                    put_pending(&store, &identity, &request.hash, &confirmed)?;
+                }
             }
         }
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
@@ -3047,5 +3058,19 @@ mod tests {
                 .err()
                 .unwrap();
         assert!(error.to_string().contains("Dispatch approval claim"));
+    }
+    #[test]
+    fn a_kept_approval_lives_an_hour_on_the_device_clock() {
+        let mut kept = Pending::confirmed("pubkyauth://x");
+        kept.saved_at = 10_000;
+        assert!(kept.is_live(10_000 + PENDING_TTL_SECS - 1));
+        assert!(!kept.is_live(10_000 + PENDING_TTL_SECS));
+        // Saved on a clock two hours slow, it has expired once the clock is corrected.
+        assert!(!kept.is_live(10_000 + 2 * 60 * 60));
+        // A row written with the former clock note still reads, and the note is ignored.
+        let mut row = serde_json::to_value(&kept).unwrap();
+        row["clock_behind_secs"] = serde_json::json!(7_200);
+        let read: Pending = serde_json::from_value(row).unwrap();
+        assert!(!read.is_live(10_000 + 2 * 60 * 60));
     }
 }
