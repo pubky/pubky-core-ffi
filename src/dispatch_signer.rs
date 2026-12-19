@@ -1474,9 +1474,11 @@ fn keep_confirmed(
     match kept_approval(store, identity, hash)? {
         Some(earlier) if earlier.granted => Ok(()),
         Some(mut earlier) if earlier.consent.is_some() => {
-            if earlier.url != confirmed.url
-                || earlier.renews_certificate_shown != confirmed.renews_certificate_shown
-            {
+            let shown = |kept: &Pending| {
+                kept.renews_shown
+                    .then(|| kept.renews_certificate_shown.clone())
+            };
+            if earlier.url != confirmed.url || shown(&earlier) != shown(&confirmed) {
                 return Ok(());
             }
             earlier.saved_at = confirmed.saved_at;
@@ -3084,7 +3086,6 @@ mod tests {
         row["clock_behind_secs"] = serde_json::json!(7_200);
         let read: Pending = serde_json::from_value(row).unwrap();
         assert!(!read.is_live(10_000 + 2 * 60 * 60));
-        // A granted one is left as it is.
         let dir =
             std::env::temp_dir().join(format!("dispatch-reconfirm-test-{}", unix_now_nanos()));
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
@@ -3123,6 +3124,7 @@ mod tests {
             (10_000, first.url.as_str())
         );
         let mut changed = Pending::confirmed(&first.url);
+        changed.renews_shown = true;
         changed.renews_certificate_shown = Some(hex::encode([6u8; 32]));
         save_pending(&store, "me", &[4u8; 32], &first).unwrap();
         keep_confirmed(&store, "me", &[4u8; 32], changed).unwrap();
@@ -3133,16 +3135,12 @@ mod tests {
                 .saved_at,
             10_000
         );
+        // A granted one is left as it is.
         let mut granted = consented();
         granted.granted = true;
+        let granted_url = granted.url.clone();
         save_pending(&store, "me", &[2u8; 32], &granted).unwrap();
-        keep_confirmed(
-            &store,
-            "me",
-            &[2u8; 32],
-            Pending::confirmed("pubkyauth://again"),
-        )
-        .unwrap();
+        keep_confirmed(&store, "me", &[2u8; 32], Pending::confirmed(&granted_url)).unwrap();
         assert_eq!(
             kept_approval(&store, "me", &[2u8; 32])
                 .unwrap()
