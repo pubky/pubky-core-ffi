@@ -1461,9 +1461,10 @@ fn save_pending(
 }
 
 /// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
-/// consent or granted goes on from where it stopped, within its hour: confirming it again
-/// doesn't extend that, so neither an old relay nor a consent that no longer applies is retried
-/// longer. Once it expires and is dropped, the user approves afresh.
+/// consent goes on from where it stopped, within its hour: confirming it again doesn't extend
+/// that, so neither an old relay nor a consent that no longer applies is retried longer. Past
+/// its hour, what the user confirms now replaces it. A granted one is always kept: granting
+/// again would issue a second grant.
 fn keep_confirmed(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -1471,7 +1472,12 @@ fn keep_confirmed(
     confirmed: Pending,
 ) -> Result<(), PubkyCoreError> {
     match kept_approval(store, identity, hash)? {
-        Some(earlier) if earlier.granted || earlier.consent.is_some() => Ok(()),
+        Some(earlier)
+            if earlier.granted
+                || (earlier.consent.is_some() && earlier.is_live(confirmed.saved_at)) =>
+        {
+            Ok(())
+        }
         _ => put_pending(store, identity, hash, &confirmed),
     }
 }
@@ -3080,7 +3086,7 @@ mod tests {
         let consented = || {
             let (link, _) = bitkit_link(&["paykit_pay"]);
             let mut kept = Pending::confirmed(&link);
-            kept.saved_at = 10_000;
+            kept.saved_at = unix_now() - 60;
             kept.consent = Some(
                 serde_json::from_value(serde_json::json!({
                     "identity": vec![0u8; 32], "request": vec![0u8; 32], "app_id": vec![0u8; 16],
@@ -3111,13 +3117,26 @@ mod tests {
             let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
             assert_eq!(
                 (kept.saved_at, kept.url.as_str()),
-                (10_000, first.url.as_str())
+                (first.saved_at, first.url.as_str())
             );
-            assert!(kept.consent.is_some());
+            assert!(kept.consent.is_some() && !kept.renews_shown);
+            assert!(kept.renews_certificate_shown.is_none());
+        }
+        // Past its hour, or without consent: what the user confirms now replaces it.
+        let mut expired = consented();
+        expired.saved_at = 10_000;
+        let unconsented = Pending::confirmed(&first.url);
+        for (n, earlier) in [expired, unconsented].into_iter().enumerate() {
+            let hash = [n as u8 + 20; 32];
+            save_pending(&store, "me", &hash, &earlier).unwrap();
+            keep_confirmed(&store, "me", &hash, Pending::confirmed("pubkyauth://now")).unwrap();
+            let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
+            assert!(kept.url == "pubkyauth://now" && kept.consent.is_none());
         }
         // A granted one is left as it is.
         let mut granted = consented();
         granted.granted = true;
+        granted.saved_at = 10_000;
         let granted_url = granted.url.clone();
         save_pending(&store, "me", &[2u8; 32], &granted).unwrap();
         keep_confirmed(&store, "me", &[2u8; 32], Pending::confirmed(&granted_url)).unwrap();
