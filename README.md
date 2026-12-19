@@ -159,8 +159,9 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   the app's Homeserver grants. An approval still sending at that moment can
   hand the app a token it exchanges for a grant later: that grant shows in
   `list_grants` once the app uses it, which can be any time later. Note each
-  revoked app, and after each `dispatch_resume` revoke what `list_grants` shows
-  for it; drop the note when the user approves that app again. Its App ID is
+  revoked app with the time of its revocation, and after each `dispatch_resume`
+  revoke that app's grants whose `issued_at` is no later than a minute after it.
+  A grant approved later, on this device or another, is newer and stays. Its App ID is
   revoked at the Dispatch all the same.
 
 ## Building the SDK
