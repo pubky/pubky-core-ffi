@@ -618,7 +618,7 @@ async fn approve_open(
             drop_pending(store, identity, &request.hash)?;
             return Err(refused(code, &format!("signer: {error}")));
         }
-        note_clock(store, identity, &request.hash, &error)?;
+        note_clock_all(store, identity, &error)?;
         return Err(signer_error(error));
     }
     mark_enrolled(store, identity)?;
@@ -771,7 +771,10 @@ async fn resume_open(
             }
         }
     }
-    signer.run_due().await.map_err(signer_error)?;
+    if let Err(error) = signer.run_due().await {
+        note_clock_all(store, identity, &error)?;
+        return Err(signer_error(error));
+    }
     match failure {
         Some(error) => Err(error),
         None => Ok(delivered),
@@ -870,7 +873,7 @@ async fn approve(
             Err(review_error(error))
         }
         Err(error) => {
-            note_clock(store, identity, &request.hash, &error)?;
+            note_clock_all(store, identity, &error)?;
             Err(signer_error(error))
         }
     }
@@ -1548,8 +1551,6 @@ fn note_clock(
     }
 }
 
-/// Only a clock behind counts: one ahead dates the approval later, which keeps it longer, never
-/// shorter.
 /// [`note_clock`] on every kept approval of the identity.
 fn note_clock_all(
     store: &Arc<SqliteStore>,
@@ -1562,6 +1563,8 @@ fn note_clock_all(
     Ok(())
 }
 
+/// Only a clock behind counts: one ahead dates the approval later, which keeps it longer, never
+/// shorter.
 fn clock_behind_secs(device_ms: u64, dispatch_ms: u64) -> i64 {
     (dispatch_ms.saturating_sub(device_ms) / 1000) as i64
 }
@@ -2333,6 +2336,42 @@ mod tests {
         drop_pending_as_read(&store, "me", &hash, Some(&fresh)).unwrap();
         assert!(kept_approval(&store, "me", &hash).unwrap().is_none());
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_dropped_approval_forgets_an_app_id_the_signer_doesnt_list() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let keypair = Keypair::random();
+        let dir = std::env::temp_dir().join(format!("dispatch-unlisted-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        let key = "cd".repeat(32);
+        let forgotten = run(async move {
+            let identity = keypair.public_key().z32();
+            let store = open_store(&path, &key)?;
+            let home = Arc::new(RootHomeserver::new(keypair.clone()));
+            let signer = open_or_create(
+                &store,
+                &keypair,
+                &home,
+                Some("https://dispatch.staging.pubky.app"),
+            )
+            .await?;
+            let client = request.auth.client_id.clone();
+            remember_app(
+                &store,
+                &identity,
+                &client,
+                request.app_request.body().app_id,
+            )?;
+            let forgotten = forget_unlisted(&signer, &store, &identity, &request)
+                .and_then(|()| enrolled_apps(&store, &identity, &client))
+                .map(|apps| apps.is_empty());
+            close(signer, home, &store, &identity, forgotten).await
+        })
+        .unwrap();
+        assert!(forgotten);
         let _ = std::fs::remove_dir_all(dir);
     }
 
