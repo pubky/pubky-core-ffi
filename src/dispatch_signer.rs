@@ -187,12 +187,12 @@ pub fn dispatch_review_request(
         } else {
             let store = open_store(&store_dir, &store_key)?;
             stop_revoked(&store, &identity, &request)?;
-            let renews =
-                enrolled_apps(&store, &identity, &request.auth.client_id)?.contains(&body.app_id);
-            let certificate = match renews {
-                true => noted_listed(&store, &identity, &body.app_id)?.map(hex::encode),
-                false => None,
-            };
+            // Listed by the signer is a renewal too, whichever client the app named then.
+            let certificate = noted_listed(&store, &identity, &body.app_id)?;
+            let renews = certificate.is_some()
+                || enrolled_apps(&store, &identity, &request.auth.client_id)?
+                    .contains(&body.app_id);
+            let certificate = certificate.map(hex::encode);
             (
                 load_origin(&store, &identity)?,
                 is_enrolled(&store, &identity)?,
@@ -1735,9 +1735,14 @@ fn renewal_shown(
         .into_iter()
         .find(|app| app.app_id == app_id)
         .and_then(|app| app.listed_cert);
-    Ok(kept.renews_shown
+    Ok(shown_renewal_of(kept, listed))
+}
+
+/// Whether the user confirmed renewing `listed`, the certificate listed now.
+fn shown_renewal_of(kept: &Pending, listed: Option<[u8; 32]>) -> bool {
+    kept.renews_shown
         && listed.is_some()
-        && listed.map(hex::encode) == kept.renews_certificate_shown)
+        && listed.map(hex::encode) == kept.renews_certificate_shown
 }
 
 /// The App IDs `client_id` was enrolled with for `identity`, 16 bytes each.
@@ -1990,6 +1995,7 @@ mod tests {
         kept.granted = true;
         kept.renews_shown = true;
         kept.origin_shown = Some("https://dispatch.staging.pubky.app".into());
+        kept.renews_certificate_shown = Some(hex::encode([5u8; 32]));
         save_pending(&store, "me", &hash, &kept).unwrap();
         let read = pending(&store, "me").unwrap();
         assert_eq!(read.len(), 1);
@@ -2001,6 +2007,7 @@ mod tests {
         );
         assert!(read.consent.is_none());
         assert!(read.renews_shown);
+        assert!(shown_renewal_of(read, Some([5u8; 32])));
         assert_eq!(
             read.origin_shown.as_deref(),
             Some("https://dispatch.staging.pubky.app")
@@ -2101,7 +2108,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(review(&key)["renewsCertificate"], hex::encode(cert));
+        // Listed by the signer, it renews even without this client's record of it.
+        forget_apps(
+            &open_store(dir.to_str().unwrap(), &key).unwrap(),
+            &identity,
+            &request.auth.client_id,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                review(&key)["renews"].clone(),
+                review(&key)["renewsCertificate"].clone()
+            ),
+            (true.into(), hex::encode(cert).into())
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_renewal_is_approved_only_of_the_certificate_the_review_showed() {
+        let shown = [5u8; 32];
+        let mut kept = Pending::confirmed("pubkyauth://kept");
+        kept.renews_shown = true;
+        kept.renews_certificate_shown = Some(hex::encode(shown));
+        assert!(shown_renewal_of(&kept, Some(shown)));
+        // Replaced since the review, an automatic renewal included.
+        assert!(!shown_renewal_of(&kept, Some([6u8; 32])));
+        // Listed no more.
+        assert!(!shown_renewal_of(&kept, None));
+        // A review that named no certificate, or showed no renewal.
+        kept.renews_certificate_shown = None;
+        assert!(!shown_renewal_of(&kept, Some(shown)));
+        kept.renews_certificate_shown = Some(hex::encode(shown));
+        kept.renews_shown = false;
+        assert!(!shown_renewal_of(&kept, Some(shown)));
     }
 
     fn unix_now_nanos() -> u128 {
