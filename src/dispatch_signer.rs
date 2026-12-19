@@ -1549,7 +1549,9 @@ fn note_clock(
     };
     let _kept = kept_lock();
     match kept_approval(store, identity, hash)? {
-        Some(mut kept) if kept.clock_behind_secs.is_none() => {
+        // Only an approval dated no later than the refused clock reads now was saved on it: one
+        // saved under a clock right then, or ahead, keeps its own age.
+        Some(mut kept) if kept.clock_behind_secs.is_none() && kept.saved_at <= device_ms / 1000 => {
             kept.clock_behind_secs = Some(clock_behind_secs(*device_ms, *dispatch_ms));
             put_pending(store, identity, hash, &kept)
         }
@@ -2337,21 +2339,34 @@ mod tests {
         let mut kept = Pending::confirmed("pubkyauth://kept");
         kept.saved_at -= 2 * 60 * 60;
         save_pending(&store, "me", &hash, &kept).unwrap();
+        // Refused on that slow clock, a moment later.
+        let slow_ms = (kept.saved_at + 5) * 1000;
         let behind = SignerError::Refused(Refusal::ClockOff {
-            device_ms: 1_000_000,
-            dispatch_ms: 1_000_000 + 2 * 60 * 60 * 1000,
+            device_ms: slow_ms,
+            dispatch_ms: slow_ms + 2 * 60 * 60 * 1000,
         });
         note_clock(&store, "me", &hash, &behind).unwrap();
         // Noted once: a later refusal doesn't move it.
         let later = SignerError::Refused(Refusal::ClockOff {
-            device_ms: 0,
-            dispatch_ms: 9_000_000,
+            device_ms: slow_ms + 60_000,
+            dispatch_ms: slow_ms + 9_000_000,
         });
         note_clock(&store, "me", &hash, &later).unwrap();
         let read = kept_approval(&store, "me", &hash).unwrap().unwrap();
         assert_eq!(read.clock_behind_secs, Some(2 * 60 * 60));
         // A clock ahead never shortens it.
         assert_eq!(clock_behind_secs(5_000_000, 1_000_000), 0);
+        // One saved while the clock was right isn't stretched when it falls behind later.
+        let mut right = Pending::confirmed("pubkyauth://right");
+        right.saved_at = 3_000;
+        save_pending(&store, "me", &[8u8; 32], &right).unwrap();
+        let fell_behind = SignerError::Refused(Refusal::ClockOff {
+            device_ms: 2_000_000,
+            dispatch_ms: 2_000_000 + 24 * 60 * 60 * 1000,
+        });
+        note_clock_all(&store, "me", &fell_behind).unwrap();
+        let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
+        assert_eq!(read_right.clock_behind_secs, None);
         // With the clock corrected, it is minutes old, not two hours.
         assert!(read.is_live(unix_now()));
         assert!(!read.is_live(unix_now() + PENDING_TTL_SECS));

@@ -153,6 +153,11 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   user to correct the device clock). `dispatch_resume` finishes it.
 - `first-enrollment-held` and `first-account-present` don't clear up on this
   device yet: tell the user instead of offering the approval again.
+- When the user revokes an app, call `dispatch_revoke_app` first, then revoke
+  the app's Homeserver grants. An approval still sending at that moment can
+  hand the app a token it exchanges for a grant later: that grant shows in
+  `list_grants` once the app uses it, and the host revokes it there. Its App ID
+  is revoked at the Dispatch all the same.
 
 ## Building the SDK
 
