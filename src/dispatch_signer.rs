@@ -701,9 +701,7 @@ async fn resume_open(
         for client_id in revoking_apps(store, identity)? {
             let _ = revoke_kept(signer, store, identity, &client_id, false).await;
         }
-        for (hash, _) in pending(store, identity)? {
-            note_clock(store, identity, &hash, &error)?;
-        }
+        note_clock_all(store, identity, &error)?;
         return Err(signer_error(error));
     }
     mark_enrolled(store, identity)?;
@@ -721,6 +719,7 @@ async fn resume_open(
     // it before anything else is signed, or stop here.
     if !revocations.is_empty() {
         if let Err(error) = signer.resume().await {
+            note_clock_all(store, identity, &error)?;
             return Err(failure.unwrap_or_else(|| signer_error(error)));
         }
     }
@@ -746,6 +745,14 @@ async fn resume_open(
                     }
                 }
                 drop_pending_as_read(store, identity, &hash, kept.as_ref())?;
+                // One that never went out may have recorded its App ID before signing.
+                if let Some(Ok(request)) = kept
+                    .as_ref()
+                    .filter(|kept| !kept.granted)
+                    .map(|kept| EnrollmentRequest::parse(&kept.url))
+                {
+                    forget_unlisted(signer, store, identity, &request)?;
+                }
                 continue;
             }
         };
@@ -756,7 +763,8 @@ async fn resume_open(
             Ok(false) => {}
             Err(error) => {
                 // As above: the next approval is read against a published version, or waits.
-                if signer.resume().await.is_err() {
+                if let Err(resumed) = signer.resume().await {
+                    note_clock_all(store, identity, &resumed)?;
                     return Err(failure.unwrap_or(error));
                 }
                 failure.get_or_insert(error);
@@ -800,6 +808,7 @@ async fn resume_one(
                 Ok(review) => review,
                 Err(_) => {
                     drop_pending(store, identity, &request.hash)?;
+                    forget_unlisted(signer, store, identity, request)?;
                     return Ok(false);
                 }
             };
@@ -821,6 +830,7 @@ async fn resume_one(
             }
             let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
                 drop_pending(store, identity, &request.hash)?;
+                forget_unlisted(signer, store, identity, request)?;
                 return Ok(false);
             };
             stop_if_revoking(store, identity, request)?;
@@ -851,21 +861,12 @@ async fn approve(
     request: &EnrollmentRequest,
     review: AppReview,
 ) -> Result<ApprovedRequest, PubkyCoreError> {
-    let (renews, app_id) = (review.renews, review.app_id);
+    let renews = review.renews;
     match signer.approve(review).await {
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
             drop_pending(store, identity, &request.hash)?;
-            // Recorded before signing, so a revocation finds it: nothing was signed, so it
-            // goes again, unless the signer lists the App ID from before.
-            let listed = signer
-                .apps()
-                .map_err(signer_error)?
-                .iter()
-                .any(|app| app.app_id == app_id && app.listed_cert.is_some());
-            if !listed {
-                forget_app(store, identity, &request.auth.client_id, app_id)?;
-            }
+            forget_unlisted(signer, store, identity, request)?;
             Err(review_error(error))
         }
         Err(error) => {
@@ -930,6 +931,8 @@ async fn deliver(
     // restart only clears that claim. A grant lost between the two goes out again, as a second
     // message on the app's relay channel.
     kept.granted = true;
+    // The link the grant went to: only it reads as delivered from now on.
+    kept.url = request.url.clone();
     save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
     signer
         .claim_delivered(&approved.request)
@@ -1509,7 +1512,7 @@ fn drop_pending_as_read(
 ) -> Result<(), PubkyCoreError> {
     let _kept = kept_lock();
     let now = kept_approval(store, identity, hash)?;
-    let same = |kept: Option<&Pending>| kept.map(|kept| (kept.saved_at, kept.url.clone()));
+    let same = |kept: Option<&Pending>| kept.and_then(|kept| serde_json::to_vec(kept).ok());
     if same(now.as_ref()) != same(read) {
         return Ok(());
     }
@@ -1545,8 +1548,22 @@ fn note_clock(
     }
 }
 
+/// Only a clock behind counts: one ahead dates the approval later, which keeps it longer, never
+/// shorter.
+/// [`note_clock`] on every kept approval of the identity.
+fn note_clock_all(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    error: &SignerError,
+) -> Result<(), PubkyCoreError> {
+    for (hash, _) in pending(store, identity)? {
+        note_clock(store, identity, &hash, error)?;
+    }
+    Ok(())
+}
+
 fn clock_behind_secs(device_ms: u64, dispatch_ms: u64) -> i64 {
-    ((i128::from(dispatch_ms) - i128::from(device_ms)) / 1000) as i64
+    (dispatch_ms.saturating_sub(device_ms) / 1000) as i64
 }
 
 /// A kept approval's request hash, and the approval; `None` when it doesn't read.
@@ -1879,6 +1896,26 @@ fn remember_app(
         )
         .map_err(|error| validation(format!("enrolled app: {error}")))?;
     store.commit(batch).map_err(store_error)
+}
+
+/// After an approval of `request` was dropped unsigned: forget the App ID it recorded, unless
+/// the signer lists it, so neither a review nor a revocation reads it as enrolled.
+fn forget_unlisted(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+) -> Result<(), PubkyCoreError> {
+    let app_id = request.app_request.body().app_id;
+    let listed = signer
+        .apps()
+        .map_err(signer_error)?
+        .iter()
+        .any(|app| app.app_id == app_id && app.listed_cert.is_some());
+    if listed {
+        return Ok(());
+    }
+    forget_app(store, identity, &request.auth.client_id, app_id)
 }
 
 /// Forget one App ID of `client_id`.
@@ -2271,6 +2308,8 @@ mod tests {
         note_clock(&store, "me", &hash, &later).unwrap();
         let read = kept_approval(&store, "me", &hash).unwrap().unwrap();
         assert_eq!(read.clock_behind_secs, Some(2 * 60 * 60));
+        // A clock ahead never shortens it.
+        assert_eq!(clock_behind_secs(5_000_000, 1_000_000), 0);
         // With the clock corrected, it is minutes old, not two hours.
         assert!(read.is_live(unix_now()));
         assert!(!read.is_live(unix_now() + PENDING_TTL_SECS));
@@ -2832,6 +2871,59 @@ mod tests {
         assert!(error.contains("dispatch-refused/origin: "), "{error}");
         let store = open_store(&path, &key).unwrap();
         assert!(pending(&store, &identity).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_request_granted_through_one_link_is_refused_through_another() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let other = link.replace("httprelay.pubky.app", "relay.example.com");
+        assert_ne!(other, link);
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-relay-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        let key = "cd".repeat(32);
+        let origin = "https://dispatch.staging.pubky.app";
+        run({
+            let (path, key, keypair) = (path.clone(), key.clone(), keypair.clone());
+            async move {
+                let store = open_store(&path, &key)?;
+                let home = Arc::new(RootHomeserver::new(keypair.clone()));
+                let signer = open_or_create(&store, &keypair, &home, Some(origin)).await?;
+                close(signer, home, &store, &keypair.public_key().z32(), Ok(())).await
+            }
+        })
+        .unwrap();
+        // Granted through the first link, its claim not cleared yet.
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let mut granted = Pending::confirmed(&link);
+        granted.granted = true;
+        granted.origin_shown = Some(origin.into());
+        save_pending(
+            &open_store(&path, &key).unwrap(),
+            &identity,
+            &request.hash,
+            &granted,
+        )
+        .unwrap();
+        let error = dispatch_approve_request(
+            other.clone(),
+            hex::encode(keypair.secret_key()),
+            path.clone(),
+            key.clone(),
+            review_json(&other, &identity, false, origin),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("dispatch-refused/request: "), "{error}");
+        // The first link's approval stays, for the resume that clears its claim.
+        let store = open_store(&path, &key).unwrap();
+        let kept = kept_approval(&store, &identity, &request.hash)
+            .unwrap()
+            .unwrap();
+        assert!(kept.granted && kept.url == link);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
