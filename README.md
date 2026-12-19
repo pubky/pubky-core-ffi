@@ -159,10 +159,12 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   the app's Homeserver grants. An approval still sending at that moment can
   hand the app a token it exchanges for a grant later: that grant shows in
   `list_grants` once the app uses it, which can be any time later. Note each
-  revoked app with the time of its revocation in Unix seconds, as `issued_at`
-  is, and after each `dispatch_resume` revoke that app's grants issued at or
-  before it. One approved after, here or on another device whose clock agrees,
-  stays. The revoked approval's App ID is revoked at the Dispatch all the same.
+  revoked app with the time `dispatch_revoke_app` returned, in Unix seconds as
+  `issued_at` is (read before the call, it can miss the late grant), and after
+  each `dispatch_resume` revoke that app's grants issued at or before it. One
+  approved after, here or on another device whose clock agrees, stays. Drop the
+  note when the user confirms an approval of that app here after the
+  revocation, so a clock corrected since can't sweep it. The revoked approval's App ID is revoked at the Dispatch all the same.
 
 ## Building the SDK
 
