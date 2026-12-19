@@ -498,9 +498,7 @@ async fn revoke_open(
     identity: &str,
     client_id: &str,
 ) -> Result<bool, PubkyCoreError> {
-    // Approvals for this app still kept must not finish after the user revoked it; one the
-    // signer signed is revoked with the rest.
-    record_signed_kept(signer, store, identity, client_id)?;
+    // Approvals for this app still kept must not finish after the user revoked it.
     drop_kept_for_app(store, identity, client_id)?;
     if enrolled_apps(store, identity, client_id)?.is_empty() {
         // Nothing signed for the app: dropping what was kept is the whole revocation.
@@ -672,14 +670,9 @@ async fn approve_open(
             kept.consent = Some(review.consent());
             save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             // Before signing: an approval that lists the app and then fails must still be
-            // found when the user revokes it. An App ID the signer lists already is found under
-            // the client it was approved for; this client records it at delivery (or a
-            // revocation does, once signed), so a renewal refused here doesn't read as enrolled
-            // for it.
-            if !is_listed(signer, review.app_id)? {
-                remember_app(store, identity, &request.auth.client_id, review.app_id)
-                    .map_err(pending_error)?;
-            }
+            // found when the user revokes it.
+            remember_app(store, identity, &request.auth.client_id, review.app_id)
+                .map_err(pending_error)?;
             approve(signer, store, identity, request, review).await?
         }
     };
@@ -696,7 +689,6 @@ async fn resume_open(
     save_origin(store, identity, signer, None)?;
     // A revocation with nothing signed for the app is done without the Dispatch.
     for client_id in revoking_apps(store, identity)? {
-        record_signed_kept(signer, store, identity, &client_id)?;
         if enrolled_apps(store, identity, &client_id)?.is_empty() {
             drop_kept_for_app(store, identity, &client_id)?;
             set_revoking(store, identity, &client_id, false)?;
@@ -858,10 +850,7 @@ async fn resume_one(
                 kept.consent = Some(review.consent());
                 save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             }
-            // As in `approve_open`: a listed App ID is recorded under this client at delivery.
-            if !is_listed(signer, review.app_id)? {
-                remember_app(store, identity, &request.auth.client_id, review.app_id)?;
-            }
+            remember_app(store, identity, &request.auth.client_id, review.app_id)?;
             let approved = approve(signer, store, identity, request, review).await?;
             return deliver(signer, keypair, store, identity, request, approved, kept)
                 .await
@@ -1950,7 +1939,12 @@ fn forget_unlisted(
     request: &EnrollmentRequest,
 ) -> Result<(), PubkyCoreError> {
     let app_id = request.app_request.body().app_id;
-    if is_listed(signer, app_id)? {
+    let listed = signer
+        .apps()
+        .map_err(signer_error)?
+        .iter()
+        .any(|app| app.app_id == app_id && app.listed_cert.is_some());
+    if listed {
         return Ok(());
     }
     forget_app(store, identity, &request.auth.client_id, app_id)
@@ -1984,32 +1978,6 @@ fn forget_revoked_apps(
         write.map_err(|error| validation(format!("enrolled app: {error}")))?;
     }
     store.commit(batch).map_err(store_error)
-}
-
-/// Record under `client_id` the App ID of each of its kept approvals the signer signed (it holds
-/// the claim): a renewal of an App ID listed under another client is recorded here only at
-/// delivery, and one signed but not delivered must be revoked too.
-fn record_signed_kept(
-    signer: &Signer,
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    client_id: &str,
-) -> Result<(), PubkyCoreError> {
-    for (hash, app_id) in kept_for_app(store, identity, client_id)? {
-        if signer.approved(&hash).map_err(signer_error)?.is_some() {
-            remember_app(store, identity, client_id, app_id)?;
-        }
-    }
-    Ok(())
-}
-
-/// Whether the signer's newest version lists `app_id`.
-fn is_listed(signer: &Signer, app_id: [u8; 16]) -> Result<bool, PubkyCoreError> {
-    Ok(signer
-        .apps()
-        .map_err(signer_error)?
-        .iter()
-        .any(|app| app.app_id == app_id && app.listed_cert.is_some()))
 }
 
 /// Forget one App ID of `client_id`.
@@ -2498,14 +2466,6 @@ mod tests {
                 Some("https://dispatch.staging.pubky.app"),
             )
             .await?;
-            // A kept approval the signer never signed isn't recorded for a revocation.
-            let client_only = request.auth.client_id.clone();
-            let mut unsigned = Pending::confirmed(&request.url);
-            unsigned.origin_shown = Some("https://dispatch.staging.pubky.app".into());
-            save_pending(&store, &identity, &request.hash, &unsigned)?;
-            record_signed_kept(&signer, &store, &identity, &client_only)?;
-            let none_recorded = enrolled_apps(&store, &identity, &client_only)?.is_empty();
-            drop_pending(&store, &identity, &request.hash)?;
             let client = request.auth.client_id.clone();
             remember_app(
                 &store,
@@ -2516,14 +2476,7 @@ mod tests {
             let forgotten = forget_unlisted(&signer, &store, &identity, &request)
                 .and_then(|()| enrolled_apps(&store, &identity, &client))
                 .map(|apps| apps.is_empty());
-            close(
-                signer,
-                home,
-                &store,
-                &identity,
-                forgotten.map(|f| f && none_recorded),
-            )
-            .await
+            close(signer, home, &store, &identity, forgotten).await
         })
         .unwrap();
         assert!(forgotten);
