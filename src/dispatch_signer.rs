@@ -292,25 +292,11 @@ pub fn dispatch_approve_request(
         {
             let _kept = kept_lock();
             stop_revoked(&store, &identity, &request)?;
-            let earlier = kept_approval(&store, &identity, &request.hash)?;
-            match earlier {
-                Some(earlier) if earlier.consent.is_some() || earlier.granted => {
-                    // Confirmed again with the user here: its hour starts now, also when the
-                    // first one ran out on a clock since corrected.
-                    if !earlier.granted {
-                        let mut earlier = earlier;
-                        earlier.saved_at = unix_now();
-                        put_pending(&store, &identity, &request.hash, &earlier)?;
-                    }
-                }
-                _ => {
-                    let mut confirmed = Pending::confirmed(&request.url);
-                    confirmed.renews_shown = renews;
-                    confirmed.renews_certificate_shown = renews_certificate.clone();
-                    confirmed.origin_shown = Some(dispatch_origin.clone());
-                    put_pending(&store, &identity, &request.hash, &confirmed)?;
-                }
-            }
+            let mut confirmed = Pending::confirmed(&request.url);
+            confirmed.renews_shown = renews;
+            confirmed.renews_certificate_shown = renews_certificate.clone();
+            confirmed.origin_shown = Some(dispatch_origin.clone());
+            keep_confirmed(&store, &identity, &request.hash, confirmed)?;
         }
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
         // A first enrollment starts at the Dispatch the review showed.
@@ -1472,6 +1458,25 @@ fn save_pending(
 ) -> Result<(), PubkyCoreError> {
     let _kept = kept_lock();
     put_pending(store, identity, hash, kept)
+}
+
+/// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
+/// consent or granted goes on from where it stopped; with the user here again, an ungranted one's
+/// hour starts now, also when the first ran out on a clock since corrected.
+fn keep_confirmed(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    hash: &[u8; 32],
+    confirmed: Pending,
+) -> Result<(), PubkyCoreError> {
+    match kept_approval(store, identity, hash)? {
+        Some(earlier) if earlier.granted => Ok(()),
+        Some(mut earlier) if earlier.consent.is_some() => {
+            earlier.saved_at = confirmed.saved_at;
+            put_pending(store, identity, hash, &earlier)
+        }
+        _ => put_pending(store, identity, hash, &confirmed),
+    }
 }
 
 /// [`save_pending`] for a caller holding [`kept_lock`].
@@ -3072,5 +3077,53 @@ mod tests {
         row["clock_behind_secs"] = serde_json::json!(7_200);
         let read: Pending = serde_json::from_value(row).unwrap();
         assert!(!read.is_live(10_000 + 2 * 60 * 60));
+        // Confirmed again: consent kept, hour restarted; a granted one is left as it is.
+        let dir =
+            std::env::temp_dir().join(format!("dispatch-reconfirm-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let consented = || {
+            let (link, _) = bitkit_link(&["paykit_pay"]);
+            let mut kept = Pending::confirmed(&link);
+            kept.saved_at = 10_000;
+            kept.consent = Some(
+                serde_json::from_value(serde_json::json!({
+                    "identity": vec![0u8; 32], "request": vec![0u8; 32], "app_id": vec![0u8; 16],
+                    "scopes": [], "permissions": [], "keyed": [], "asked_caps": "",
+                    "grant_paths": [], "renews": false, "listed_cert": null, "declined": [],
+                }))
+                .unwrap(),
+            );
+            kept
+        };
+        save_pending(&store, "me", &[1u8; 32], &consented()).unwrap();
+        keep_confirmed(
+            &store,
+            "me",
+            &[1u8; 32],
+            Pending::confirmed("pubkyauth://again"),
+        )
+        .unwrap();
+        let again = kept_approval(&store, "me", &[1u8; 32]).unwrap().unwrap();
+        assert!(
+            again.consent.is_some() && again.saved_at > 10_000 && again.url != "pubkyauth://again"
+        );
+        let mut granted = consented();
+        granted.granted = true;
+        save_pending(&store, "me", &[2u8; 32], &granted).unwrap();
+        keep_confirmed(
+            &store,
+            "me",
+            &[2u8; 32],
+            Pending::confirmed("pubkyauth://again"),
+        )
+        .unwrap();
+        assert_eq!(
+            kept_approval(&store, "me", &[2u8; 32])
+                .unwrap()
+                .unwrap()
+                .saved_at,
+            10_000
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
