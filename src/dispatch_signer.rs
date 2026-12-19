@@ -535,7 +535,7 @@ async fn revoke_kept(
     mark_revoked(store, identity, &apps)?;
     // Revoke each App ID even when one fails, so none is skipped; report the first failure.
     let mut failure = None;
-    for app_id in apps {
+    for app_id in apps.clone() {
         match signer
             .revoke(app_id, None, UserConfirmed::shown_and_confirmed())
             .await
@@ -558,6 +558,9 @@ async fn revoke_kept(
         return Err(error);
     }
     forget_apps(store, identity, client_id)?;
+    // A renewal under another client's ID may have recorded the same App ID there: it is
+    // gone from the Dispatch for every client.
+    forget_app_ids(store, identity, &apps)?;
     set_revoking(store, identity, client_id, false)?;
     Ok(true)
 }
@@ -1928,6 +1931,25 @@ fn forget_unlisted(
     forget_app(store, identity, &request.auth.client_id, app_id)
 }
 
+/// Forget these App IDs under every client of the identity.
+fn forget_app_ids(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    app_ids: &[[u8; 16]],
+) -> Result<(), PubkyCoreError> {
+    for (client, _) in scan_all(store, &apps_ns(identity))? {
+        let Ok(client) = String::from_utf8(client) else {
+            continue;
+        };
+        for app_id in app_ids {
+            if enrolled_apps(store, identity, &client)?.contains(app_id) {
+                forget_app(store, identity, &client, *app_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Forget one App ID of `client_id`.
 fn forget_app(
     store: &Arc<SqliteStore>,
@@ -2395,6 +2417,16 @@ mod tests {
         );
         forget_app(&store, "me", "to.bitkit", [2u8; 16]).unwrap();
         assert!(enrolled_apps(&store, "me", "to.bitkit").unwrap().is_empty());
+        // An App ID revoked under one client goes from every client that recorded it.
+        remember_app(&store, "me", "to.bitkit", [3u8; 16]).unwrap();
+        remember_app(&store, "me", "to.bitkit.renewed", [3u8; 16]).unwrap();
+        remember_app(&store, "me", "to.bitkit.renewed", [4u8; 16]).unwrap();
+        forget_app_ids(&store, "me", &[[3u8; 16]]).unwrap();
+        assert!(enrolled_apps(&store, "me", "to.bitkit").unwrap().is_empty());
+        assert_eq!(
+            enrolled_apps(&store, "me", "to.bitkit.renewed").unwrap(),
+            vec![[4u8; 16]]
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
