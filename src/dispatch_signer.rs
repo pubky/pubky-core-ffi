@@ -105,7 +105,10 @@ pub const REFUSED_ORIGIN: &str = "origin";
 /// The signer refused the request itself, or the review changed since the user saw it.
 pub const REFUSED_REQUEST: &str = "request";
 /// The identity's first enrollment is held for the user at its Dispatch (Dispatch account
-/// binding 3): no approval goes on until it is dealt with.
+/// binding 3): no approval goes on until it is dealt with. These bindings can't deal with it
+/// yet (a restart of the first enrollment, or a restore, isn't exposed), so every later
+/// approval for the identity on this device is refused the same way, though its review still
+/// reads as not enrolled: tell the user, instead of offering the approval again.
 pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
 /// The identity already has an account at its Dispatch that this device's signer doesn't hold
 /// (a reinstall, a new phone or a second device): this device can't approve for it yet.
@@ -351,12 +354,11 @@ pub fn dispatch_resume(
                 for (hash, kept) in pending(&store, &identity)? {
                     let live = kept.as_ref().and_then(|kept| {
                         let request = EnrollmentRequest::parse(&kept.url).ok()?;
-                        (request.hash == hash
-                            && now.saturating_sub(kept.saved_at) < PENDING_TTL_SECS)
+                        (request.hash == hash && kept.is_live(now))
                             .then_some((request, kept.origin_shown.clone()))
                     });
                     let Some((request, shown)) = live else {
-                        drop_pending(&store, &identity, &hash)?;
+                        drop_pending_as_read(&store, &identity, &hash, kept.as_ref())?;
                         continue;
                     };
                     // An approval of an app the user is revoking or revoked starts nothing.
@@ -591,6 +593,17 @@ async fn approve_open(
     kept.renews_certificate_shown = earlier.renews_certificate_shown.clone();
     kept.origin_shown = earlier.origin_shown.clone();
     let earlier = Some(earlier).filter(|earlier| earlier.consent.is_some() || earlier.granted);
+    // Kept by the signed request: a grant that went out went to the link it was approved
+    // through. Another link with the same request gets nothing, and must not read as delivered.
+    if earlier
+        .as_ref()
+        .is_some_and(|earlier| earlier.granted && earlier.url != request.url)
+    {
+        return Err(refused(
+            REFUSED_REQUEST,
+            "this request was answered through another link: ask the app again",
+        ));
+    }
     // Before the signer finishes anything at a Dispatch the user didn't see.
     if earlier.is_none() && !at_shown_origin(signer, &kept) {
         drop_pending(store, identity, &request.hash)?;
@@ -605,6 +618,7 @@ async fn approve_open(
             drop_pending(store, identity, &request.hash)?;
             return Err(refused(code, &format!("signer: {error}")));
         }
+        note_clock(store, identity, &request.hash, &error)?;
         return Err(signer_error(error));
     }
     mark_enrolled(store, identity)?;
@@ -653,7 +667,7 @@ async fn approve_open(
             // found when the user revokes it.
             remember_app(store, identity, &request.auth.client_id, review.app_id)
                 .map_err(pending_error)?;
-            approve(signer, store, identity, &request.hash, review).await?
+            approve(signer, store, identity, request, review).await?
         }
     };
     deliver(signer, keypair, store, identity, request, approved, kept).await
@@ -687,6 +701,9 @@ async fn resume_open(
         for client_id in revoking_apps(store, identity)? {
             let _ = revoke_kept(signer, store, identity, &client_id, false).await;
         }
+        for (hash, _) in pending(store, identity)? {
+            note_clock(store, identity, &hash, &error)?;
+        }
         return Err(signer_error(error));
     }
     mark_enrolled(store, identity)?;
@@ -716,10 +733,7 @@ async fn resume_open(
             .map(|kept| EnrollmentRequest::parse(&kept.url))
         {
             Some(Ok(request))
-                if request.hash == hash
-                    && kept.as_ref().is_some_and(|kept| {
-                        now.saturating_sub(kept.saved_at) < PENDING_TTL_SECS
-                    }) =>
+                if request.hash == hash && kept.as_ref().is_some_and(|kept| kept.is_live(now)) =>
             {
                 request
             }
@@ -731,7 +745,7 @@ async fn resume_open(
                         let _ = signer.claim_delivered(&approved.request).await;
                     }
                 }
-                drop_pending(store, identity, &hash)?;
+                drop_pending_as_read(store, identity, &hash, kept.as_ref())?;
                 continue;
             }
         };
@@ -818,7 +832,7 @@ async fn resume_one(
                 save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             }
             remember_app(store, identity, &request.auth.client_id, review.app_id)?;
-            let approved = approve(signer, store, identity, &request.hash, review).await?;
+            let approved = approve(signer, store, identity, request, review).await?;
             return deliver(signer, keypair, store, identity, request, approved, kept)
                 .await
                 .map(|()| true);
@@ -834,17 +848,30 @@ async fn approve(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
-    hash: &[u8; 32],
+    request: &EnrollmentRequest,
     review: AppReview,
 ) -> Result<ApprovedRequest, PubkyCoreError> {
-    let renews = review.renews;
+    let (renews, app_id) = (review.renews, review.app_id);
     match signer.approve(review).await {
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
-            drop_pending(store, identity, hash)?;
+            drop_pending(store, identity, &request.hash)?;
+            // Recorded before signing, so a revocation finds it: nothing was signed, so it
+            // goes again, unless the signer lists the App ID from before.
+            let listed = signer
+                .apps()
+                .map_err(signer_error)?
+                .iter()
+                .any(|app| app.app_id == app_id && app.listed_cert.is_some());
+            if !listed {
+                forget_app(store, identity, &request.auth.client_id, app_id)?;
+            }
             Err(review_error(error))
         }
-        Err(error) => Err(signer_error(error)),
+        Err(error) => {
+            note_clock(store, identity, &request.hash, &error)?;
+            Err(signer_error(error))
+        }
     }
 }
 
@@ -1052,7 +1079,6 @@ impl EnrollmentRequest {
 
 /// An origin the signer's transport accepts with its default settings, checked before the
 /// identity is bound to it: a valid origin with no port other than 443 (Dispatch wire 7.1).
-/// An origin the signer's transport accepts: the transport's own check, with no extra ports.
 fn reachable_origin(origin: &str) -> bool {
     is_origin(origin)
         && check_url(
@@ -1398,6 +1424,11 @@ struct Pending {
     /// The certificate the renewal the user confirmed replaces, hex.
     #[serde(default)]
     renews_certificate_shown: Option<String>,
+    /// How far the device clock was behind the Dispatch's when the signer first refused it,
+    /// in seconds: `saved_at` was read off that clock, so its age is counted from the
+    /// Dispatch's time once the user corrects it.
+    #[serde(default)]
+    clock_behind_secs: Option<i64>,
 }
 
 impl Pending {
@@ -1410,7 +1441,16 @@ impl Pending {
             renews_shown: false,
             origin_shown: None,
             renews_certificate_shown: None,
+            clock_behind_secs: None,
         }
+    }
+
+    /// Whether the app is still waiting for it at `now`.
+    fn is_live(&self, now: u64) -> bool {
+        let saved = self
+            .saved_at
+            .saturating_add_signed(self.clock_behind_secs.unwrap_or(0));
+        now.saturating_sub(saved) < PENDING_TTL_SECS
     }
 }
 
@@ -1457,6 +1497,56 @@ fn drop_pending(
         .delete(&pending_ns(identity), hash.to_vec())
         .map_err(|error| validation(format!("pending approval: {error}")))?;
     store.commit(batch).map_err(store_error)
+}
+
+/// Drop a kept approval only if it is still the one read as `read`: a fresh confirmation of the
+/// same request since then stays.
+fn drop_pending_as_read(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    hash: &[u8; 32],
+    read: Option<&Pending>,
+) -> Result<(), PubkyCoreError> {
+    let _kept = kept_lock();
+    let now = kept_approval(store, identity, hash)?;
+    let same = |kept: Option<&Pending>| kept.map(|kept| (kept.saved_at, kept.url.clone()));
+    if same(now.as_ref()) != same(read) {
+        return Ok(());
+    }
+    let mut batch = WriteBatch::new();
+    batch
+        .delete(&pending_ns(identity), hash.to_vec())
+        .map_err(|error| validation(format!("pending approval: {error}")))?;
+    store.commit(batch).map_err(store_error)
+}
+
+/// When the signer refused the device clock, note on the kept approval how far behind it was,
+/// once: its age then counts from the Dispatch's time.
+fn note_clock(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    hash: &[u8; 32],
+    error: &SignerError,
+) -> Result<(), PubkyCoreError> {
+    let SignerError::Refused(Refusal::ClockOff {
+        device_ms,
+        dispatch_ms,
+    }) = error
+    else {
+        return Ok(());
+    };
+    let _kept = kept_lock();
+    match kept_approval(store, identity, hash)? {
+        Some(mut kept) if kept.clock_behind_secs.is_none() => {
+            kept.clock_behind_secs = Some(clock_behind_secs(*device_ms, *dispatch_ms));
+            put_pending(store, identity, hash, &kept)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn clock_behind_secs(device_ms: u64, dispatch_ms: u64) -> i64 {
+    ((i128::from(dispatch_ms) - i128::from(device_ms)) / 1000) as i64
 }
 
 /// A kept approval's request hash, and the approval; `None` when it doesn't read.
@@ -1780,6 +1870,31 @@ fn remember_app(
         return Ok(());
     }
     apps.push(app_id);
+    let mut batch = WriteBatch::new();
+    batch
+        .put(
+            &apps_ns(identity),
+            client_id.as_bytes().to_vec(),
+            apps.concat(),
+        )
+        .map_err(|error| validation(format!("enrolled app: {error}")))?;
+    store.commit(batch).map_err(store_error)
+}
+
+/// Forget one App ID of `client_id`.
+fn forget_app(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: [u8; 16],
+) -> Result<(), PubkyCoreError> {
+    let apps: Vec<[u8; 16]> = enrolled_apps(store, identity, client_id)?
+        .into_iter()
+        .filter(|kept| *kept != app_id)
+        .collect();
+    if apps.is_empty() {
+        return forget_apps(store, identity, client_id);
+    }
     let mut batch = WriteBatch::new();
     batch
         .put(
@@ -2131,6 +2246,71 @@ mod tests {
             ),
             (true.into(), hex::encode(cert).into())
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_slow_clock_corrected_later_doesnt_expire_a_fresh_approval() {
+        let dir = std::env::temp_dir().join(format!("dispatch-clock-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let hash = [4u8; 32];
+        // Confirmed on a device two hours slow.
+        let mut kept = Pending::confirmed("pubkyauth://kept");
+        kept.saved_at -= 2 * 60 * 60;
+        save_pending(&store, "me", &hash, &kept).unwrap();
+        let behind = SignerError::Refused(Refusal::ClockOff {
+            device_ms: 1_000_000,
+            dispatch_ms: 1_000_000 + 2 * 60 * 60 * 1000,
+        });
+        note_clock(&store, "me", &hash, &behind).unwrap();
+        // Noted once: a later refusal doesn't move it.
+        let later = SignerError::Refused(Refusal::ClockOff {
+            device_ms: 0,
+            dispatch_ms: 9_000_000,
+        });
+        note_clock(&store, "me", &hash, &later).unwrap();
+        let read = kept_approval(&store, "me", &hash).unwrap().unwrap();
+        assert_eq!(read.clock_behind_secs, Some(2 * 60 * 60));
+        // With the clock corrected, it is minutes old, not two hours.
+        assert!(read.is_live(unix_now()));
+        assert!(!read.is_live(unix_now() + PENDING_TTL_SECS));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expiry_drops_only_the_approval_it_read() {
+        let dir = std::env::temp_dir().join(format!("dispatch-expiry-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let hash = [6u8; 32];
+        let mut expired = Pending::confirmed("pubkyauth://kept");
+        expired.saved_at = 0;
+        save_pending(&store, "me", &hash, &expired).unwrap();
+        // Confirmed afresh after it was read as expired.
+        let fresh = Pending::confirmed("pubkyauth://kept");
+        save_pending(&store, "me", &hash, &fresh).unwrap();
+        drop_pending_as_read(&store, "me", &hash, Some(&expired)).unwrap();
+        assert!(kept_approval(&store, "me", &hash).unwrap().is_some());
+        drop_pending_as_read(&store, "me", &hash, Some(&fresh)).unwrap();
+        assert!(kept_approval(&store, "me", &hash).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forgetting_one_app_id_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!("dispatch-forget-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        remember_app(&store, "me", "to.bitkit", [1u8; 16]).unwrap();
+        remember_app(&store, "me", "to.bitkit", [2u8; 16]).unwrap();
+        forget_app(&store, "me", "to.bitkit", [1u8; 16]).unwrap();
+        assert_eq!(
+            enrolled_apps(&store, "me", "to.bitkit").unwrap(),
+            vec![[2u8; 16]]
+        );
+        forget_app(&store, "me", "to.bitkit", [2u8; 16]).unwrap();
+        assert!(enrolled_apps(&store, "me", "to.bitkit").unwrap().is_empty());
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 
