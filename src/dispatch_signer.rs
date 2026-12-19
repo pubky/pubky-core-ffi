@@ -668,6 +668,8 @@ async fn approve_open(
             // recorded for the app.
             stop_if_revoking(store, identity, request)?;
             kept.consent = Some(review.consent());
+            kept.recorded_app =
+                !enrolled_apps(store, identity, &request.auth.client_id)?.contains(&review.app_id);
             save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             // Before signing: an approval that lists the app and then fails must still be
             // found when the user revokes it.
@@ -757,7 +759,8 @@ async fn resume_open(
                     .filter(|kept| !kept.granted)
                     .map(|kept| EnrollmentRequest::parse(&kept.url))
                 {
-                    forget_unlisted(signer, store, identity, &request)?;
+                    let recorded = kept.as_ref().is_some_and(|kept| kept.recorded_app);
+                    forget_unlisted(signer, store, identity, &request, recorded)?;
                 }
                 continue;
             }
@@ -817,7 +820,7 @@ async fn resume_one(
                 Ok(review) => review,
                 Err(_) => {
                     drop_pending(store, identity, &request.hash)?;
-                    forget_unlisted(signer, store, identity, request)?;
+                    forget_unlisted(signer, store, identity, request, kept.recorded_app)?;
                     return Ok(false);
                 }
             };
@@ -839,7 +842,7 @@ async fn resume_one(
             }
             let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
                 drop_pending(store, identity, &request.hash)?;
-                forget_unlisted(signer, store, identity, request)?;
+                forget_unlisted(signer, store, identity, request, kept.recorded_app)?;
                 return Ok(false);
             };
             stop_if_revoking(store, identity, request)?;
@@ -848,6 +851,8 @@ async fn resume_one(
             let mut kept = kept;
             if kept.consent.is_none() {
                 kept.consent = Some(review.consent());
+                kept.recorded_app = !enrolled_apps(store, identity, &request.auth.client_id)?
+                    .contains(&review.app_id);
                 save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             }
             remember_app(store, identity, &request.auth.client_id, review.app_id)?;
@@ -874,8 +879,10 @@ async fn approve(
     match signer.approve(review).await {
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
+            let recorded = kept_approval(store, identity, &request.hash)?
+                .is_some_and(|kept| kept.recorded_app);
             drop_pending(store, identity, &request.hash)?;
-            forget_unlisted(signer, store, identity, request)?;
+            forget_unlisted(signer, store, identity, request, recorded)?;
             Err(review_error(error))
         }
         Err(error) => {
@@ -1441,6 +1448,10 @@ struct Pending {
     /// Dispatch's time once the user corrects it.
     #[serde(default)]
     clock_behind_secs: Option<i64>,
+    /// This approval recorded its App ID under its client (it had none there before): dropped
+    /// unsigned, that record goes, whatever the signer lists for the App ID under another.
+    #[serde(default)]
+    recorded_app: bool,
 }
 
 impl Pending {
@@ -1454,6 +1465,7 @@ impl Pending {
             origin_shown: None,
             renews_certificate_shown: None,
             clock_behind_secs: None,
+            recorded_app: false,
         }
     }
 
@@ -1930,15 +1942,20 @@ fn remember_app(
     store.commit(batch).map_err(store_error)
 }
 
-/// After an approval of `request` was dropped unsigned: forget the App ID it recorded, unless
-/// the signer lists it, so neither a review nor a revocation reads it as enrolled.
+/// After an approval of `request` was dropped unsigned: forget the App ID it recorded, so
+/// neither a review nor a revocation of its client reads it as enrolled. A record this approval
+/// added (`recorded_here`) always goes; one from before stays while the signer lists the App ID.
 fn forget_unlisted(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &EnrollmentRequest,
+    recorded_here: bool,
 ) -> Result<(), PubkyCoreError> {
     let app_id = request.app_request.body().app_id;
+    if recorded_here {
+        return forget_app(store, identity, &request.auth.client_id, app_id);
+    }
     let listed = signer
         .apps()
         .map_err(signer_error)?
@@ -2219,6 +2236,7 @@ mod tests {
         kept.renews_shown = true;
         kept.origin_shown = Some("https://dispatch.staging.pubky.app".into());
         kept.renews_certificate_shown = Some(hex::encode([5u8; 32]));
+        kept.recorded_app = true;
         save_pending(&store, "me", &hash, &kept).unwrap();
         let read = pending(&store, "me").unwrap();
         assert_eq!(read.len(), 1);
@@ -2231,6 +2249,7 @@ mod tests {
         assert!(read.consent.is_none());
         assert!(read.renews_shown);
         assert!(shown_renewal_of(read, Some([5u8; 32])));
+        assert!(read.recorded_app);
         assert_eq!(
             read.origin_shown.as_deref(),
             Some("https://dispatch.staging.pubky.app")
@@ -2473,9 +2492,20 @@ mod tests {
                 &client,
                 request.app_request.body().app_id,
             )?;
-            let forgotten = forget_unlisted(&signer, &store, &identity, &request)
+            let mut forgotten = forget_unlisted(&signer, &store, &identity, &request, false)
                 .and_then(|()| enrolled_apps(&store, &identity, &client))
                 .map(|apps| apps.is_empty());
+            // A record this approval added goes; the same App ID under another client stays.
+            let app_id = request.app_request.body().app_id;
+            remember_app(&store, &identity, &client, app_id)?;
+            remember_app(&store, &identity, "other.client", app_id)?;
+            forget_unlisted(&signer, &store, &identity, &request, true)?;
+            forgotten = forgotten.map(|empty| {
+                empty
+                    && enrolled_apps(&store, &identity, &client).is_ok_and(|apps| apps.is_empty())
+                    && enrolled_apps(&store, &identity, "other.client")
+                        .is_ok_and(|apps| apps == vec![app_id])
+            });
             close(signer, home, &store, &identity, forgotten).await
         })
         .unwrap();
