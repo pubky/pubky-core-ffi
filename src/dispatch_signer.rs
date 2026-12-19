@@ -82,6 +82,10 @@ const REVOKING_NS: &str = "pubky-core-ffi/dispatch-revoking/";
 /// The App IDs the user revoked, per identity: never approved again, so the app enrolls again
 /// with new keys.
 const REVOKED_NS: &str = "pubky-core-ffi/dispatch-revoked/";
+/// The certificate the signer's newest version lists for each App ID, per identity, as of the
+/// last time the signer was open here: a review is made without the signer, and names from this
+/// the certificate a renewal replaces.
+const LISTED_NS: &str = "pubky-core-ffi/dispatch-listed";
 
 /// Serializes changes to the kept approvals and revocations in this process, so a check and the
 /// write that depends on it see no other change in between.
@@ -154,6 +158,10 @@ pub struct DispatchEnrollmentReview {
     /// Whether approving renews this App ID, which an approval on this device enrolled before.
     /// Approval refuses a renewal the review didn't show.
     pub renews: bool,
+    /// The certificate the renewal replaces, when `renews` (its document hash, hex): approval
+    /// refuses once another certificate replaced it, an automatic renewal included.
+    #[serde(default)]
+    pub renews_certificate: Option<String>,
 }
 
 /// Check an enrollment request carried by a Pubky Auth URL for the identity `public_key`
@@ -174,15 +182,22 @@ pub fn dispatch_review_request(
             .z32();
         request.check_signer(&identity)?;
         let body = request.app_request.body();
-        let (origin, enrolled, renews) = if store_key.is_empty() {
-            (None, false, false)
+        let (origin, enrolled, renews, renews_certificate) = if store_key.is_empty() {
+            (None, false, false, None)
         } else {
             let store = open_store(&store_dir, &store_key)?;
             stop_revoked(&store, &identity, &request)?;
+            let renews =
+                enrolled_apps(&store, &identity, &request.auth.client_id)?.contains(&body.app_id);
+            let certificate = match renews {
+                true => noted_listed(&store, &identity, &body.app_id)?.map(hex::encode),
+                false => None,
+            };
             (
                 load_origin(&store, &identity)?,
                 is_enrolled(&store, &identity)?,
-                enrolled_apps(&store, &identity, &request.auth.client_id)?.contains(&body.app_id),
+                renews,
+                certificate,
             )
         };
         let dispatch_origin = origin
@@ -215,6 +230,7 @@ pub fn dispatch_review_request(
             dispatch_origin,
             enrolled,
             renews,
+            renews_certificate,
         };
         serde_json::to_string(&review).map_err(|error| PubkyCoreError::DecodeJson {
             details: error.to_string(),
@@ -228,7 +244,7 @@ pub fn dispatch_review_request(
 ///
 /// `review` is the JSON of the [`DispatchEnrollmentReview`] the user confirmed, as
 /// [`dispatch_review_request`] gave it: approval refuses a review of another request or for
-/// another identity, a renewal the review didn't show, or a Dispatch other than the one it showed. The confirmed
+/// another identity, a renewal of a certificate other than the one it showed, or a Dispatch other than the one it showed. The confirmed
 /// request is kept in the store until the app has it, so
 /// [`dispatch_resume`] finishes it after a failure.
 #[uniffi::export]
@@ -254,7 +270,11 @@ pub fn dispatch_approve_request(
                 "review must be the one of this request, for this identity",
             ));
         }
-        let (renews, dispatch_origin) = (review.renews, review.dispatch_origin);
+        let (renews, renews_certificate, dispatch_origin) = (
+            review.renews,
+            review.renews_certificate,
+            review.dispatch_origin,
+        );
         if !reachable_origin(&dispatch_origin) {
             return Err(validation(
                 "dispatch_origin must be the Dispatch the review showed",
@@ -273,6 +293,7 @@ pub fn dispatch_approve_request(
             if earlier.is_none_or(|earlier| earlier.consent.is_none() && !earlier.granted) {
                 let mut confirmed = Pending::confirmed(&request.url);
                 confirmed.renews_shown = renews;
+                confirmed.renews_certificate_shown = renews_certificate.clone();
                 confirmed.origin_shown = Some(dispatch_origin.clone());
                 put_pending(&store, &identity, &request.hash, &confirmed)?;
             }
@@ -290,7 +311,7 @@ pub fn dispatch_approve_request(
             }
         };
         let outcome = approve_open(&mut signer, &keypair, &store, &identity, &request).await;
-        close(signer, home, outcome).await
+        close(signer, home, &store, &identity, outcome).await
     })
 }
 
@@ -387,7 +408,7 @@ pub fn dispatch_resume(
             }
         };
         let outcome = resume_open(&mut signer, &keypair, &store, &identity).await;
-        close(signer, home, outcome).await
+        close(signer, home, &store, &identity, outcome).await
     })
 }
 
@@ -465,7 +486,7 @@ pub fn dispatch_revoke_app(
             return Ok(true);
         };
         let outcome = revoke_open(&mut signer, &store, &identity, &client_id).await;
-        close(signer, home, outcome).await
+        close(signer, home, &store, &identity, outcome).await
     })
 }
 
@@ -567,6 +588,7 @@ async fn approve_open(
     // user, here again, confirms it afresh.
     let mut kept = Pending::confirmed(&request.url);
     kept.renews_shown = earlier.renews_shown;
+    kept.renews_certificate_shown = earlier.renews_certificate_shown.clone();
     kept.origin_shown = earlier.origin_shown.clone();
     let earlier = Some(earlier).filter(|earlier| earlier.consent.is_some() || earlier.granted);
     // Before the signer finishes anything at a Dispatch the user didn't see.
@@ -608,11 +630,11 @@ async fn approve_open(
                     return Err(review_error(error));
                 }
             };
-            if review.renews && !kept.renews_shown {
+            if review.renews && !renewal_shown(signer, &kept, review.app_id)? {
                 drop_pending(store, identity, &request.hash)?;
                 return Err(refused(
                     REFUSED_REQUEST,
-                    "approving would renew an enrollment the review didn't show",
+                    "approving would renew a certificate the review didn't show",
                 ));
             }
             if !at_shown_origin(signer, &kept) {
@@ -772,7 +794,7 @@ async fn resume_one(
             let renews = review.renews;
             let review = match &kept.consent {
                 Some(consent) => consent.apply_to(review).ok(),
-                None => (!renews || kept.renews_shown).then_some(review),
+                None => (!renews || renewal_shown(signer, &kept, review.app_id)?).then_some(review),
             };
             // An approval signed before (its consent is saved) reads as a renewal of its own
             // certificate while the signer withholds its claim (recovering, handing over) or its
@@ -1148,13 +1170,18 @@ async fn open_or_create(
         .map_err(signer_error)
 }
 
-/// Close the signer, then end the Homeserver session it signed in with, so no session is
-/// left behind. The outcome's error comes first.
+/// Note the certificates the signer lists, close it, then end the Homeserver session it signed
+/// in with, so no session is left behind. The outcome's error comes first.
 async fn close<T>(
     signer: Signer,
     home: Arc<RootHomeserver>,
+    store: &Arc<SqliteStore>,
+    identity: &str,
     outcome: Result<T, PubkyCoreError>,
 ) -> Result<T, PubkyCoreError> {
+    // Best effort: a review that names a stale certificate is refused at approval, and the
+    // approval that refuses it notes the current one.
+    let _ = note_listed(store, identity, &signer);
     let closed = signer.close().await.map_err(signer_error);
     if let Ok(home) = Arc::try_unwrap(home) {
         if let Some(session) = home.session.into_inner() {
@@ -1359,6 +1386,9 @@ struct Pending {
     /// The Dispatch the review the user confirmed showed.
     #[serde(default)]
     origin_shown: Option<String>,
+    /// The certificate the renewal the user confirmed replaces, hex.
+    #[serde(default)]
+    renews_certificate_shown: Option<String>,
 }
 
 impl Pending {
@@ -1370,6 +1400,7 @@ impl Pending {
             granted: false,
             renews_shown: false,
             origin_shown: None,
+            renews_certificate_shown: None,
         }
     }
 }
@@ -1640,6 +1671,73 @@ fn load_origin(store: &Arc<SqliteStore>, identity: &str) -> Result<Option<String
         .get(ORIGIN_NS, identity.as_bytes())
         .map_err(store_error)?
         .and_then(|value| String::from_utf8(value).ok()))
+}
+
+/// Keep the certificate the signer's newest version lists for each App ID ([`LISTED_NS`]).
+fn note_listed(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &Signer,
+) -> Result<(), PubkyCoreError> {
+    let listed: Vec<([u8; 16], [u8; 32])> = signer
+        .apps()
+        .map_err(signer_error)?
+        .into_iter()
+        .filter_map(|app| app.listed_cert.map(|cert| (app.app_id, cert)))
+        .collect();
+    put_listed(store, identity, &listed)
+}
+
+fn put_listed(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    listed: &[([u8; 16], [u8; 32])],
+) -> Result<(), PubkyCoreError> {
+    let value: Vec<u8> = listed
+        .iter()
+        .flat_map(|(app_id, cert)| app_id.iter().chain(cert).copied())
+        .collect();
+    let mut batch = WriteBatch::new();
+    batch
+        .put(LISTED_NS, identity.as_bytes().to_vec(), value)
+        .map_err(|error| validation(format!("listed certificates: {error}")))?;
+    store.commit(batch).map_err(store_error)
+}
+
+/// The certificate last noted as listed for `app_id`.
+fn noted_listed(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    app_id: &[u8; 16],
+) -> Result<Option<[u8; 32]>, PubkyCoreError> {
+    Ok(store
+        .get(LISTED_NS, identity.as_bytes())
+        .map_err(store_error)?
+        .unwrap_or_default()
+        .as_chunks::<48>()
+        .0
+        .iter()
+        .find(|entry| entry[..16] == app_id[..])
+        .and_then(|entry| entry[16..].try_into().ok()))
+}
+
+/// Whether the user confirmed renewing the certificate the signer lists for `app_id` now: one
+/// that replaced it since the review, an automatic renewal included, needs a fresh review
+/// (signer host guide 3.2).
+fn renewal_shown(
+    signer: &Signer,
+    kept: &Pending,
+    app_id: [u8; 16],
+) -> Result<bool, PubkyCoreError> {
+    let listed = signer
+        .apps()
+        .map_err(signer_error)?
+        .into_iter()
+        .find(|app| app.app_id == app_id)
+        .and_then(|app| app.listed_cert);
+    Ok(kept.renews_shown
+        && listed.is_some()
+        && listed.map(hex::encode) == kept.renews_certificate_shown)
 }
 
 /// The App IDs `client_id` was enrolled with for `identity`, 16 bytes each.
@@ -1990,6 +2088,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(review(&key)["renews"], true);
+        // It names the certificate it replaces, as last noted from the signer.
+        assert_eq!(review(&key)["renewsCertificate"], serde_json::Value::Null);
+        let cert = [7u8; 32];
+        put_listed(
+            &open_store(dir.to_str().unwrap(), &key).unwrap(),
+            &identity,
+            &[
+                ([1u8; 16], [9u8; 32]),
+                (request.app_request.body().app_id, cert),
+            ],
+        )
+        .unwrap();
+        assert_eq!(review(&key)["renewsCertificate"], hex::encode(cert));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2274,6 +2385,7 @@ mod tests {
             dispatch_origin: origin.into(),
             enrolled: false,
             renews,
+            renews_certificate: None,
         })
         .unwrap()
     }
@@ -2400,7 +2512,7 @@ mod tests {
             assert!(!at_shown_origin(&signer, &kept));
             kept.origin_shown = Some("https://dispatch.staging.pubky.app".into());
             assert!(at_shown_origin(&signer, &kept));
-            close(signer, home, Ok(())).await
+            close(signer, home, &store, &keypair.public_key().z32(), Ok(())).await
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(dir);
@@ -2454,7 +2566,7 @@ mod tests {
                     Some("https://dispatch.staging.pubky.app"),
                 )
                 .await?;
-                close(signer, home, Ok(())).await
+                close(signer, home, &store, &keypair.public_key().z32(), Ok(())).await
             }
         })
         .unwrap();
