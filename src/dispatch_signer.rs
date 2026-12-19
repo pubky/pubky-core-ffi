@@ -1558,8 +1558,8 @@ fn note_clock(
     };
     let _kept = kept_lock();
     match kept_approval(store, identity, hash)? {
-        // Decided at the first refusal it sees, and kept. Only an approval dated no later than
-        // the refused clock reads now was saved on it; one saved under a clock right then, or
+        // Decided at the first refusal it sees, and kept. Only an approval dated around or before
+        // the refused clock's reading was saved on it; one saved under a clock right then, or
         // ahead, keeps its own age, also after the slow clock passes its date.
         Some(mut kept) if kept.clock_behind_secs.is_none() => {
             // Already past its hour on that clock, it stays expired. A minute's slack: one saved
