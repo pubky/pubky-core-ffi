@@ -1562,9 +1562,11 @@ fn note_clock(
         // the refused clock reads now was saved on it; one saved under a clock right then, or
         // ahead, keeps its own age, also after the slow clock passes its date.
         Some(mut kept) if kept.clock_behind_secs.is_none() => {
-            // Already past its hour on that clock, it stays expired.
+            // Already past its hour on that clock, it stays expired. A minute's slack: one saved
+            // on that clock just after it was read counts too.
             let read = device_ms / 1000;
-            let saved_on_it = kept.saved_at <= read && read - kept.saved_at < PENDING_TTL_SECS;
+            let saved_on_it =
+                kept.saved_at <= read + 60 && read.saturating_sub(kept.saved_at) < PENDING_TTL_SECS;
             kept.clock_behind_secs = Some(match saved_on_it {
                 true => clock_behind_secs(*device_ms, *dispatch_ms),
                 false => 0,
@@ -2391,6 +2393,17 @@ mod tests {
         note_clock_all(&store, "me", &passed).unwrap();
         let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
         assert_eq!(read_right.clock_behind_secs, Some(0));
+        // One saved on the slow clock just after it was read counts as saved on it.
+        let mut just_after = Pending::confirmed("pubkyauth://after");
+        just_after.saved_at = 2_000 + 30;
+        save_pending(&store, "me", &[10u8; 32], &just_after).unwrap();
+        let read_at = SignerError::Refused(Refusal::ClockOff {
+            device_ms: 2_000 * 1000,
+            dispatch_ms: 2_000 * 1000 + 3_600_000,
+        });
+        note_clock(&store, "me", &[10u8; 32], &read_at).unwrap();
+        let read_after = kept_approval(&store, "me", &[10u8; 32]).unwrap().unwrap();
+        assert_eq!(read_after.clock_behind_secs, Some(3_600));
         // A copy read before the gap was noted doesn't write it away.
         let mut stale = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
         stale.clock_behind_secs = None;
