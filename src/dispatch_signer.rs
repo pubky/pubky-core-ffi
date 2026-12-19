@@ -840,26 +840,28 @@ async fn approve(
     let renews = review.renews;
     match signer.approve(review).await {
         Ok(approved) => Ok(approved),
-        // A renewal whose certificate a newer version replaced: the user's choice named that
-        // certificate, so it never applies again.
-        Err(error @ SignerError::Refused(Refusal::Superseded { .. })) if renews => {
-            drop_pending(store, identity, hash)?;
-            Err(review_error(error))
-        }
-        // Refusals that won't clear up by retrying: the app asks again (or can't, at all).
-        Err(
-            error @ SignerError::Refused(
-                Refusal::ApprovalChanged
-                | Refusal::NotJoined
-                | Refusal::CutOff
-                | Refusal::IdentityTooLarge { .. }
-                | Refusal::AppRequest { .. },
-            ),
-        ) => {
+        Err(error) if ends_approval(&error, renews) => {
             drop_pending(store, identity, hash)?;
             Err(review_error(error))
         }
         Err(error) => Err(signer_error(error)),
+    }
+}
+
+/// Whether a refusal from signing won't clear up by retrying: the app asks again (or can't, at
+/// all). A renewal whose certificate a newer version replaced is one: the user's choice named
+/// that certificate, so it never applies again.
+fn ends_approval(error: &SignerError, renews: bool) -> bool {
+    match error {
+        SignerError::Refused(
+            Refusal::ApprovalChanged
+            | Refusal::NotJoined
+            | Refusal::CutOff
+            | Refusal::IdentityTooLarge { .. }
+            | Refusal::AppRequest { .. },
+        ) => true,
+        SignerError::Refused(Refusal::Superseded { .. }) => renews,
+        _ => false,
     }
 }
 
@@ -2130,6 +2132,21 @@ mod tests {
             (true.into(), hex::encode(cert).into())
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_superseded_renewal_ends_and_a_superseded_first_approval_is_kept() {
+        let superseded = SignerError::Refused(Refusal::Superseded { version: 3 });
+        assert!(ends_approval(&superseded, true));
+        assert!(!ends_approval(&superseded, false));
+        assert!(ends_approval(
+            &SignerError::Refused(Refusal::ApprovalChanged),
+            false
+        ));
+        assert!(!ends_approval(
+            &SignerError::Refused(Refusal::FlowInProgress),
+            true
+        ));
     }
 
     #[test]
