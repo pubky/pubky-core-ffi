@@ -837,8 +837,15 @@ async fn approve(
     hash: &[u8; 32],
     review: AppReview,
 ) -> Result<ApprovedRequest, PubkyCoreError> {
+    let renews = review.renews;
     match signer.approve(review).await {
         Ok(approved) => Ok(approved),
+        // A renewal whose certificate a newer version replaced: the user's choice named that
+        // certificate, so it never applies again.
+        Err(error @ SignerError::Refused(Refusal::Superseded { .. })) if renews => {
+            drop_pending(store, identity, hash)?;
+            Err(review_error(error))
+        }
         // Refusals that won't clear up by retrying: the app asks again (or can't, at all).
         Err(
             error @ SignerError::Refused(
