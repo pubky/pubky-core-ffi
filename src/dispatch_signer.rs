@@ -1416,7 +1416,7 @@ fn drop_kept_for_app(
 }
 
 /// A confirmed approval kept until the app has it (signer host guide 3.2).
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Pending {
     /// When the user confirmed it, Unix seconds.
     saved_at: u64,
@@ -1478,6 +1478,15 @@ fn save_pending(
     kept: &Pending,
 ) -> Result<(), PubkyCoreError> {
     let _kept = kept_lock();
+    // A clock gap noted since `kept` was read stays: it is decided once.
+    let noted = kept_approval(store, identity, hash)?
+        .filter(|stored| stored.saved_at == kept.saved_at)
+        .and_then(|stored| stored.clock_behind_secs);
+    if kept.clock_behind_secs.is_none() && noted.is_some() {
+        let mut kept = kept.clone();
+        kept.clock_behind_secs = noted;
+        return put_pending(store, identity, hash, &kept);
+    }
     put_pending(store, identity, hash, kept)
 }
 
@@ -1553,7 +1562,9 @@ fn note_clock(
         // the refused clock reads now was saved on it; one saved under a clock right then, or
         // ahead, keeps its own age, also after the slow clock passes its date.
         Some(mut kept) if kept.clock_behind_secs.is_none() => {
-            let saved_on_it = kept.saved_at <= device_ms / 1000;
+            // Already past its hour on that clock, it stays expired.
+            let read = device_ms / 1000;
+            let saved_on_it = kept.saved_at <= read && read - kept.saved_at < PENDING_TTL_SECS;
             kept.clock_behind_secs = Some(match saved_on_it {
                 true => clock_behind_secs(*device_ms, *dispatch_ms),
                 false => 0,
@@ -2380,6 +2391,23 @@ mod tests {
         note_clock_all(&store, "me", &passed).unwrap();
         let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
         assert_eq!(read_right.clock_behind_secs, Some(0));
+        // A copy read before the gap was noted doesn't write it away.
+        let mut stale = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
+        stale.clock_behind_secs = None;
+        save_pending(&store, "me", &[8u8; 32], &stale).unwrap();
+        let read_right = kept_approval(&store, "me", &[8u8; 32]).unwrap().unwrap();
+        assert_eq!(read_right.clock_behind_secs, Some(0));
+        // One already past its hour on the slow clock stays expired.
+        let mut old = Pending::confirmed("pubkyauth://old");
+        old.saved_at = 1_000;
+        save_pending(&store, "me", &[9u8; 32], &old).unwrap();
+        let late = SignerError::Refused(Refusal::ClockOff {
+            device_ms: (1_000 + PENDING_TTL_SECS + 10) * 1000,
+            dispatch_ms: (1_000 + PENDING_TTL_SECS + 10) * 1000 + 3_600_000,
+        });
+        note_clock(&store, "me", &[9u8; 32], &late).unwrap();
+        let read_old = kept_approval(&store, "me", &[9u8; 32]).unwrap().unwrap();
+        assert_eq!(read_old.clock_behind_secs, Some(0));
         // With the clock corrected, it is minutes old, not two hours.
         assert!(read.is_live(unix_now()));
         assert!(!read.is_live(unix_now() + PENDING_TTL_SECS));
