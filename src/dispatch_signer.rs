@@ -3793,8 +3793,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn revocations_precede_even_pending_cleanup() {
+    async fn scripted_signer(
+        store: &Arc<SqliteStore>,
+        keypair: &Keypair,
+    ) -> (
+        Signer,
+        Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
+    ) {
         use pubky_dispatch_client::clock::TestClock;
         use pubky_dispatch_client::testing::{
             ScriptedDispatch, TestHomeserver, DISPATCH_ORIGIN, START_MS,
@@ -3820,10 +3825,6 @@ mod tests {
             }
         }
 
-        let dir = delivery_test_dir();
-        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
-        let keypair = Keypair::random();
-        let identity = keypair.public_key().z32();
         let key = IdentityKey::from_secret(keypair.secret());
         let clock = Arc::new(TestClock::new(START_MS));
         let dispatch = ScriptedDispatch::unenrolled(&key, [9; 32], clock.clone());
@@ -3837,10 +3838,85 @@ mod tests {
             }),
             protocols: paykit_protocols().unwrap(),
         };
-        let mut signer = Signer::create(env, keyring(&keypair).unwrap(), DISPATCH_ORIGIN)
+        let mut signer = Signer::create(env, keyring(keypair).unwrap(), DISPATCH_ORIGIN)
             .await
             .unwrap();
         signer.resume().await.unwrap();
+        (signer, dispatch)
+    }
+
+    #[tokio::test]
+    async fn resume_reaches_live_approval_before_expired_piece_cleanup() {
+        let dir = delivery_test_dir();
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, _) = scripted_signer(&store, &keypair).await;
+
+        // The store scans by request hash. Put the expired upload first.
+        let mut rows = ["one.example", "two.example"]
+            .map(|client| client_link(client, &["paykit_pay", "paykit_contacts"]));
+        rows.sort_by_key(|(_, hash)| *hash);
+        let [(old, old_hash), (live, live_hash)] = rows;
+        let request = EnrollmentRequest::parse(&old).unwrap();
+        let mut expired = Pending::confirmed(&old);
+        expired.saved_at -= PENDING_TTL_SECS;
+        // A live row with this backoff would be skipped, not retired.
+        expired.defer(Some(30));
+        let sealed = expired
+            .prepare_claim(
+                &store,
+                &identity,
+                &request,
+                &vec![3; 26 * 2048 - SEAL_OVERHEAD],
+                "caps",
+            )
+            .unwrap()
+            .unwrap();
+        let expected: Vec<_> = request.piece_channels(&sealed).collect();
+
+        // A sent grant has observable local work left, with no upload or new grant.
+        let mut sent = Pending::confirmed(&live);
+        sent.grant = GrantDelivery::Sent;
+        save_pending(&store, &identity, &live_hash, &sent).unwrap();
+        assert_eq!(pending(&store, &identity).unwrap()[0].0, old_hash);
+
+        let mut started = false;
+        {
+            let resume = with_cleanup(
+                async |uploads| {
+                    assert_eq!(expected.len(), 26);
+                    assert!(uploads == [expected]);
+                    crate::dispatch_companion::discard_with(uploads, |_| {
+                        assert!(pending(&store, &identity).unwrap().is_empty());
+                        started = true;
+                        std::future::pending()
+                    })
+                    .await;
+                },
+                async |pieces| {
+                    let completed = resume_open(&mut signer, &keypair, &store, &identity, pieces)
+                        .await
+                        .unwrap();
+                    assert_eq!(completed, 1);
+                },
+            );
+            let mut resume = std::pin::pin!(resume);
+            assert!(futures_util::poll!(&mut resume).is_pending());
+        }
+        assert!(started);
+        signer.close().await.unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn revocations_precede_even_pending_cleanup() {
+        let dir = delivery_test_dir();
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
 
         let mut apps = Vec::new();
         let mut expected = std::collections::HashSet::new();

@@ -206,7 +206,9 @@ cleanup pass across all uploads it retired, even on error. The pass
 interleaves uploads with up to six deletes in flight. It gets five
 seconds plus two seconds per batch of up to six pieces, capped at 39
 seconds in total. Stalled deletes can still occupy all six slots.
-Cleanup can leave quota in use until the relay expires the messages.
+Abandoned messages still on the relay count against the sender's quota.
+A live approval can get a 429 even if cleanup frees space later in the
+same call. The retry delay can outlast the confirmation.
 
 Stopping delivery leaves the published App ID in place. If a new app
 cannot receive its approval and never delivered its app record, it cannot
@@ -244,9 +246,10 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   `first-account-present`. Show the user why; nothing is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
-  user to correct the device clock). `dispatch_resume` finishes it within an
-  hour of its approval, counted on the device clock: one approved while the
-  clock was off may expire once it is corrected, and the user approves again.
+  user to correct the device clock). `dispatch_resume` can retry delivery
+  for one hour after confirmation, measured on the device clock. Correcting
+  the clock can cause the confirmation to expire. Once it expires, the user
+  must approve again.
 - If the signer stops while sending the grant or loses the relay's reply,
   repeating the approval returns `dispatch-pending/unconfirmed`. Check the
   requesting app before starting a new sign-in. Until expiry or revocation,
