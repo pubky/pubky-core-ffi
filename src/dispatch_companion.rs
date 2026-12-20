@@ -1,11 +1,12 @@
 //! Dispatch wire 3.10 over a size-limited inbox. See Paykit's Pubky Auth Companion Claims,
 //! "Dispatch approvals over a 2,048-byte inbox". The claim and its signature never change.
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use pubky::{HttpRelayInboxChannel, PubkyHttpClient};
+use reqwest::{Method, StatusCode};
 
 use crate::dispatch_client::relay_error;
 use crate::dispatch_signer::{seal_claim, validation, EnrollmentRequest};
@@ -14,16 +15,125 @@ use crate::{PubkyCoreError, TransportErrorKind};
 const PART: usize = 2048;
 const MAX_BYTES: usize = 1024 * 1024; // Same as Pubky's limit for one auth response.
 const PARALLEL: usize = 6;
+// The default relay charges the sender's network for each outstanding message.
+const INBOX_SLOTS: usize = 100;
 // Leave time to collect the first piece before its five-minute relay lifetime ends.
 // Acknowledgment runs while the wallet opens and can retry on the next open.
 const POST_TIMEOUT: Duration = Duration::from_secs(60);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn timed_out(_: tokio::time::error::Elapsed) -> PubkyCoreError {
+fn timed_out() -> PubkyCoreError {
     PubkyCoreError::Transport {
         details: "Dispatch approval relay".into(),
         kind: TransportErrorKind::Timeout,
     }
+}
+
+// A monotonic timer can pause while a device sleeps. Check wall time too,
+// including after persisting the attempt and before polling the SDK.
+pub(super) struct DeliveryWindow {
+    start: Instant,
+    wall: SystemTime,
+}
+
+impl DeliveryWindow {
+    pub(super) fn start() -> Self {
+        Self {
+            start: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn suspended() -> Self {
+        Self {
+            wall: SystemTime::now() - POST_TIMEOUT,
+            ..Self::start()
+        }
+    }
+
+    pub(super) fn remaining(&self) -> Result<Duration, PubkyCoreError> {
+        let wall = self.wall.elapsed().map_err(|_| timed_out())?;
+        POST_TIMEOUT
+            .checked_sub(self.start.elapsed().max(wall))
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(timed_out)
+    }
+}
+
+pub(super) fn check_capacity(size: usize) -> Result<(), PubkyCoreError> {
+    if size > MAX_BYTES {
+        return Err(validation("Dispatch approval exceeds the auth inbox limit"));
+    }
+    let slots = if size <= PART {
+        2
+    } else {
+        size.div_ceil(PART) + 2
+    };
+    if slots > INBOX_SLOTS {
+        return Err(PubkyCoreError::State {
+            details: format!("Dispatch approval needs {slots} relay slots including the index and grant, limit {INBOX_SLOTS}"),
+        });
+    }
+    Ok(())
+}
+
+// The SDK's generic poll buffers up to 1 MiB per message. Bound each GET
+// instead, even with no Content-Length, and keep channel URLs out of errors.
+async fn read_message(
+    client: &PubkyHttpClient,
+    channel: &HttpRelayInboxChannel,
+    piece_size: Option<usize>,
+) -> Result<Option<Vec<u8>>, PubkyCoreError> {
+    let request = client
+        .request_async(Method::GET, channel.to_url())
+        .await
+        .map_err(relay_error)?;
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => return Ok(None),
+        Err(error) => return Err(relay_error(error.into())),
+    };
+    match response.status() {
+        StatusCode::REQUEST_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE => return Ok(None),
+        StatusCode::OK => {}
+        status => {
+            return Err(PubkyCoreError::Server {
+                status: status.as_u16(),
+                details: "Dispatch approval relay".into(),
+                retry_after_secs: response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|header| header.to_str().ok()?.parse().ok()),
+            })
+        }
+    }
+    let limit = piece_size.unwrap_or(PART);
+    let oversized = || PubkyCoreError::Oversized {
+        limit: limit as u64,
+        details: "Dispatch inbox message".into(),
+    };
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(oversized());
+    }
+    let mut body = Vec::with_capacity(limit);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| relay_error(error.into()))?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if piece_size.is_some_and(|expected| body.len() != expected) {
+        return Err(validation("wrong Dispatch approval part length"));
+    }
+    Ok(Some(body))
 }
 
 struct Index {
@@ -90,20 +200,24 @@ impl Index {
 }
 
 impl EnrollmentRequest {
-    pub(super) async fn post_claim(
+    pub(super) async fn post_sealed(
         &self,
         client: &PubkyHttpClient,
-        claim: &[u8],
-    ) -> Result<(), PubkyCoreError> {
-        tokio::time::timeout(POST_TIMEOUT, self.upload(client, claim))
+        sealed: &[u8],
+    ) -> Result<DeliveryWindow, PubkyCoreError> {
+        check_capacity(sealed.len())?;
+        let window = DeliveryWindow::start();
+        tokio::time::timeout(POST_TIMEOUT, self.upload(client, sealed))
             .await
-            .map_err(timed_out)?
+            .map_err(|_| timed_out())??;
+        window.remaining()?;
+        Ok(window)
     }
 
-    async fn upload(&self, client: &PubkyHttpClient, claim: &[u8]) -> Result<(), PubkyCoreError> {
-        let sealed = seal_claim(claim, &self.auth.secret)?;
+    async fn upload(&self, client: &PubkyHttpClient, sealed: &[u8]) -> Result<(), PubkyCoreError> {
+        let encrypted_index;
         let body = if sealed.len() > PART {
-            let index = Index::new(&sealed)?;
+            let index = Index::new(sealed)?;
             for (batch, group) in sealed.chunks(PARALLEL * PART).enumerate() {
                 let index = &index;
                 futures_util::future::try_join_all(group.chunks(PART).enumerate().map(
@@ -117,12 +231,13 @@ impl EnrollmentRequest {
                 ))
                 .await?;
             }
-            seal_claim(&index.encode(), &self.auth.secret)?
+            encrypted_index = seal_claim(&index.encode(), &self.auth.secret)?;
+            &encrypted_index
         } else {
             sealed
         };
         self.claim_channel()?
-            .produce(client, &body)
+            .produce(client, body)
             .await
             .map_err(relay_error)
     }
@@ -132,46 +247,34 @@ impl EnrollmentRequest {
             .map_err(|_| validation("invalid encrypted Dispatch approval"))
     }
 
-    fn open_inbox(&self, body: &[u8]) -> Result<Vec<u8>, PubkyCoreError> {
-        if body.len() > PART {
-            return Err(validation("oversized Dispatch inbox message"));
-        }
-        self.open_body(body)
-    }
-
     pub(super) async fn read_claim(
         &self,
         client: &PubkyHttpClient,
     ) -> Result<Option<Vec<u8>>, PubkyCoreError> {
-        let Some(body) = self
-            .claim_channel()?
-            .poll(client, None)
-            .await
-            .map_err(relay_error)?
-        else {
+        let Some(body) = read_message(client, &self.claim_channel()?, None).await? else {
             return Ok(None);
         };
-        let message = self.open_inbox(&body)?;
+        let message = self.open_body(&body)?;
         // A signed claim always includes a 64-byte signature. The encrypted index
         // opens to exactly 42 bytes, so a single claim needs no framing change.
         if message.len() >= 64 {
             return Ok(Some(message));
         }
         let index = Index::decode(&message)?;
-        let mut sealed = Vec::with_capacity(index.size);
+        let mut sealed = vec![0; index.size];
         let index = &index;
         let mut reads = stream::iter(0..index.count())
             .map(|i| async move {
+                let offset = i * PART;
+                let expected = PART.min(index.size - offset);
                 let channel = index.channel(self, i)?;
-                channel.poll(client, None).await.map_err(relay_error)
+                let piece = read_message(client, &channel, Some(expected)).await?;
+                Ok::<_, PubkyCoreError>((offset, piece))
             })
-            .buffered(PARALLEL);
-        while let Some(piece) = reads.try_next().await? {
+            .buffer_unordered(PARALLEL);
+        while let Some((offset, piece)) = reads.try_next().await? {
             let Some(piece) = piece else { return Ok(None) };
-            if piece.len() != PART.min(index.size - sealed.len()) {
-                return Err(validation("wrong Dispatch approval part length"));
-            }
-            sealed.extend(piece);
+            sealed[offset..offset + piece.len()].copy_from_slice(&piece);
         }
         if blake3::hash(&sealed).as_bytes() != &index.digest {
             return Err(validation("mismatched Dispatch approval parts"));
@@ -180,28 +283,27 @@ impl EnrollmentRequest {
     }
 
     pub(super) async fn ack_claim(&self, client: &PubkyHttpClient) -> Result<(), PubkyCoreError> {
-        tokio::time::timeout(ACK_TIMEOUT, self.ack_messages(client))
-            .await
-            .map_err(timed_out)?
-    }
-
-    async fn ack_messages(&self, client: &PubkyHttpClient) -> Result<(), PubkyCoreError> {
         let channel = self.claim_channel()?;
-        // The app may have restarted since it saved the verified approval. Recover
-        // the channel list from the index and keep it available until all DELETEs succeed.
-        if channel.check_ack(client).await.map_err(relay_error)? != Some(false) {
-            return Ok(());
-        }
-        let body = channel
-            .poll(client, None)
-            .await
-            .map_err(relay_error)?
-            .ok_or_else(|| validation("Dispatch acknowledgment timed out"))?;
-        let message = self.open_inbox(&body)?;
+        // Keep the initial check short even when the relay is unavailable.
+        let root = tokio::time::timeout(ACK_TIMEOUT, async {
+            if channel.check_ack(client).await.map_err(relay_error)? != Some(false) {
+                return Ok(None);
+            }
+            let body = read_message(client, &channel, None)
+                .await?
+                .ok_or_else(timed_out)?;
+            self.open_body(&body).map(Some)
+        })
+        .await
+        .map_err(|_| timed_out())??;
+        let Some(message) = root else { return Ok(()) };
         if message.len() < 64 {
             let index = Index::decode(&message)?;
+            // Repeated deletes are safe. Budget for every batch even when the
+            // app restarted and has no record of which deletes succeeded.
+            let batches = index.count().div_ceil(PARALLEL);
             let index = &index;
-            stream::iter(0..index.count())
+            let deletes = stream::iter(0..index.count())
                 .map(|i| async move {
                     index
                         .channel(self, i)?
@@ -211,16 +313,38 @@ impl EnrollmentRequest {
                         .map_err(relay_error)
                 })
                 .buffer_unordered(PARALLEL)
-                .try_collect::<()>()
-                .await?;
+                .try_collect::<()>();
+            tokio::time::timeout(ACK_TIMEOUT + Duration::from_secs(batches as u64), deletes)
+                .await
+                .map_err(|_| timed_out())??;
         }
-        channel.ack(client).await.map(|_| ()).map_err(relay_error)
+        tokio::time::timeout(ACK_TIMEOUT, channel.ack(client))
+            .await
+            .map_err(|_| timed_out())?
+            .map(|_| ())
+            .map_err(relay_error)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_inbox_capacity_includes_index_and_grant() {
+        check_capacity(PART).unwrap();
+        check_capacity(98 * PART).unwrap();
+        for size in [98 * PART + 1, 100 * PART, MAX_BYTES] {
+            assert!(matches!(
+                check_capacity(size),
+                Err(PubkyCoreError::State { .. })
+            ));
+        }
+        assert!(matches!(
+            check_capacity(MAX_BYTES + 1),
+            Err(PubkyCoreError::Validation { .. })
+        ));
+    }
 
     #[test]
     fn validates_the_index_before_fetching_parts() {

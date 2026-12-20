@@ -4,7 +4,31 @@ use pubky::Keypair;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{app_record_path, AppRequest, AppRequestBody, AuthRequest};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    let timeout = Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
+    listener.set_nonblocking(true).unwrap();
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(timeout)).unwrap();
+                socket.set_write_timeout(Some(timeout)).unwrap();
+                return socket;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "waiting for inbox request"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("inbox accept: {error}"),
+        }
+    }
+}
 
 const SECRET: [u8; 32] = [5; 32];
 
@@ -54,6 +78,10 @@ fn refuses_a_changed_or_ambiguous_grant() {
     let (original, signed) = grant("https://relay.example/inbox/");
     for invalid in [
         original.replace("signin_grant", "signup_grant"),
+        original.replace("/inbox/", "/link"),
+        original.replace("/inbox/", "/prefix/link/"),
+        original.replace("/inbox/", "/"),
+        original.replace("/inbox/", "/inbox/other"),
         original.replace("secret=", "epk="),
         original.replace("wallet.example", "another.example"),
         format!("{original}&%63id=another.example"),
@@ -99,7 +127,7 @@ fn reads_retry_without_deleting_until_acknowledged() {
             ("DELETE", "", 200, b""),
             ("GET", "/ack", 404, b""),
         ] {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept(&listener);
             let mut lines = BufReader::new(&stream).lines();
             assert_eq!(
                 lines.next().unwrap().unwrap(),
@@ -117,6 +145,8 @@ fn reads_retry_without_deleting_until_acknowledged() {
     });
     let read = || dispatch_await_approval(link.clone(), 5);
     assert!(dispatch_await_approval(link.clone(), 0).is_err());
+    assert!(read().unwrap().is_none());
+    assert!(read().unwrap().is_none());
     assert!(read().is_err());
     assert!(read().is_err());
     assert_eq!(read().unwrap().unwrap(), claim);
@@ -142,7 +172,7 @@ fn a_large_claim_posts_the_index_last_and_reads_without_acknowledging() {
         let mut posts = HashMap::<String, Vec<u8>>::new();
         // Two pieces, then the index. Read twice. Substitute a different piece on the retry.
         for step in 0..9 {
-            let (mut socket, _) = listener.accept().unwrap();
+            let mut socket = accept(&listener);
             let mut input = BufReader::new(&socket);
             let mut line = String::new();
             input.read_line(&mut line).unwrap();
@@ -184,8 +214,9 @@ fn a_large_claim_posts_the_index_last_and_reads_without_acknowledging() {
         }
     });
     let claim = vec![1; 3267 - 40];
+    let sealed = crate::dispatch_signer::seal_claim(&claim, &SECRET).unwrap();
     TOKIO_RUNTIME
-        .block_on(request.post_claim(&get_pubky_http_client(), &claim))
+        .block_on(request.post_sealed(&get_pubky_http_client(), &sealed))
         .unwrap();
     assert_eq!(
         dispatch_await_approval(link.clone(), 5).unwrap(),
@@ -195,6 +226,58 @@ fn a_large_claim_posts_the_index_last_and_reads_without_acknowledging() {
     assert!(error
         .to_string()
         .contains("mismatched Dispatch approval parts"));
+    server.join().unwrap();
+}
+
+#[test]
+fn test_inbox_limits_each_response_before_the_stream_ends() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (url, signed) = grant(&format!("http://{}/inbox/", listener.local_addr().unwrap()));
+    let link = dispatch_auth_url(url, signed, None).unwrap();
+    let mut index = b"PKA1".to_vec();
+    index.extend_from_slice(&2049u32.to_be_bytes());
+    index.extend_from_slice(&2u16.to_be_bytes());
+    index.extend_from_slice(&[1; 32]);
+    let body = pubky_common::crypto::encrypt(&index, &SECRET);
+    let server = std::thread::spawn(move || {
+        let receive = || {
+            let stream = accept(&listener);
+            let mut lines = BufReader::new(&stream).lines();
+            assert!(lines.next().unwrap().unwrap().starts_with("GET "));
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            stream
+        };
+        let mut oversized = receive();
+        oversized
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2049\r\n\r\n")
+            .unwrap();
+        let mut root = receive();
+        write!(
+            root,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        root.write_all(&body).unwrap();
+        // Both responses stay open. Only the one-byte tail exceeds its limit.
+        let mut parts = [receive(), receive()];
+        for part in &mut parts {
+            part.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n")
+                .unwrap();
+        }
+        let mut byte = [0];
+        for part in &mut parts {
+            match std::io::Read::read(part, &mut byte) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected cancellation of part read, got {other:?}"),
+            }
+        }
+    });
+    for expected in [2048, 1] {
+        assert!(matches!(dispatch_await_approval(link.clone(), 3),
+            Err(PubkyCoreError::Oversized { limit, .. }) if limit == expected));
+    }
     server.join().unwrap();
 }
 
