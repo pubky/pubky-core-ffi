@@ -153,6 +153,10 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   user to correct the device clock). `dispatch_resume` finishes it within an
   hour of its approval, counted on the device clock: one approved while the
   clock was off may expire once it is corrected, and the user approves again.
+- If the signer stops while sending the grant or loses the relay's reply,
+  repeating the approval returns `dispatch-pending/unconfirmed`. Check the
+  requesting app before starting a new sign-in. Until expiry or revocation,
+  `dispatch_resume` skips this approval without counting it as delivered.
 - `first-enrollment-held` and `first-account-present` don't clear up on this
   device yet: tell the user instead of offering the approval again.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke

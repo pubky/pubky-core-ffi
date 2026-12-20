@@ -11,8 +11,8 @@
 //! the identity's public key.
 //! [`dispatch_approve_request`] enrolls the identity if needed, signs the approval, posts its
 //! companion claim to the relay, and only then grants exactly the approved capabilities.
-//! [`dispatch_resume`] finishes an approval a crash or a network failure interrupted, and
-//! runs the signer's periodic work.
+//! [`dispatch_resume`] retries interrupted approvals and runs the signer's periodic work.
+//! It never issues another grant if the relay may have received the first one.
 //! [`dispatch_app_enrolled`] and [`dispatch_revoke_app`] find and revoke the enrollment an
 //! approval gave an app, when the user revokes its access.
 //!
@@ -118,6 +118,8 @@ pub const REFUSED_FIRST_ACCOUNT_PRESENT: &str = "first-account-present";
 pub const PENDING_RETRY: &str = "retry";
 /// The approval is kept, but the device clock disagrees with the Dispatch: correct the clock.
 pub const PENDING_CLOCK: &str = "clock";
+/// The relay may have the grant. Check the requesting app before starting a new sign-in.
+pub const PENDING_UNCONFIRMED: &str = "unconfirmed";
 /// The client ID of the root session the signer writes its Homeserver files with.
 const SIGNER_CLIENT_ID: &str = "pubky.ring.dispatch-signer";
 
@@ -583,6 +585,9 @@ async fn approve_open(
             "the kept approval finished or was dropped meanwhile: ask the app again if it has no access",
         ));
     };
+    if earlier.grant == GrantDelivery::Unconfirmed {
+        return Err(unconfirmed_grant());
+    }
     save_origin(store, identity, signer, request.origin.as_deref()).map_err(pending_error)?;
     // A retry goes on from a kept approval only once it was signed or granted; before that the
     // user, here again, confirms it afresh.
@@ -590,12 +595,13 @@ async fn approve_open(
     kept.renews_shown = earlier.renews_shown;
     kept.renews_certificate_shown = earlier.renews_certificate_shown.clone();
     kept.origin_shown = earlier.origin_shown.clone();
-    let earlier = Some(earlier).filter(|earlier| earlier.consent.is_some() || earlier.granted);
+    let earlier = Some(earlier)
+        .filter(|earlier| earlier.consent.is_some() || earlier.grant == GrantDelivery::Sent);
     // Kept by the signed request: a grant that went out went to the link it was approved
     // through. Another link with the same request gets nothing, and must not read as delivered.
     if earlier
         .as_ref()
-        .is_some_and(|earlier| earlier.granted && earlier.url != request.url)
+        .is_some_and(|earlier| earlier.grant == GrantDelivery::Sent && earlier.url != request.url)
     {
         return Err(refused(
             REFUSED_REQUEST,
@@ -738,7 +744,10 @@ async fn resume_open(
             _ => {
                 // An expired approval whose grant went out leaves only the signer's record of
                 // delivery: clear it, so the signer doesn't hold the claim.
-                if kept.as_ref().is_some_and(|kept| kept.granted) {
+                if kept
+                    .as_ref()
+                    .is_some_and(|kept| kept.grant == GrantDelivery::Sent)
+                {
                     if let Ok(Some(approved)) = signer.approved(&hash) {
                         let _ = signer.claim_delivered(&approved.request).await;
                     }
@@ -747,7 +756,7 @@ async fn resume_open(
                 // One that never went out may have recorded its App ID before signing.
                 if let Some(Ok(request)) = kept
                     .as_ref()
-                    .filter(|kept| !kept.granted)
+                    .filter(|kept| kept.grant == GrantDelivery::Unsent)
                     .map(|kept| EnrollmentRequest::parse(&kept.url))
                 {
                     forget_unlisted(signer, store, identity, &request)?;
@@ -778,8 +787,7 @@ async fn resume_open(
     }
 }
 
-/// Finish one kept approval. `Ok(false)` when it was dropped: the review refused, or the
-/// user's choice no longer matches it.
+/// Finish one kept approval. `Ok(false)` when it was dropped or delivery is uncertain.
 async fn resume_one(
     signer: &mut Signer,
     keypair: &Keypair,
@@ -788,8 +796,12 @@ async fn resume_one(
     request: &EnrollmentRequest,
     kept: Pending,
 ) -> Result<bool, PubkyCoreError> {
+    if kept.grant == GrantDelivery::Unconfirmed {
+        // Leave it for expiry or revocation. It must not count as delivered.
+        return Ok(false);
+    }
     let approved = signer.approved(&request.hash).map_err(signer_error)?;
-    if kept.granted {
+    if kept.grant == GrantDelivery::Sent {
         // The app has its grant: only the signer's record of delivery is left. Granting again
         // would issue a second grant.
         if let Some(approved) = approved {
@@ -899,8 +911,7 @@ fn ends_approval(error: &SignerError, renews: bool) -> bool {
 }
 
 /// Post the claim to the relay, then grant the approved capabilities, then tell the signer
-/// (signer host guide 3.2: claim first, exactly `caps`, `claim_delivered` last). The kept
-/// approval is marked granted once the grant went out, so a grant that failed is sent again.
+/// (signer host guide 3.2: claim first, exactly `caps`, `claim_delivered` last).
 async fn deliver(
     signer: &mut Signer,
     keypair: &Keypair,
@@ -908,7 +919,7 @@ async fn deliver(
     identity: &str,
     request: &EnrollmentRequest,
     approved: ApprovedRequest,
-    mut kept: Pending,
+    kept: Pending,
 ) -> Result<(), PubkyCoreError> {
     // Before anything leaves: an enrollment the app may hold is one revoking it must find,
     // and nothing goes out for an app the user is revoking.
@@ -927,24 +938,62 @@ async fn deliver(
         .map_err(|error| pending_error(PubkyCoreError::from(error)))?;
     let caps = Capabilities::try_from(approved.caps.as_str())
         .map_err(|error| validation(format!("approved capabilities: {error}")))?;
-    stop_if_revoking(store, identity, request).map_err(pending_error)?;
-    get_pubky_client()
-        .signer(keypair.clone())
-        .approve_auth_with_capabilities(&request.url, &caps)
-        .await
-        .map_err(|error| pending_error(PubkyCoreError::from(error)))?;
-    // Marked once the grant went out and before the signer clears its claim: from here a
-    // restart only clears that claim. A grant lost between the two goes out again, as a second
-    // message on the app's relay channel.
-    kept.granted = true;
-    // The link the grant went to: only it reads as delivered from now on.
-    kept.url = request.url.clone();
-    save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
+    let auth = get_pubky_client().signer(keypair.clone());
+    send_grant(
+        store,
+        identity,
+        request,
+        kept,
+        auth.approve_auth_with_capabilities(&request.url, &caps),
+    )
+    .await?;
     signer
         .claim_delivered(&approved.request)
         .await
         .map_err(signer_error)?;
     drop_pending(store, identity, &request.hash).map_err(pending_error)
+}
+
+/// Each SDK call creates a fresh grant. Record the attempt before polling it so a crash
+/// or a lost response cannot turn a retry into a second grant.
+async fn send_grant(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+    mut kept: Pending,
+    send: impl std::future::Future<Output = Result<(), SdkError>>,
+) -> Result<(), PubkyCoreError> {
+    kept.url.clone_from(&request.url);
+    kept.grant = GrantDelivery::Unconfirmed;
+    {
+        // A revocation must not slip between checking the app and recording the attempt.
+        let _kept = kept_lock();
+        stop_revoked(store, identity, request).map_err(pending_error)?;
+        put_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
+    }
+    match send.await {
+        Ok(()) => kept.grant = GrantDelivery::Sent,
+        // Link and capability validation happen before the SDK posts to the relay.
+        Err(
+            error @ (SdkError::Authentication(pubky::errors::AuthError::Validation(_))
+            | SdkError::Parse(_)
+            | SdkError::Request(RequestError::Validation { .. })),
+        ) => {
+            kept.grant = GrantDelivery::Unsent;
+            save_pending(store, identity, &request.hash, &kept).map_err(|_| unconfirmed_grant())?;
+            return Err(pending_error(PubkyCoreError::from(error)));
+        }
+        Err(_) => return Err(unconfirmed_grant()),
+    }
+    save_pending(store, identity, &request.hash, &kept).map_err(|_| unconfirmed_grant())
+}
+
+fn unconfirmed_grant() -> PubkyCoreError {
+    PubkyCoreError::State {
+        details: format!(
+            "dispatch-pending/{PENDING_UNCONFIRMED}: check the requesting app before signing in again"
+        ),
+    }
 }
 
 /// An enrollment request read from a Pubky Auth URL and checked against it (wire 3.9 steps 1-3).
@@ -1465,6 +1514,14 @@ fn drop_kept_for_app(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum GrantDelivery {
+    Unsent,
+    /// The SDK may have posted the grant, but we have no confirmation.
+    Unconfirmed,
+    Sent,
+}
+
 /// A confirmed approval kept until the app has it (signer host guide 3.2).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Pending {
@@ -1475,8 +1532,7 @@ struct Pending {
     /// The review the user confirmed, once the signer made it; applied before signing on
     /// resume, so a changed review or a renewal nobody confirmed is refused.
     consent: Option<ApprovalConsent>,
-    /// The grant was issued: only the signer's record of delivery is left.
-    granted: bool,
+    grant: GrantDelivery,
     /// The review the user confirmed showed a renewal of this App ID.
     #[serde(default)]
     renews_shown: bool,
@@ -1494,7 +1550,7 @@ impl Pending {
             saved_at: unix_now(),
             url: url.to_owned(),
             consent: None,
-            granted: false,
+            grant: GrantDelivery::Unsent,
             renews_shown: false,
             origin_shown: None,
             renews_certificate_shown: None,
@@ -1529,8 +1585,7 @@ fn save_pending(
 /// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
 /// consent goes on from where it stopped, within its hour: confirming it again doesn't extend
 /// that, so neither an old relay nor a consent that no longer applies is retried longer. Past
-/// its hour, what the user confirms now replaces it. A granted one is always kept: granting
-/// again would issue a second grant.
+/// its hour, what the user confirms now replaces it. Keep any grant that may have gone out.
 fn keep_confirmed(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -1539,7 +1594,7 @@ fn keep_confirmed(
 ) -> Result<(), PubkyCoreError> {
     match kept_approval(store, identity, hash)? {
         Some(earlier)
-            if earlier.granted
+            if earlier.grant != GrantDelivery::Unsent
                 || (earlier.consent.is_some() && earlier.is_live(confirmed.saved_at)) =>
         {
             Ok(())
@@ -2254,7 +2309,7 @@ mod tests {
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let hash = [3u8; 32];
         let mut kept = Pending::confirmed("pubkyauth://kept");
-        kept.granted = true;
+        kept.grant = GrantDelivery::Sent;
         kept.renews_shown = true;
         kept.origin_shown = Some("https://dispatch.staging.pubky.app".into());
         kept.renews_certificate_shown = Some(hex::encode([5u8; 32]));
@@ -2264,8 +2319,8 @@ mod tests {
         let (read_hash, read) = &read[0];
         let read = read.as_ref().unwrap();
         assert_eq!(
-            (*read_hash, read.url.as_str(), read.granted),
-            (hash, "pubkyauth://kept", true)
+            (*read_hash, read.url.as_str(), read.grant),
+            (hash, "pubkyauth://kept", GrantDelivery::Sent)
         );
         assert!(read.consent.is_none());
         assert!(read.renews_shown);
@@ -3006,6 +3061,95 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_grant_is_neither_reissued_nor_counted_on_restart() {
+        use futures_util::FutureExt;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-grant-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        run(async move {
+            let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let request = EnrollmentRequest::parse(&link)?;
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let key = "cd".repeat(32);
+            let store = open_store(&path, &key)?;
+            let kept = Pending::confirmed(&link);
+            // Stop after sending but before the SDK returns.
+            let sent = async {
+                let saved = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+                assert_eq!(saved.grant, GrantDelivery::Unconfirmed);
+                std::future::pending().await
+            };
+            assert!(send_grant(&store, &identity, &request, kept, sent)
+                .now_or_never()
+                .is_none());
+            drop(store);
+
+            let store = open_store(&path, &key)?;
+            let home = Arc::new(RootHomeserver::new(keypair.clone()));
+            let mut signer =
+                open_or_create(&store, &keypair, &home, request.origin.as_deref()).await?;
+            let kept = kept_approval(&store, &identity, &hash)?.unwrap();
+            assert!(!resume_one(&mut signer, &keypair, &store, &identity, &request, kept).await?);
+            for url in [
+                link.clone(),
+                link.replace("httprelay.pubky.app", "relay.example.com"),
+            ] {
+                let retry = EnrollmentRequest::parse(&url)?;
+                keep_confirmed(&store, &identity, &hash, Pending::confirmed(&url))?;
+                let error = approve_open(&mut signer, &keypair, &store, &identity, &retry)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("dispatch-pending/unconfirmed: "));
+            }
+            let kept = kept_approval(&store, &identity, &hash)?.unwrap();
+            assert!(kept.grant == GrantDelivery::Unconfirmed && kept.url == link);
+            close(signer, home, &store, &identity, Ok(())).await
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn only_a_failure_before_the_grant_post_can_retry() {
+        use pubky::errors::AuthError;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-send-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let saved = || kept_approval(&store, "me", &hash).unwrap().unwrap();
+        let invalid = async { Err(AuthError::Validation("bad link".into()).into()) };
+        send_grant(&store, "me", &request, Pending::confirmed(&link), invalid)
+            .await
+            .unwrap_err();
+        assert_eq!(saved().grant, GrantDelivery::Unsent);
+        send_grant(&store, "me", &request, saved(), async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(saved().grant, GrantDelivery::Sent);
+
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let timeout = async {
+            Err(RequestError::Server {
+                status: reqwest::StatusCode::GATEWAY_TIMEOUT,
+                message: "no reply".into(),
+                retry_after: None,
+            }
+            .into())
+        };
+        let error = send_grant(&store, "me", &request, Pending::confirmed(&link), timeout)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("dispatch-pending/unconfirmed: "));
+        let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
+        assert_eq!(kept.grant, GrantDelivery::Unconfirmed);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_request_granted_through_one_link_is_refused_through_another() {
         let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
         let other = link.replace("httprelay.pubky.app", "relay.example.com");
@@ -3029,7 +3173,7 @@ mod tests {
         // Granted through the first link, its claim not cleared yet.
         let request = EnrollmentRequest::parse(&link).unwrap();
         let mut granted = Pending::confirmed(&link);
-        granted.granted = true;
+        granted.grant = GrantDelivery::Sent;
         granted.origin_shown = Some(origin.into());
         save_pending(
             &open_store(&path, &key).unwrap(),
@@ -3053,7 +3197,7 @@ mod tests {
         let kept = kept_approval(&store, &identity, &request.hash)
             .unwrap()
             .unwrap();
-        assert!(kept.granted && kept.url == link);
+        assert!(kept.grant == GrantDelivery::Sent && kept.url == link);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3314,7 +3458,7 @@ mod tests {
         }
         // A granted one is left as it is.
         let mut granted = consented();
-        granted.granted = true;
+        granted.grant = GrantDelivery::Sent;
         granted.saved_at = 10_000;
         let granted_url = granted.url.clone();
         save_pending(&store, "me", &[2u8; 32], &granted).unwrap();
