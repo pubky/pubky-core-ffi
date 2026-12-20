@@ -199,10 +199,14 @@ its saved body across all attempts. It leaves the original channel alone
 because the relay has no conditional delete. It also leaves all messages
 alone if a grant may have gone out. Leftover messages expire.
 
-Resume attempts every queued revocation before cleaning up the pieces
-in one pass. Each pass gets five seconds plus two seconds per batch of
-up to six pieces, capped at 39 seconds. Separate revocation calls,
-expirations and replacements each have their own cleanup pass.
+Resume tries queued revocations first and retires expired approvals
+locally. It finishes the live work and releases the signer before waiting
+on relay cleanup. Each resume, approval or revocation call shares one
+cleanup pass across all uploads it retired, even on error. The pass
+interleaves uploads with up to six deletes in flight. It gets five
+seconds plus two seconds per batch of up to six pieces, capped at 39
+seconds in total. Stalled deletes can still occupy all six slots.
+Cleanup can leave quota in use until the relay expires the messages.
 
 Stopping delivery leaves the published App ID in place. If a new app
 cannot receive its approval and never delivered its app record, it cannot

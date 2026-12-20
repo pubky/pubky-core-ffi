@@ -29,29 +29,44 @@ fn piece_ack_timeout(count: usize) -> Duration {
     ACK_TIMEOUT + Duration::from_secs(2 * count.div_ceil(PARALLEL) as u64)
 }
 
-// A whole revocation queue shares one pass, capped at one relay's quota.
+// All abandoned uploads from one call share a pass capped at one relay's quota.
 // Even if the queue is longer, keep trying pieces while time remains.
 fn discard_budget(count: usize) -> Duration {
     piece_ack_timeout(count.min(INBOX_SLOTS))
 }
 
-pub(super) async fn discard_pieces(channels: Vec<HttpRelayInboxChannel>) {
-    if channels.is_empty() {
+// Keep uploads separate so a long first upload cannot take all six slots.
+pub(super) type Abandoned = Vec<Vec<HttpRelayInboxChannel>>;
+
+pub(super) async fn discard_pieces(uploads: Abandoned) {
+    if uploads.iter().all(Vec::is_empty) {
         return;
     }
     let client = crate::get_pubky_http_client();
     let client = &client;
-    discard_with(channels, |channel| async move {
+    discard_with(uploads, |channel| async move {
         let _ = channel.ack(client).await;
     })
     .await;
 }
 
 pub(super) async fn discard_with<F: Future<Output = ()>>(
-    channels: Vec<HttpRelayInboxChannel>,
+    uploads: Abandoned,
     delete: impl FnMut(HttpRelayInboxChannel) -> F,
 ) {
-    let budget = discard_budget(channels.len());
+    let budget = discard_budget(uploads.iter().map(Vec::len).sum());
+    let mut uploads: std::collections::VecDeque<_> =
+        uploads.into_iter().map(Vec::into_iter).collect();
+    // Keep each upload in posting order. Only the first batch may have been sent.
+    let channels = std::iter::from_fn(move || loop {
+        let mut upload = uploads.pop_front()?;
+        if let Some(piece) = upload.next() {
+            if !upload.as_slice().is_empty() {
+                uploads.push_back(upload);
+            }
+            return Some(piece);
+        }
+    });
     let deletes = stream::iter(channels).for_each_concurrent(PARALLEL, delete);
     let _ = tokio::time::timeout(budget, deletes).await;
 }
@@ -456,8 +471,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stalled_upload_leaves_room_for_the_next_one() {
+        let upload = |host: &str, count: usize| {
+            let url = url::Url::parse(&format!("https://{host}/inbox/")).unwrap();
+            (0..count)
+                .map(|n| HttpRelayInboxChannel::new(url.clone(), n.to_string()).unwrap())
+                .collect()
+        };
+        let started = std::cell::RefCell::new(Vec::new());
+        let deletes = discard_with(
+            vec![upload("slow.test", 26), upload("other.test", 2)],
+            |piece| {
+                let url = piece.to_url();
+                let slow = url.host_str() == Some("slow.test");
+                let index = url
+                    .path()
+                    .strip_prefix("/inbox/")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                started.borrow_mut().push((slow, index));
+                async move {
+                    if slow {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            },
+        );
+        let mut deletes = std::pin::pin!(deletes);
+        assert!(futures_util::poll!(&mut deletes).is_pending());
+        // The responsive upload finishes both deletes while the first six
+        // pieces of the stalled upload fill the slots. Piece 6 must wait.
+        assert_eq!(
+            *started.borrow(),
+            [
+                (true, 0),
+                (false, 0),
+                (true, 1),
+                (false, 1),
+                (true, 2),
+                (true, 3),
+                (true, 4),
+                (true, 5),
+            ]
+        );
+    }
+
     #[test]
     fn abandoned_pieces_share_one_bounded_budget() {
+        assert_eq!(discard_budget(26), Duration::from_secs(15));
         assert_eq!(discard_budget(87), Duration::from_secs(35));
         assert_eq!(discard_budget(98), Duration::from_secs(39));
         assert_eq!(discard_budget(usize::MAX), discard_budget(INBOX_SLOTS));
