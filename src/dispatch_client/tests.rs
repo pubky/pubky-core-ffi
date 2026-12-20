@@ -215,9 +215,11 @@ fn a_large_claim_posts_the_index_last_and_reads_without_acknowledging() {
     });
     let claim = vec![1; 3267 - 40];
     let sealed = crate::dispatch_signer::seal_claim(&claim, &SECRET).unwrap();
+    let mut attempted = 0;
     TOKIO_RUNTIME
-        .block_on(request.post_sealed(&get_pubky_http_client(), &sealed))
+        .block_on(request.post_sealed(&get_pubky_http_client(), &sealed, &mut attempted))
         .unwrap();
+    assert_eq!(attempted, 2);
     assert_eq!(
         dispatch_await_approval(link.clone(), 5).unwrap(),
         Some(claim)
@@ -226,6 +228,44 @@ fn a_large_claim_posts_the_index_last_and_reads_without_acknowledging() {
     assert!(error
         .to_string()
         .contains("mismatched Dispatch approval parts"));
+    server.join().unwrap();
+}
+
+#[test]
+fn inbox_read_limits_and_retry_delays() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (url, signed) = grant(&format!("http://{}/inbox/", listener.local_addr().unwrap()));
+    let link = dispatch_auth_url(url, signed, None).unwrap();
+    let server = std::thread::spawn(move || {
+        for (status, headers, bytes) in [
+            (200, "", 0),
+            (200, "", 39),
+            (429, "Retry-After: 7\r\n", 0),
+            (503, "Retry-After: 9\r\n", 0),
+            (503, "Retry-After: 2\r\nRetry-After: 3\r\n", 0),
+        ] {
+            let mut stream = accept(&listener);
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 {status} Test\r\n{headers}Content-Length: {bytes}\r\nConnection: close\r\n\r\n").unwrap();
+            stream.write_all(&vec![0; bytes]).unwrap();
+        }
+    });
+    let read = || dispatch_await_approval(link.clone(), 5);
+    for _ in 0..2 {
+        assert!(matches!(read(), Err(PubkyCoreError::Validation { details })
+            if details == "truncated encrypted Dispatch approval"));
+    }
+    for (expected, wait) in [(429, 7), (503, 9)] {
+        assert!(
+            matches!(read(), Err(PubkyCoreError::Server { status, retry_after_secs, .. })
+            if status == expected && retry_after_secs == Some(wait))
+        );
+    }
+    assert!(read().unwrap().is_none());
     server.join().unwrap();
 }
 

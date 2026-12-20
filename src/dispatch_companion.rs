@@ -13,6 +13,7 @@ use crate::dispatch_signer::{seal_claim, validation, EnrollmentRequest};
 use crate::{PubkyCoreError, TransportErrorKind};
 
 const PART: usize = 2048;
+pub(super) const SEAL_OVERHEAD: usize = 24 + 16; // Nonce and authentication tag.
 const MAX_BYTES: usize = 1024 * 1024; // Same as Pubky's limit for one auth response.
 const PARALLEL: usize = 6;
 // The default relay charges the sender's network for each outstanding message.
@@ -95,17 +96,25 @@ async fn read_message(
         Err(error) => return Err(relay_error(error.into())),
     };
     match response.status() {
-        StatusCode::REQUEST_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE => return Ok(None),
+        StatusCode::REQUEST_TIMEOUT => return Ok(None),
         StatusCode::OK => {}
         status => {
+            // A busy waiter returns 503 without a delay. Preserve an explicit
+            // delay for the host, just as the SDK does for uploads and ACKs.
+            let mut values = response.headers().get_all("retry-after").iter();
+            let retry_after_secs = values
+                .next()
+                .filter(|_| values.next().is_none())
+                .and_then(|value| pubky::parse_retry_after(value.to_str().ok()?))
+                .map(|delay| delay.as_secs());
+            if status == StatusCode::SERVICE_UNAVAILABLE && retry_after_secs.is_none() {
+                return Ok(None);
+            }
             return Err(PubkyCoreError::Server {
                 status: status.as_u16(),
                 details: "Dispatch approval relay".into(),
-                retry_after_secs: response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|header| header.to_str().ok()?.parse().ok()),
-            })
+                retry_after_secs,
+            });
         }
     }
     let limit = piece_size.unwrap_or(PART);
@@ -204,22 +213,30 @@ impl EnrollmentRequest {
         &self,
         client: &PubkyHttpClient,
         sealed: &[u8],
+        attempted: &mut usize,
     ) -> Result<DeliveryWindow, PubkyCoreError> {
+        *attempted = 0;
         check_capacity(sealed.len())?;
         let window = DeliveryWindow::start();
-        tokio::time::timeout(POST_TIMEOUT, self.upload(client, sealed))
+        tokio::time::timeout(POST_TIMEOUT, self.upload(client, sealed, attempted))
             .await
             .map_err(|_| timed_out())??;
         window.remaining()?;
         Ok(window)
     }
 
-    async fn upload(&self, client: &PubkyHttpClient, sealed: &[u8]) -> Result<(), PubkyCoreError> {
+    async fn upload(
+        &self,
+        client: &PubkyHttpClient,
+        sealed: &[u8],
+        attempted: &mut usize,
+    ) -> Result<(), PubkyCoreError> {
         let encrypted_index;
         let body = if sealed.len() > PART {
             let index = Index::new(sealed)?;
             for (batch, group) in sealed.chunks(PARALLEL * PART).enumerate() {
                 let index = &index;
+                *attempted += group.len().div_ceil(PART);
                 futures_util::future::try_join_all(group.chunks(PART).enumerate().map(
                     |(i, bytes)| async move {
                         index
@@ -242,7 +259,33 @@ impl EnrollmentRequest {
             .map_err(relay_error)
     }
 
-    fn open_body(&self, body: &[u8]) -> Result<Vec<u8>, PubkyCoreError> {
+    // Only the piece names bind this particular ciphertext. The original
+    // channel uses the app's secret alone and DELETE has no condition.
+    pub(super) async fn discard_pieces(&self, sealed: &[u8], attempted: Option<usize>) {
+        if sealed.len() <= PART {
+            return;
+        }
+        let Ok(index) = Index::new(sealed) else {
+            return;
+        };
+        let client = crate::get_pubky_http_client();
+        let client = &client;
+        let deletes = stream::iter(0..attempted.unwrap_or_else(|| index.count()))
+            .for_each_concurrent(PARALLEL, |i| {
+                let channel = index.channel(self, i);
+                async move {
+                    if let Ok(channel) = channel {
+                        let _ = channel.ack(client).await;
+                    }
+                }
+            });
+        let _ = tokio::time::timeout(ACK_TIMEOUT, deletes).await;
+    }
+
+    pub(super) fn open_body(&self, body: &[u8]) -> Result<Vec<u8>, PubkyCoreError> {
+        if body.len() < SEAL_OVERHEAD {
+            return Err(validation("truncated encrypted Dispatch approval"));
+        }
         pubky_common::crypto::decrypt(body, &self.auth.secret)
             .map_err(|_| validation("invalid encrypted Dispatch approval"))
     }

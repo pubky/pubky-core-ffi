@@ -1521,7 +1521,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 15283.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_auth_url() != 59626.toShort()) {
@@ -4629,8 +4629,9 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * `review` is the JSON of the [`DispatchEnrollmentReview`] the user confirmed, as
          * [`dispatch_review_request`] gave it: approval refuses a review of another request or for
          * another identity, a renewal of a certificate other than the one it showed, or a Dispatch other than the one it showed. The confirmed
-         * request is kept in the store until the app has it, so
-         * [`dispatch_resume`] finishes it after a failure.
+         * request is kept for [`dispatch_resume`] after a transient failure. A
+         * companion that cannot fit or is rejected with HTTP 413 stops delivery
+         * without undoing the published app approval.
          */
     @Throws(PubkyCoreException::class) fun `dispatchApproveRequest`(`authUrl`: kotlin.String, `secretKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String, `review`: kotlin.String)
         = 

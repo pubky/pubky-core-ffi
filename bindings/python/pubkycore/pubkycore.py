@@ -505,7 +505,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 15283:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_auth_url() != 59626:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -4464,8 +4464,9 @@ def dispatch_approve_request(auth_url: "str",secret_key: "str",store_dir: "str",
     `review` is the JSON of the [`DispatchEnrollmentReview`] the user confirmed, as
     [`dispatch_review_request`] gave it: approval refuses a review of another request or for
     another identity, a renewal of a certificate other than the one it showed, or a Dispatch other than the one it showed. The confirmed
-    request is kept in the store until the app has it, so
-    [`dispatch_resume`] finishes it after a failure.
+    request is kept for [`dispatch_resume`] after a transient failure. A
+    companion that cannot fit or is rejected with HTTP 413 stops delivery
+    without undoing the published app approval.
     """
 
     _UniffiConverterString.check_lower(auth_url)

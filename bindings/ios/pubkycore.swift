@@ -3749,8 +3749,9 @@ public func dispatchAppEnrolled(clientId: String, publicKey: String, storeDir: S
  * `review` is the JSON of the [`DispatchEnrollmentReview`] the user confirmed, as
  * [`dispatch_review_request`] gave it: approval refuses a review of another request or for
  * another identity, a renewal of a certificate other than the one it showed, or a Dispatch other than the one it showed. The confirmed
- * request is kept in the store until the app has it, so
- * [`dispatch_resume`] finishes it after a failure.
+ * request is kept for [`dispatch_resume`] after a transient failure. A
+ * companion that cannot fit or is rejected with HTTP 413 stops delivery
+ * without undoing the published app approval.
  */
 public func dispatchApproveRequest(authUrl: String, secretKey: String, storeDir: String, storeKey: String, review: String)throws   {try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
     uniffi_pubkycore_fn_func_dispatch_approve_request(
@@ -4359,7 +4360,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_approve_request() != 15283) {
+    if (uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_auth_url() != 59626) {

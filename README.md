@@ -157,9 +157,11 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 2. Save the sign-in session as soon as it arrives. Independently call
    `dispatch_await_approval` off the UI thread with the saved link and a
    positive timeout in seconds. An empty result means the approval is still
-   pending, including a relay timeout or unavailable waiter (408 or 503).
-   Allow time for the relay's long poll and back off between calls. Retry
-   reads on the same link after a restart. A matching `dispatch-refused/`
+   pending, including a relay timeout (408) or busy waiter (503 without a
+   retry delay). Allow time for the relay's long poll (25 seconds by
+   default). Back off between calls and honor `retry_after_secs` on 429
+   or 503. Stop at the request deadline. Retry reads on the same link
+   after a restart. A matching `dispatch-refused/`
    callback ends that request.
 3. Have Paykit verify and store the bytes with `acceptApproval` for the
    selected identity and original enrollment. Only then call
@@ -169,7 +171,10 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 The signer sends one encrypted approval up to 2,048 bytes. For larger
 approvals it posts the pieces first, then the encrypted index. It saves the
 encrypted body before sending so an interrupted upload can refresh the
-same channels. The grant follows only after the whole upload succeeds.
+same channels. A retry needs the signer to release the same claim and
+capabilities. The signer checks the release again after the whole upload
+succeeds and before sending the grant. A confirmed grant leaves only the
+delivery notification and cleanup to finish on restart.
 
 Use a relay with the default five-minute retention or longer. The signer
 allows one minute from the first post through grant delivery, including
@@ -178,8 +183,21 @@ suspension. It checks the window again before sending the grant. It budgets
 up to 98 pieces (200,704 encrypted bytes). Larger approvals fail before
 upload. Other senders sharing the network can still exhaust the quota.
 
+If a companion POST returns 429 or 503, the signer saves the earliest
+retry time with the approval. A later resume respects the relay's delay
+in seconds.
+An approval that cannot fit, or a companion POST rejected as too large
+(413), stops automatic delivery. On 413 the signer tries to remove only
+the pieces it attempted. The original channel can hold a different message
+and the relay has no conditional delete. Leftover messages expire.
+
+Stopping delivery leaves the published App ID in place. If a new app
+cannot receive its approval and never delivered its app record, it cannot
+renew. Offer the user revocation. A revoked App ID cannot be reused.
+
 The client reads up to six pieces at once under one timeout, enforcing
-each expected length as bytes arrive. The format allows reading up to
+each expected length as bytes arrive. The original channel must return
+40 to 2,048 bytes including the nonce and tag. The format allows reading up to
 1 MiB. A missing piece leaves the request pending while the messages
 remain available. An acknowledgment checks the index, deletes the pieces
 and deletes the index last. The initial read and final delete each have a
