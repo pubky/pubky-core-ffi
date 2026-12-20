@@ -106,14 +106,6 @@ impl NetworkClient {
 
         if let Some(host) = config.testnet_host.as_deref() {
             builder.testnet_with_host(host);
-            // A loopback testnet uses its own relay, including in offline app sandboxes.
-            if host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-            {
-                builder.pkarr(|pkarr| pkarr.no_dht());
-            }
         } else if config.use_testnet {
             builder.testnet();
         }

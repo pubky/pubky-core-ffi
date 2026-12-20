@@ -101,11 +101,9 @@ small set of Rust-specific low-level primitives intentionally kept internal.
 ## Network configuration
 
 The process-wide client starts on first use. Call `configure_client` first
-to avoid starting the default network. An explicit loopback `testnet_host`
-(such as `localhost` or `127.0.0.1`) selects the local PKARR relay alone
-for offline app sandboxes. Resolution then requires that relay. For the
-local testnet with both DHT bootstrap and relay resolution, set
-`use_testnet` and leave `testnet_host` unset.
+to avoid starting the default network. An explicit `testnet_host` uses
+the SDK's testnet DHT bootstrap and PKARR relay for that host, including
+loopback. Local test environments must allow the SDK to open a UDP socket.
 
 ## Parent and child grants
 
@@ -157,8 +155,9 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 2. Save the sign-in session as soon as it arrives. Independently call
    `dispatch_await_approval` off the UI thread with the saved link and a
    positive timeout in seconds. An empty result means the approval is still
-   pending, including a relay timeout (408) or busy waiter (503 without a
-   retry delay). Allow time for the relay's long poll (25 seconds by
+   pending. A timeout before headers or while reading the body, a relay
+   timeout (408) and a busy waiter (503 without a retry delay) all return
+   an empty result. Allow time for the relay's long poll (25 seconds by
    default). Back off between calls and honor `retry_after_secs` on 429
    or 503. Stop at the request deadline. Retry reads on the same link
    after a restart. A matching `dispatch-refused/`
@@ -177,19 +176,29 @@ succeeds and before sending the grant. A confirmed grant leaves only the
 delivery notification and cleanup to finish on restart.
 
 Use a relay with the default five-minute retention or longer. The signer
-allows one minute from the first post through grant delivery, including
-suspension. It checks the window again before sending the grant. It budgets
+limits delivery to one minute from the first post, including suspension.
+Resume checks each saved approval separately. The signer rechecks the
+one-hour confirmation before signing and uploading. Starting a grant
+requires at least five seconds left on both the confirmation and delivery
+window. Each poll checks elapsed and wall time. A request already
+handed to the network can still arrive later. If delivery is uncertain,
+check the requesting app before reconnecting. The signer budgets
 100 outstanding messages, including the index and grant, so it can send
 up to 98 pieces (200,704 encrypted bytes). Larger approvals fail before
 upload. Other senders sharing the network can still exhaust the quota.
 
-If a companion POST returns 429 or 503, the signer saves the earliest
-retry time with the approval. A later resume respects the relay's delay
-in seconds.
+A companion POST returning 429 or 503, or a grant POST rejected for
+quota (429), defers the approval. Resume honors the relay's retry delay
+in seconds and refreshes the whole companion before another grant attempt.
+An ambiguous grant result stays unconfirmed.
+
 An approval that cannot fit, or a companion POST rejected as too large
-(413), stops automatic delivery. On 413 the signer tries to remove only
-the pieces it attempted. The original channel can hold a different message
-and the relay has no conditional delete. Leftover messages expire.
+(413), stops automatic delivery. When an unsent approval is abandoned,
+expires or is revoked, the signer has five seconds to try deleting the
+piece channels for its saved body across all attempts. It leaves the
+original channel alone because the relay has no conditional delete.
+It also leaves all messages alone if a grant may have gone out.
+Leftover messages expire.
 
 Stopping delivery leaves the published App ID in place. If a new app
 cannot receive its approval and never delivered its app record, it cannot
@@ -201,9 +210,9 @@ each expected length as bytes arrive. The original channel must return
 1 MiB. A missing piece leaves the request pending while the messages
 remain available. An acknowledgment checks the index, deletes the pieces
 and deletes the index last. The initial read and final delete each have a
-five-second limit. Piece deletions have five seconds plus one second per
-batch of six. Retry a failed acknowledgment separately without repeating
-installation.
+five-second limit. Piece deletions have five seconds plus two seconds per
+batch of six. Retrying repeats the idempotent deletes while the index is
+present. Retry a failed acknowledgment separately without repeating installation.
 
 The approval and sign-in grant have separate inboxes. The sign-in listener
 can consume the grant before the app saves the session. Neither the saved

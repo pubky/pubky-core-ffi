@@ -1,6 +1,7 @@
 //! Dispatch wire 3.10 over a size-limited inbox. See Paykit's Pubky Auth Companion Claims,
 //! "Dispatch approvals over a 2,048-byte inbox". The claim and its signature never change.
 
+use std::future::{poll_fn, Future};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -22,6 +23,11 @@ const INBOX_SLOTS: usize = 100;
 // Acknowledgment runs while the wallet opens and can retry on the next open.
 const POST_TIMEOUT: Duration = Duration::from_secs(60);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+// One bounded pass even when a restart has lost all deletion progress.
+fn piece_ack_timeout(count: usize) -> Duration {
+    ACK_TIMEOUT + Duration::from_secs(2 * count.div_ceil(PARALLEL) as u64)
+}
 
 fn timed_out() -> PubkyCoreError {
     PubkyCoreError::Transport {
@@ -46,6 +52,14 @@ impl DeliveryWindow {
     }
 
     #[cfg(test)]
+    pub(super) fn almost_elapsed() -> Self {
+        Self {
+            wall: SystemTime::now() - POST_TIMEOUT + Duration::from_secs(1),
+            ..Self::start()
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn suspended() -> Self {
         Self {
             wall: SystemTime::now() - POST_TIMEOUT,
@@ -53,13 +67,38 @@ impl DeliveryWindow {
         }
     }
 
-    pub(super) fn remaining(&self) -> Result<Duration, PubkyCoreError> {
+    // Do not start a one-shot grant at the end of either window.
+    pub(super) fn grant_budget(remaining: Duration) -> Result<(), PubkyCoreError> {
+        if remaining < Duration::from_secs(5) {
+            return Err(timed_out());
+        }
+        Ok(())
+    }
+
+    pub(super) fn remaining(&self, consent_left: Duration) -> Result<Duration, PubkyCoreError> {
         let wall = self.wall.elapsed().map_err(|_| timed_out())?;
         POST_TIMEOUT
             .checked_sub(self.start.elapsed().max(wall))
+            .map(|remaining| remaining.min(consent_left))
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(timed_out)
     }
+}
+
+// A runtime timer wakes a stalled call. Checking both clocks before
+// each poll also stops a suspended SDK future on its first wake after sleep.
+pub(super) async fn within_window<T>(
+    remaining: impl Fn() -> Result<Duration, PubkyCoreError>,
+    work: impl Future<Output = T>,
+) -> Result<T, PubkyCoreError> {
+    let mut work = std::pin::pin!(work);
+    let guarded = poll_fn(|cx| {
+        remaining()?;
+        work.as_mut().poll(cx).map(Ok)
+    });
+    tokio::time::timeout(remaining()?, guarded)
+        .await
+        .map_err(|_| timed_out())?
 }
 
 pub(super) fn check_capacity(size: usize) -> Result<(), PubkyCoreError> {
@@ -90,11 +129,18 @@ async fn read_message(
         .request_async(Method::GET, channel.to_url())
         .await
         .map_err(relay_error)?;
-    let mut response = match request.send().await {
+    let response = match request.send().await {
         Ok(response) => response,
         Err(error) if error.is_timeout() => return Ok(None),
         Err(error) => return Err(relay_error(error.into())),
     };
+    read_response(response, piece_size).await
+}
+
+async fn read_response(
+    mut response: reqwest::Response,
+    piece_size: Option<usize>,
+) -> Result<Option<Vec<u8>>, PubkyCoreError> {
     match response.status() {
         StatusCode::REQUEST_TIMEOUT => return Ok(None),
         StatusCode::OK => {}
@@ -129,11 +175,13 @@ async fn read_message(
         return Err(oversized());
     }
     let mut body = Vec::with_capacity(limit);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| relay_error(error.into()))?
-    {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) if error.is_timeout() => return Ok(None),
+            Err(error) => return Err(relay_error(error.into())),
+        };
         if chunk.len() > limit - body.len() {
             return Err(oversized());
         }
@@ -213,30 +261,22 @@ impl EnrollmentRequest {
         &self,
         client: &PubkyHttpClient,
         sealed: &[u8],
-        attempted: &mut usize,
+        consent_left: impl Fn() -> Result<Duration, PubkyCoreError>,
     ) -> Result<DeliveryWindow, PubkyCoreError> {
-        *attempted = 0;
         check_capacity(sealed.len())?;
         let window = DeliveryWindow::start();
-        tokio::time::timeout(POST_TIMEOUT, self.upload(client, sealed, attempted))
-            .await
-            .map_err(|_| timed_out())??;
-        window.remaining()?;
+        let remaining = || window.remaining(consent_left()?);
+        within_window(&remaining, self.upload(client, sealed)).await??;
+        remaining()?;
         Ok(window)
     }
 
-    async fn upload(
-        &self,
-        client: &PubkyHttpClient,
-        sealed: &[u8],
-        attempted: &mut usize,
-    ) -> Result<(), PubkyCoreError> {
+    async fn upload(&self, client: &PubkyHttpClient, sealed: &[u8]) -> Result<(), PubkyCoreError> {
         let encrypted_index;
         let body = if sealed.len() > PART {
             let index = Index::new(sealed)?;
             for (batch, group) in sealed.chunks(PARALLEL * PART).enumerate() {
                 let index = &index;
-                *attempted += group.len().div_ceil(PART);
                 futures_util::future::try_join_all(group.chunks(PART).enumerate().map(
                     |(i, bytes)| async move {
                         index
@@ -261,24 +301,28 @@ impl EnrollmentRequest {
 
     // Only the piece names bind this particular ciphertext. The original
     // channel uses the app's secret alone and DELETE has no condition.
-    pub(super) async fn discard_pieces(&self, sealed: &[u8], attempted: Option<usize>) {
+    pub(super) fn piece_channels(
+        &self,
+        sealed: &[u8],
+    ) -> impl Iterator<Item = HttpRelayInboxChannel> + '_ {
+        let index = Index::new(sealed).ok().filter(|index| index.count() > 1);
+        index.into_iter().flat_map(move |index| {
+            (0..index.count()).filter_map(move |i| index.channel(self, i).ok())
+        })
+    }
+
+    pub(super) async fn discard_pieces(&self, sealed: &[u8]) {
         if sealed.len() <= PART {
             return;
         }
-        let Ok(index) = Index::new(sealed) else {
-            return;
-        };
         let client = crate::get_pubky_http_client();
         let client = &client;
-        let deletes = stream::iter(0..attempted.unwrap_or_else(|| index.count()))
-            .for_each_concurrent(PARALLEL, |i| {
-                let channel = index.channel(self, i);
-                async move {
-                    if let Ok(channel) = channel {
-                        let _ = channel.ack(client).await;
-                    }
-                }
-            });
+        let deletes = stream::iter(self.piece_channels(sealed)).for_each_concurrent(
+            PARALLEL,
+            |channel| async move {
+                let _ = channel.ack(client).await;
+            },
+        );
         let _ = tokio::time::timeout(ACK_TIMEOUT, deletes).await;
     }
 
@@ -344,7 +388,6 @@ impl EnrollmentRequest {
             let index = Index::decode(&message)?;
             // Repeated deletes are safe. Budget for every batch even when the
             // app restarted and has no record of which deletes succeeded.
-            let batches = index.count().div_ceil(PARALLEL);
             let index = &index;
             let deletes = stream::iter(0..index.count())
                 .map(|i| async move {
@@ -357,7 +400,7 @@ impl EnrollmentRequest {
                 })
                 .buffer_unordered(PARALLEL)
                 .try_collect::<()>();
-            tokio::time::timeout(ACK_TIMEOUT + Duration::from_secs(batches as u64), deletes)
+            tokio::time::timeout(piece_ack_timeout(index.count()), deletes)
                 .await
                 .map_err(|_| timed_out())??;
         }
@@ -372,6 +415,63 @@ impl EnrollmentRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_read_timeouts_become_pending() {
+        use std::io::{Error, ErrorKind};
+        let partial = |kind: ErrorKind| {
+            let chunks = stream::iter([Ok("ab"), Err(Error::from(kind))]);
+            http::Response::new(reqwest::Body::wrap_stream(chunks)).into()
+        };
+        for size in [None, Some(3)] {
+            let stalled = partial(ErrorKind::TimedOut);
+            assert_eq!(read_response(stalled, size).await.unwrap(), None);
+            let broken = partial(ErrorKind::ConnectionReset);
+            assert!(read_response(broken, size).await.is_err());
+        }
+        let response = || http::Response::new("ab").into();
+        assert!(matches!(
+            read_response(response(), Some(1)).await,
+            Err(PubkyCoreError::Oversized { .. })
+        ));
+        assert!(matches!(
+            read_response(response(), Some(3)).await,
+            Err(PubkyCoreError::Validation { .. })
+        ));
+        assert_eq!(
+            read_response(response(), Some(2)).await.unwrap().unwrap(),
+            b"ab"
+        );
+    }
+
+    #[test]
+    fn piece_ack_budget_covers_slow_batches_and_stays_bounded() {
+        for count in [2, 44, 98, MAX_BYTES / PART] {
+            let batches = count.div_ceil(PARALLEL) as u32;
+            assert!(piece_ack_timeout(count) > Duration::from_millis(1800) * batches);
+        }
+        assert_eq!(piece_ack_timeout(44), Duration::from_secs(21));
+        assert!(piece_ack_timeout(MAX_BYTES / PART) < Duration::from_secs(180));
+    }
+
+    #[tokio::test]
+    async fn suspension_stops_the_next_poll_before_the_runtime_timer_fires() {
+        let slept = std::cell::Cell::new(false);
+        let work = async {
+            slept.set(true);
+            tokio::task::yield_now().await;
+            panic!("polled after the wall deadline");
+        };
+        let remaining = || {
+            if slept.get() {
+                DeliveryWindow::suspended().remaining(POST_TIMEOUT)
+            } else {
+                Ok(POST_TIMEOUT)
+            }
+        };
+        assert!(within_window(remaining, work).await.is_err());
+        assert!(slept.get());
+    }
 
     #[test]
     fn test_inbox_capacity_includes_index_and_grant() {

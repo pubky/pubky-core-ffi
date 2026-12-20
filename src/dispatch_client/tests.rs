@@ -215,11 +215,9 @@ fn a_large_claim_posts_the_index_last_and_reads_without_acknowledging() {
     });
     let claim = vec![1; 3267 - 40];
     let sealed = crate::dispatch_signer::seal_claim(&claim, &SECRET).unwrap();
-    let mut attempted = 0;
     TOKIO_RUNTIME
-        .block_on(request.post_sealed(&get_pubky_http_client(), &sealed, &mut attempted))
+        .block_on(request.post_sealed(&get_pubky_http_client(), &sealed, || Ok(Duration::MAX)))
         .unwrap();
-    assert_eq!(attempted, 2);
     assert_eq!(
         dispatch_await_approval(link.clone(), 5).unwrap(),
         Some(claim)
