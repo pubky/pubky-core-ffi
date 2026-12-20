@@ -194,11 +194,15 @@ An ambiguous grant result stays unconfirmed.
 
 An approval that cannot fit, or a companion POST rejected as too large
 (413), stops automatic delivery. When an unsent approval is abandoned,
-expires or is revoked, the signer has five seconds to try deleting the
-piece channels for its saved body across all attempts. It leaves the
-original channel alone because the relay has no conditional delete.
-It also leaves all messages alone if a grant may have gone out.
-Leftover messages expire.
+expires or is revoked, the signer tries to delete the piece channels for
+its saved body across all attempts. It leaves the original channel alone
+because the relay has no conditional delete. It also leaves all messages
+alone if a grant may have gone out. Leftover messages expire.
+
+Resume attempts every queued revocation before cleaning up the pieces
+in one pass. Each pass gets five seconds plus two seconds per batch of
+up to six pieces, capped at 39 seconds. Separate revocation calls,
+expirations and replacements each have their own cleanup pass.
 
 Stopping delivery leaves the published App ID in place. If a new app
 cannot receive its approval and never delivered its app record, it cannot

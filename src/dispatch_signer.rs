@@ -58,7 +58,9 @@ use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::dispatch_companion::{check_capacity, within_window, DeliveryWindow, SEAL_OVERHEAD};
+use crate::dispatch_companion::{
+    check_capacity, discard_pieces, within_window, DeliveryWindow, SEAL_OVERHEAD,
+};
 use crate::{
     get_pubky_client, keypair::get_keypair_from_secret_key, PubkyCoreError, TOKIO_RUNTIME,
 };
@@ -307,7 +309,7 @@ pub fn dispatch_approve_request(
             keep_confirmed(&store, &identity, &request.hash, confirmed)?
         };
         if let Some(expired) = replaced {
-            expired.discard_pieces(&identity, &request.hash).await;
+            discard_pieces(expired.abandoned_pieces(&identity, &request.hash)).await;
         }
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
         // A first enrollment starts at the Dispatch the review showed.
@@ -516,7 +518,18 @@ async fn revoke_open(
     // version must not keep an app enrolled); if it fails too, the revocation stays kept for
     // `dispatch_resume`.
     let resumed = signer.resume().await;
-    revoke_kept(signer, store, identity, client_id, resumed.is_ok()).await
+    let mut pieces = Vec::new();
+    let result = revoke_kept(
+        signer,
+        store,
+        identity,
+        client_id,
+        resumed.is_ok(),
+        &mut pieces,
+    )
+    .await;
+    discard_pieces(pieces).await;
+    result
 }
 
 /// Revoke every App ID `client_id` was enrolled with, under the signer's lock, then forget the
@@ -532,6 +545,7 @@ async fn revoke_kept(
     identity: &str,
     client_id: &str,
     published: bool,
+    pieces: &mut Vec<HttpRelayInboxChannel>,
 ) -> Result<bool, PubkyCoreError> {
     let apps = enrolled_apps(store, identity, client_id)?;
     mark_revoked(store, identity, &apps)?;
@@ -555,8 +569,7 @@ async fn revoke_kept(
             }
         }
     }
-    // Try every revocation before spending time on relay cleanup.
-    drop_kept_for_app(store, identity, client_id).await?;
+    drop_kept_for_app(store, identity, client_id, pieces)?;
     if let Some(error) = failure {
         return Err(error);
     }
@@ -709,7 +722,32 @@ async fn resume_open(
     for client_id in revoking_apps(store, identity)? {
         finish_unsigned_revocation(store, identity, &client_id, None)?;
     }
-    if let Err(error) = signer.resume().await {
+    let resumed = signer.resume().await;
+    if resumed.is_ok() {
+        mark_enrolled(store, identity).map_err(pending_error)?;
+        save_origin(store, identity, signer, None).map_err(pending_error)?;
+    }
+    // Try every cutoff even when publication failed. An unavailable relay
+    // must not hold up the next client. Spend one cleanup budget on the queue.
+    let revocations = revoking_apps(store, identity)?;
+    let mut failure = None;
+    let mut pieces = Vec::new();
+    for client in &revocations {
+        if let Err(error) = revoke_kept(
+            signer,
+            store,
+            identity,
+            client,
+            resumed.is_ok(),
+            &mut pieces,
+        )
+        .await
+        {
+            failure.get_or_insert(error);
+        }
+    }
+    discard_pieces(pieces).await;
+    if let Err(error) = resumed {
         if let Some(code) = first_enrollment_stopped(signer, &error) {
             // Nothing kept can finish while the first enrollment waits for the user.
             for (hash, _) in pending(store, identity)? {
@@ -717,24 +755,9 @@ async fn resume_open(
             }
             return Err(refused(code, &format!("signer: {error}")));
         }
-        // Revocations the user confirmed are tried at the Dispatch even so: a Homeserver that
-        // doesn't take the newest version must not keep an app enrolled. Nothing else is.
-        for client_id in revoking_apps(store, identity)? {
-            let _ = revoke_kept(signer, store, identity, &client_id, false).await;
-        }
         return Err(signer_error(error));
     }
-    mark_enrolled(store, identity).map_err(pending_error)?;
-    save_origin(store, identity, signer, None).map_err(pending_error)?;
     let mut delivered = 0;
-    let mut failure = None;
-    // Revocations the user confirmed come first, so nothing below finishes a revoked app.
-    let revocations = revoking_apps(store, identity)?;
-    for client_id in &revocations {
-        if let Err(error) = revoke_kept(signer, store, identity, client_id, true).await {
-            failure.get_or_insert(error);
-        }
-    }
     // A revocation, done or failed, may leave the signer's newest version unpublished: finish
     // it before anything else is signed, or stop here.
     if !revocations.is_empty() {
@@ -1596,16 +1619,19 @@ fn finish_unsigned_revocation(
 
 /// Drop the kept approvals of the app `client_id` the user revoked, and never approve their
 /// App IDs again.
-async fn drop_kept_for_app(
+fn drop_kept_for_app(
     store: &Arc<SqliteStore>,
     identity: &str,
     client_id: &str,
+    pieces: &mut Vec<HttpRelayInboxChannel>,
 ) -> Result<(), PubkyCoreError> {
     let kept = kept_for_app(store, identity, client_id)?;
     let apps: Vec<[u8; 16]> = kept.iter().map(|(_, app_id, _)| *app_id).collect();
     mark_revoked(store, identity, &apps)?;
     for (hash, _, read) in kept {
-        retire_pending(store, identity, &hash, Some(&read)).await?;
+        if drop_pending_as_read(store, identity, &hash, Some(&read))? {
+            pieces.extend(read.abandoned_pieces(identity, &hash));
+        }
     }
     Ok(())
 }
@@ -1700,10 +1726,11 @@ impl Pending {
         Some((request, bytes))
     }
 
-    async fn discard_pieces(&self, identity: &str, hash: &[u8; 32]) {
-        if let Some((request, bytes)) = self.abandoned_upload(identity, hash) {
-            request.discard_pieces(&bytes).await;
-        }
+    fn abandoned_pieces(&self, identity: &str, hash: &[u8; 32]) -> Vec<HttpRelayInboxChannel> {
+        let Some((request, bytes)) = self.abandoned_upload(identity, hash) else {
+            return Vec::new();
+        };
+        request.piece_channels(&bytes).collect()
     }
 
     fn defer(&mut self, retry_after_secs: Option<u64>) {
@@ -1907,7 +1934,7 @@ async fn retire_pending(
         return Ok(false);
     }
     if let Some(kept) = read {
-        kept.discard_pieces(identity, hash).await;
+        discard_pieces(kept.abandoned_pieces(identity, hash)).await;
     }
     Ok(true)
 }
@@ -2521,6 +2548,10 @@ mod tests {
     /// A link built the way Bitkit builds it: Paykit's signed app request, bound to a
     /// shared-secret `signin_grant` for the app's own record path.
     fn bitkit_link(scopes: &[&str]) -> (String, [u8; 32]) {
+        client_link("to.bitkit", scopes)
+    }
+
+    fn client_link(client_id: &str, scopes: &[&str]) -> (String, [u8; 32]) {
         use pubky_dispatch_core::keys::AppKeys;
         use pubky_dispatch_core::records::{app_record_path, AppRequestBody};
 
@@ -2528,7 +2559,7 @@ mod tests {
         let client = Keypair::random().public_key();
         let secret = [5u8; 32];
         let auth = AuthRequest {
-            client_id: "to.bitkit".into(),
+            client_id: client_id.into(),
             client_key: client.to_bytes(),
             caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
             secret,
@@ -2538,7 +2569,7 @@ mod tests {
         let request = AppRequest::sign(&keys, body).unwrap();
         let signed = URL_SAFE_NO_PAD.encode(serde_json::to_vec(request.signed()).unwrap());
         let link = format!(
-            "pubkyauth://signin_grant?caps={}&relay=https://httprelay.pubky.app/inbox/&secret={}&cid=to.bitkit&cpk={}\
+            "pubkyauth://signin_grant?caps={}&relay=https://httprelay.pubky.app/inbox/&secret={}&cid={client_id}&cpk={}\
              &{CLAIM_PARAM}={CLAIM_TYPE}&{REQUEST_PARAM}={signed}&{ORIGIN_PARAM}=https://dispatch.staging.pubky.app",
             auth.caps,
             URL_SAFE_NO_PAD.encode(secret),
@@ -3657,6 +3688,48 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn revocations_precede_even_pending_cleanup() {
+        let dir = delivery_test_dir();
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let mut pieces = Vec::new();
+        let clients = ["one.example", "two.example"];
+        for client in clients {
+            for grant in [
+                GrantDelivery::Unsent,
+                GrantDelivery::Sent,
+                GrantDelivery::Unconfirmed,
+            ] {
+                let (link, _) = client_link(client, &["paykit_pay", "paykit_contacts"]);
+                let request = EnrollmentRequest::parse(&link).unwrap();
+                let mut kept = Pending::confirmed(&link);
+                kept.prepare_claim(&store, "me", &request, &[3; 3000], "caps")
+                    .unwrap()
+                    .unwrap();
+                kept.grant = grant;
+                save_pending(&store, "me", &request.hash, &kept).unwrap();
+            }
+        }
+        for client in clients {
+            drop_kept_for_app(&store, "me", client, &mut pieces).unwrap();
+        }
+        // All local retirements finish before the first relay poll. Only
+        // the two known-unsent rows contribute their two piece channels.
+        let started = std::cell::Cell::new(0);
+        let cleanup = crate::dispatch_companion::discard_with(pieces, |_| {
+            assert!(pending(&store, "me").unwrap().is_empty());
+            started.set(started.get() + 1);
+            std::future::pending()
+        });
+        {
+            let mut cleanup = std::pin::pin!(cleanup);
+            assert!(futures_util::poll!(&mut cleanup).is_pending());
+            assert_eq!(started.get(), 4);
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn abandoned_upload_uses_every_saved_piece_and_never_the_root() {
         let dir = delivery_test_dir();
@@ -3686,7 +3759,7 @@ mod tests {
         assert!(!drop_pending_as_read(&store, "me", &hash, Some(&expired)).unwrap());
         for state in [GrantDelivery::Sent, GrantDelivery::Unconfirmed] {
             kept.grant = state;
-            assert!(kept.abandoned_upload("me", &hash).is_none());
+            assert!(kept.abandoned_pieces("me", &hash).is_empty());
         }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();

@@ -29,6 +29,33 @@ fn piece_ack_timeout(count: usize) -> Duration {
     ACK_TIMEOUT + Duration::from_secs(2 * count.div_ceil(PARALLEL) as u64)
 }
 
+// A whole revocation queue shares one pass, capped at one relay's quota.
+// Even if the queue is longer, keep trying pieces while time remains.
+fn discard_budget(count: usize) -> Duration {
+    piece_ack_timeout(count.min(INBOX_SLOTS))
+}
+
+pub(super) async fn discard_pieces(channels: Vec<HttpRelayInboxChannel>) {
+    if channels.is_empty() {
+        return;
+    }
+    let client = crate::get_pubky_http_client();
+    let client = &client;
+    discard_with(channels, |channel| async move {
+        let _ = channel.ack(client).await;
+    })
+    .await;
+}
+
+pub(super) async fn discard_with<F: Future<Output = ()>>(
+    channels: Vec<HttpRelayInboxChannel>,
+    delete: impl FnMut(HttpRelayInboxChannel) -> F,
+) {
+    let budget = discard_budget(channels.len());
+    let deletes = stream::iter(channels).for_each_concurrent(PARALLEL, delete);
+    let _ = tokio::time::timeout(budget, deletes).await;
+}
+
 fn timed_out() -> PubkyCoreError {
     PubkyCoreError::Transport {
         details: "Dispatch approval relay".into(),
@@ -311,21 +338,6 @@ impl EnrollmentRequest {
         })
     }
 
-    pub(super) async fn discard_pieces(&self, sealed: &[u8]) {
-        if sealed.len() <= PART {
-            return;
-        }
-        let client = crate::get_pubky_http_client();
-        let client = &client;
-        let deletes = stream::iter(self.piece_channels(sealed)).for_each_concurrent(
-            PARALLEL,
-            |channel| async move {
-                let _ = channel.ack(client).await;
-            },
-        );
-        let _ = tokio::time::timeout(ACK_TIMEOUT, deletes).await;
-    }
-
     pub(super) fn open_body(&self, body: &[u8]) -> Result<Vec<u8>, PubkyCoreError> {
         if body.len() < SEAL_OVERHEAD {
             return Err(validation("truncated encrypted Dispatch approval"));
@@ -442,6 +454,13 @@ mod tests {
             read_response(response(), Some(2)).await.unwrap().unwrap(),
             b"ab"
         );
+    }
+
+    #[test]
+    fn abandoned_pieces_share_one_bounded_budget() {
+        assert_eq!(discard_budget(87), Duration::from_secs(35));
+        assert_eq!(discard_budget(98), Duration::from_secs(39));
+        assert_eq!(discard_budget(usize::MAX), discard_budget(INBOX_SLOTS));
     }
 
     #[test]
