@@ -134,6 +134,37 @@ val grants = listGrants(rootSessionSecret)
 val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 ```
 
+## Asking a signer for Paykit enrollment
+
+1. Start one shared-secret `signin_grant`. Use its client ID, public key,
+   capabilities and secret with Paykit's `prepareEnrollment`. Pass the grant
+   URL, original signed request bytes and optional Dispatch origin to
+   `dispatch_auth_url`. Save the pending grant state, returned link and
+   enrollment reference in protected storage before opening the signer.
+   The link contains a secret. Keep it out of logs and backups.
+2. Save the sign-in session as soon as it arrives. Independently call
+   `dispatch_await_approval` off the UI thread with the saved link and a
+   positive timeout in seconds. An empty result means the approval is still
+   pending. Retry the same link after a restart or a `dispatch-pending/`
+   callback. A matching `dispatch-refused/` callback ends that request.
+3. Have Paykit verify and store the bytes with `acceptApproval` for the
+   selected identity and original enrollment. Only then call
+   `dispatch_ack_approval` with the saved link. Retrying the acknowledgment
+   is safe. Finish enrollment with the saved session.
+
+The shared binding sends a single encrypted approval when it fits in 2,048
+bytes. For larger approvals it sends the encrypted pieces first, then an
+encrypted index, then the grant. The client fetches the pieces in parallel
+under one timeout. A missing piece leaves the request pending. Read the same
+link again while the messages remain available. Acknowledgment deletes the
+pieces before the index. The binding allows one minute for the whole upload
+and five seconds for acknowledgment. An upload timeout leaves the grant
+unsent. Retry a timed-out acknowledgment with the saved link.
+
+The approval and sign-in grant have separate inboxes. Reading the approval
+cannot recover an already consumed grant. If no usable session survives,
+leave enrollment incomplete and require an explicit reconnect.
+
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,

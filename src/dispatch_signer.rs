@@ -44,6 +44,9 @@ use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, Tra
 use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::net::{check_url, UrlUse};
 use pubky_dispatch_core::records::{check_caps, is_origin, AppRequest, AuthRequest};
+pub(super) use pubky_dispatch_core::records::{
+    APPROVAL_CLAIM_TYPE as CLAIM_TYPE, CLAIM_PARAMETER as CLAIM_PARAM,
+};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     AddOutcome, AppReview, ApprovalConsent, ApprovedRequest, Homeserver, IdentityKeyring,
@@ -58,10 +61,8 @@ use crate::{
     get_pubky_client, keypair::get_keypair_from_secret_key, PubkyCoreError, TOKIO_RUNTIME,
 };
 
-const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
-const CLAIM_PARAM: &str = "x-pubky-dispatch-claim";
-const CLAIM_TYPE: &str = "pubky-dispatch.v1.approval";
-const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
+pub(super) const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
+pub(super) const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
 /// The store namespace holding approvals the user confirmed and the app has not received yet,
 /// one per identity, keyed by request hash (signer host guide 3.2).
 const PENDING_NS: &str = "pubky-core-ffi/dispatch-pending/";
@@ -926,16 +927,10 @@ async fn deliver(
     remember_app(store, identity, &request.auth.client_id, approved.app_id)
         .map_err(pending_error)?;
     stop_if_revoking(store, identity, request).map_err(pending_error)?;
-    let channel = HttpRelayInboxChannel::new(
-        request.relay.clone(),
-        claim_channel_id(&request.auth.secret),
-    )
-    .map_err(sdk_error)?;
-    let sealed = seal_claim(&approved.claim, &request.auth.secret)?;
-    channel
-        .produce(get_pubky_client().client(), &sealed)
+    request
+        .post_claim(get_pubky_client().client(), &approved.claim)
         .await
-        .map_err(|error| pending_error(PubkyCoreError::from(error)))?;
+        .map_err(pending_error)?;
     let caps = Capabilities::try_from(approved.caps.as_str())
         .map_err(|error| validation(format!("approved capabilities: {error}")))?;
     let auth = get_pubky_client().signer(keypair.clone());
@@ -997,19 +992,24 @@ fn unconfirmed_grant() -> PubkyCoreError {
 }
 
 /// An enrollment request read from a Pubky Auth URL and checked against it (wire 3.9 steps 1-3).
-struct EnrollmentRequest {
+pub(super) struct EnrollmentRequest {
     url: String,
     signed: SignedDoc,
     app_request: AppRequest,
     hash: [u8; 32],
-    auth: AuthRequest,
-    relay: Url,
+    pub(super) auth: AuthRequest,
+    pub(super) relay: Url,
     origin: Option<String>,
     /// The identity the app asks to approve, when it names one (`spk`).
     expected_signer: Option<String>,
 }
 
 impl EnrollmentRequest {
+    pub(super) fn claim_channel(&self) -> Result<HttpRelayInboxChannel, PubkyCoreError> {
+        HttpRelayInboxChannel::new(self.relay.clone(), claim_channel_id(&self.auth.secret))
+            .map_err(sdk_error)
+    }
+
     /// Names the whole link: the signed request, and the relay and secret it reaches the app by.
     fn review_id(&self) -> String {
         blake3::hash(self.url.as_bytes()).to_hex().to_string()
@@ -1030,7 +1030,7 @@ impl EnrollmentRequest {
         }
     }
 
-    fn parse(auth_url: &str) -> Result<Self, PubkyCoreError> {
+    pub(super) fn parse(auth_url: &str) -> Result<Self, PubkyCoreError> {
         let url = Url::parse(auth_url).map_err(|_| validation("not a URL"))?;
         // Ring's own scheme carries the same requests (`pubkyring://signin_grant?…`).
         if !matches!(url.scheme(), "pubkyauth" | "pubkyring") {
@@ -1199,7 +1199,7 @@ fn claim_channel_id(secret: &[u8; 32]) -> String {
 /// The relay body of the claim: a fresh 24-byte nonce, then the XSalsa20-Poly1305 box of the
 /// signed claim under the auth secret. The claim is posted as the signer made it: it is
 /// already signed by the identity key (wire 3.10).
-fn seal_claim(claim: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, PubkyCoreError> {
+pub(super) fn seal_claim(claim: &[u8], secret: &[u8; 32]) -> Result<Vec<u8>, PubkyCoreError> {
     let cipher = XSalsa20Poly1305::new(secret.into());
     let nonce = XSalsa20Poly1305::generate_nonce(&mut OsRng);
     let sealed = cipher
@@ -2125,7 +2125,7 @@ fn run<T: Send + 'static>(
         })
 }
 
-fn validation(details: impl Into<String>) -> PubkyCoreError {
+pub(super) fn validation(details: impl Into<String>) -> PubkyCoreError {
     PubkyCoreError::Validation {
         details: details.into(),
     }

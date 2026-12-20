@@ -3,6 +3,8 @@
 mod auth;
 mod auth_flow;
 mod binding_error;
+mod dispatch_client;
+mod dispatch_companion;
 mod dispatch_signer;
 mod events;
 mod grant_features;
@@ -18,6 +20,7 @@ mod utils;
 pub use auth::*;
 pub use auth_flow::*;
 pub use binding_error::*;
+pub use dispatch_client::*;
 pub use events::*;
 pub use grant_features::*;
 pub use keypair::*;
@@ -52,7 +55,7 @@ use tokio::runtime::Runtime;
 use tokio::time;
 
 pub struct NetworkClient {
-    state: Mutex<NetworkState>,
+    state: Mutex<Option<NetworkState>>,
 }
 
 struct NetworkState {
@@ -60,15 +63,32 @@ struct NetworkState {
     http: PubkyHttpClient,
 }
 
+impl NetworkState {
+    fn new(http: PubkyHttpClient) -> Self {
+        Self {
+            client: Arc::new(Pubky::with_client(http.clone())),
+            http,
+        }
+    }
+}
+
 impl NetworkClient {
     fn new() -> Self {
-        let http = PubkyHttpClient::new().unwrap();
         Self {
-            state: Mutex::new(NetworkState {
-                client: Arc::new(Pubky::with_client(http.clone())),
-                http,
-            }),
+            state: Mutex::new(None),
         }
+    }
+
+    fn install(&self, http: PubkyHttpClient) {
+        let state = NetworkState::new(http);
+        *self.state.lock().unwrap() = Some(state);
+    }
+
+    // An explicit configuration must not start the default network first.
+    fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
+        let mut guard = self.state.lock().unwrap();
+        let state = guard.get_or_insert_with(|| NetworkState::new(PubkyHttpClient::new().unwrap()));
+        read(state)
     }
 
     pub fn switch_network(&self, use_testnet: bool) {
@@ -78,10 +98,7 @@ impl NetworkClient {
             PubkyHttpClient::new().unwrap()
         };
 
-        *self.state.lock().unwrap() = NetworkState {
-            client: Arc::new(Pubky::with_client(http.clone())),
-            http,
-        };
+        self.install(http);
     }
 
     pub fn configure(&self, config: PubkyClientConfig) -> Result<(), PubkyCoreError> {
@@ -89,6 +106,14 @@ impl NetworkClient {
 
         if let Some(host) = config.testnet_host.as_deref() {
             builder.testnet_with_host(host);
+            // A loopback testnet uses its own relay, including in offline app sandboxes.
+            if host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            {
+                builder.pkarr(|pkarr| pkarr.no_dht());
+            }
         } else if config.use_testnet {
             builder.testnet();
         }
@@ -115,20 +140,38 @@ impl NetworkClient {
             builder.user_agent_extra(extra);
         }
 
-        let http = builder.build()?;
-        *self.state.lock().unwrap() = NetworkState {
-            client: Arc::new(Pubky::with_client(http.clone())),
-            http,
-        };
+        self.install(builder.build()?);
         Ok(())
     }
 
     pub fn get_client(&self) -> Arc<Pubky> {
-        self.state.lock().unwrap().client.clone()
+        self.with_state(|state| Arc::clone(&state.client))
     }
 
     pub fn get_http_client(&self) -> PubkyHttpClient {
-        self.state.lock().unwrap().http.clone()
+        self.with_state(|state| state.http.clone())
+    }
+}
+
+#[cfg(test)]
+mod network_client_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_configuration_skips_default_and_reuses_client_until_reconfigured() {
+        let network = NetworkClient::new();
+        assert!(network.state.lock().unwrap().is_none());
+        let config = PubkyClientConfig {
+            use_testnet: true,
+            testnet_host: Some("127.0.0.1".into()),
+            ..Default::default()
+        };
+        network.configure(config.clone()).unwrap();
+        let first = network.get_client();
+        let _http = network.get_http_client();
+        assert!(Arc::ptr_eq(&first, &network.get_client()));
+        network.configure(config).unwrap();
+        assert!(!Arc::ptr_eq(&first, &network.get_client()));
     }
 }
 
