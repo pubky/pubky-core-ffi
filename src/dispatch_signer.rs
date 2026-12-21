@@ -3127,7 +3127,7 @@ mod tests {
             drop(store);
 
             let store = open_store(&path, &key)?;
-            let (mut signer, _) = scripted_signer(&store, &keypair).await;
+            let mut signer = scripted_signer(&store, &keypair).await;
             assert_eq!(
                 resume_open(&mut signer, &keypair, &store, &identity).await?,
                 0
@@ -3209,56 +3209,133 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    async fn scripted_signer(
-        store: &Arc<SqliteStore>,
-        keypair: &Keypair,
-    ) -> (
-        Signer,
-        Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
-    ) {
-        use pubky_dispatch_client::clock::TestClock;
-        use pubky_dispatch_client::testing::{
-            ScriptedDispatch, TestHomeserver, DISPATCH_ORIGIN, START_MS,
-        };
-        use pubky_dispatch_core::keys::IdentityKey;
+    /// The Dispatch and the Homeserver every install of one identity uses.
+    struct Scripted {
+        dispatch: Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
+        files: Arc<pubky_dispatch_client::testing::TestHomeserver>,
+        clock: Arc<pubky_dispatch_client::clock::TestClock>,
+    }
 
-        // The signer reads and writes files for just its own identity.
-        struct Home {
-            files: TestHomeserver,
-            identity: [u8; 32],
-        }
-        impl Homeserver for Home {
-            fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-                Box::pin(std::future::ready(Ok(self.files.file(self.identity, path))))
-            }
-            fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
-                self.files.put(self.identity, path, bytes);
-                Box::pin(std::future::ready(Ok(())))
-            }
-            fn delete(&self, path: &str) -> BoxFuture<'_, Result<(), TransportError>> {
-                self.files.remove(self.identity, path);
-                Box::pin(std::future::ready(Ok(())))
+    impl Scripted {
+        fn new(keypair: &Keypair) -> Self {
+            use pubky_dispatch_client::testing::{ScriptedDispatch, TestHomeserver, START_MS};
+
+            let key = pubky_dispatch_core::keys::IdentityKey::from_secret(keypair.secret());
+            let clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(START_MS));
+            Self {
+                dispatch: ScriptedDispatch::unenrolled(&key, [9; 32], clock.clone()),
+                files: Arc::new(TestHomeserver::new()),
+                clock,
             }
         }
 
-        let key = IdentityKey::from_secret(keypair.secret());
-        let clock = Arc::new(TestClock::new(START_MS));
-        let dispatch = ScriptedDispatch::unenrolled(&key, [9; 32], clock.clone());
-        let env = SignerEnv {
-            store: StoreHandle::inline(store.clone()),
-            clock,
-            transport: dispatch.transport(),
-            homeserver: Arc::new(Home {
-                files: TestHomeserver::new(),
-                identity: key.public(),
-            }),
-            protocols: paykit_protocols().unwrap(),
-        };
-        let mut signer = Signer::create(env, keyring(keypair).unwrap(), DISPATCH_ORIGIN)
-            .await
-            .unwrap();
+        /// A new signer on `store`, before its first enrollment.
+        async fn create(&self, store: &Arc<SqliteStore>, keypair: &Keypair) -> Signer {
+            // The signer reads and writes files for just its own identity.
+            struct Home {
+                files: Arc<pubky_dispatch_client::testing::TestHomeserver>,
+                identity: [u8; 32],
+            }
+            impl Homeserver for Home {
+                fn get(
+                    &self,
+                    path: &str,
+                ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+                    Box::pin(std::future::ready(Ok(self.files.file(self.identity, path))))
+                }
+                fn put(
+                    &self,
+                    path: &str,
+                    bytes: Vec<u8>,
+                ) -> BoxFuture<'_, Result<(), TransportError>> {
+                    self.files.put(self.identity, path, bytes);
+                    Box::pin(std::future::ready(Ok(())))
+                }
+                fn delete(&self, path: &str) -> BoxFuture<'_, Result<(), TransportError>> {
+                    self.files.remove(self.identity, path);
+                    Box::pin(std::future::ready(Ok(())))
+                }
+            }
+
+            let env = SignerEnv {
+                store: StoreHandle::inline(store.clone()),
+                clock: self.clock.clone(),
+                transport: self.dispatch.transport(),
+                homeserver: Arc::new(Home {
+                    files: self.files.clone(),
+                    identity: self.dispatch.identity(),
+                }),
+                protocols: paykit_protocols().unwrap(),
+            };
+            let origin = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+            Signer::create(env, keyring(keypair).unwrap(), origin)
+                .await
+                .unwrap()
+        }
+    }
+
+    async fn scripted_signer(store: &Arc<SqliteStore>, keypair: &Keypair) -> Signer {
+        let mut signer = Scripted::new(keypair).create(store, keypair).await;
         signer.resume().await.unwrap();
-        (signer, dispatch)
+        signer
+    }
+
+    #[tokio::test]
+    async fn an_identity_enrolled_by_another_app_with_the_same_phrase_stays_with_that_app() {
+        use crate::keypair::{generate_mnemonic, mnemonic_to_keypair};
+
+        let dir = std::env::temp_dir().join(format!("dispatch-phrase-test-{}", unix_now_nanos()));
+        let open = |name: &str| {
+            let dir = dir.join(name);
+            open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap()
+        };
+        let phrase = generate_mnemonic().unwrap();
+        // Bitkit derived the identity from its wallet phrase and signs for it.
+        let keypair = mnemonic_to_keypair(&phrase).unwrap();
+        let scripted = Scripted::new(&keypair);
+        let mut bitkit = scripted.create(&open("bitkit"), &keypair).await;
+        bitkit.resume().await.unwrap();
+        let files = || {
+            let doc = scripted.files.identity_doc(&scripted.dispatch.identity());
+            (doc.unwrap(), scripted.dispatch.applied().len())
+        };
+        let before = files();
+
+        // The user types the phrase into this app, and an app asks to enroll here.
+        let keypair = mnemonic_to_keypair(&phrase).unwrap();
+        let identity = keypair.public_key().z32();
+        let store = open("here");
+        let mut signer = scripted.create(&store, &keypair).await;
+        // Asking again changes nothing.
+        for _ in 0..2 {
+            let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let request = EnrollmentRequest::parse(&link).unwrap();
+            keep_confirmed(&store, &identity, &request.hash, Pending::confirmed(&link)).unwrap();
+            let error = approve_open(
+                &mut signer,
+                &keypair,
+                &store,
+                &identity,
+                &request,
+                pubky_dispatch_client::testing::DISPATCH_ORIGIN,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("dispatch-refused/first-account-present: "),
+                "{error}"
+            );
+            assert!(pending(&store, &identity).unwrap().is_empty());
+            assert_eq!(files(), before);
+        }
+        signer.close().await.unwrap();
+        // Still the signer: nothing took the role from it.
+        bitkit.resume().await.unwrap();
+        assert!(matches!(bitkit.status(), SignerStatus::Signing));
+        bitkit.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An inbox relay on loopback that takes every post: its URL, and how many it took.
@@ -3303,7 +3380,7 @@ mod tests {
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let keypair = Keypair::random();
         let identity = keypair.public_key().z32();
-        let (mut signer, _) = scripted_signer(&store, &keypair).await;
+        let mut signer = scripted_signer(&store, &keypair).await;
         let (relay, posts) = loopback_relay().await;
         let keep = |grant, age| {
             let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
@@ -3361,7 +3438,7 @@ mod tests {
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let keypair = Keypair::random();
         let identity = keypair.public_key().z32();
-        let (mut signer, _) = scripted_signer(&store, &keypair).await;
+        let mut signer = scripted_signer(&store, &keypair).await;
         let (relay, posts) = loopback_relay().await;
         let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
         let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
@@ -3409,7 +3486,7 @@ mod tests {
             let (link, identity) = (link.clone(), identity.clone());
             async move {
                 let store = open_store(&path, &key)?;
-                let (mut signer, _) = scripted_signer(&store, &keypair).await;
+                let mut signer = scripted_signer(&store, &keypair).await;
                 let request = EnrollmentRequest::parse(&link)?;
                 let review = signer.review(&request.signed, &request.auth).unwrap();
                 let mut kept = Pending::confirmed(&link);
