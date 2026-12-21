@@ -48,7 +48,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio;
 use tokio::runtime::Runtime;
-use tokio::time;
 
 pub struct NetworkClient {
     state: Mutex<NetworkState>,
@@ -232,7 +231,7 @@ pub trait EventListener: Send + Sync {
 
 #[derive(uniffi::Object)]
 pub struct EventNotifier {
-    listener: Arc<Mutex<Option<Box<dyn EventListener>>>>,
+    listener: Arc<Mutex<Option<Arc<dyn EventListener>>>>,
 }
 
 impl EventNotifier {
@@ -245,7 +244,7 @@ impl EventNotifier {
 
     pub fn set_listener(&self, listener: Box<dyn EventListener>) {
         let mut lock = self.listener.lock().unwrap();
-        *lock = Some(listener);
+        *lock = Some(Arc::from(listener));
     }
 
     pub fn remove_listener(&self) {
@@ -253,9 +252,11 @@ impl EventNotifier {
         *lock = None;
     }
 
+    /// Calls the listener without holding the lock, so a listener can remove
+    /// or replace itself from its own callback.
     pub fn notify_event(&self, event_data: String) {
-        let lock = self.listener.lock().unwrap();
-        if let Some(listener) = &*lock {
+        let listener = self.listener.lock().unwrap().clone();
+        if let Some(listener) = listener {
             listener.on_event_occurred(event_data);
         }
     }
@@ -271,20 +272,6 @@ pub fn set_event_listener(listener: Box<dyn EventListener>) {
 #[uniffi::export]
 pub fn remove_event_listener() {
     EVENT_NOTIFIER.as_ref().remove_listener();
-}
-
-pub fn start_internal_event_loop() {
-    let event_notifier = EVENT_NOTIFIER.clone();
-    let runtime = TOKIO_RUNTIME.clone();
-    runtime.spawn(async move {
-        let mut interval = time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            event_notifier
-                .as_ref()
-                .notify_event("Internal event triggered".to_string());
-        }
-    });
 }
 
 #[uniffi::export]
@@ -342,7 +329,6 @@ pub fn generate_secret_key() -> Vec<String> {
         Ok(json) => json,
         Err(e) => return create_response_vector(true, format!("Failed to serialize JSON: {}", e)),
     };
-    start_internal_event_loop();
     create_response_vector(false, json_str)
 }
 
@@ -1331,4 +1317,77 @@ pub fn delete_with_session(url: String, session_secret: String) -> Vec<String> {
             Err(e) => create_response_vector(true, format!("Failed to delete: {}", e)),
         }
     })
+}
+
+#[cfg(test)]
+mod event_notifier_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn generate_secret_key_leaves_no_task_behind() {
+        const CHILD: &str = "PUBKYCORE_TASK_COUNT_CHILD";
+        // Other tests share the runtime, so count its tasks in a process
+        // that runs only this test.
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "event_notifier_tests::generate_secret_key_leaves_no_task_behind",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // libtest also exits successfully when --exact matches no test,
+            // so require that exactly this one test ran and passed.
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "child run failed or did not run exactly one test\n\
+                 --- stdout ---\n{stdout}\n--- stderr ---\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let before = TOKIO_RUNTIME.metrics().num_alive_tasks();
+        for _ in 0..200 {
+            assert_eq!(generate_secret_key()[0], "false");
+        }
+        // Before the fix every call left one task running forever.
+        assert_eq!(TOKIO_RUNTIME.metrics().num_alive_tasks(), before);
+    }
+
+    struct RemovesItself {
+        notifier: Arc<EventNotifier>,
+        calls: mpsc::Sender<String>,
+    }
+
+    impl EventListener for RemovesItself {
+        fn on_event_occurred(&self, event_data: String) {
+            self.notifier.remove_listener();
+            let _ = self.calls.send(event_data);
+        }
+    }
+
+    #[test]
+    fn listener_can_remove_itself_from_its_callback() {
+        let notifier = Arc::new(EventNotifier::new());
+        let (calls, received) = mpsc::channel();
+        notifier.set_listener(Box::new(RemovesItself {
+            notifier: notifier.clone(),
+            calls,
+        }));
+        let (done, finished) = mpsc::channel();
+        let notifying = notifier.clone();
+        std::thread::spawn(move || {
+            notifying.notify_event("first".into());
+            notifying.notify_event("second".into());
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notify_event deadlocked");
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), vec!["first"]);
+    }
 }
