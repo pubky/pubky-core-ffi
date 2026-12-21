@@ -6,11 +6,17 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 CC="${CC:-cc}"
-headers=(
-    bindings/ios/pubkycoreFFI.h
-    bindings/ios/PubkyCore.xcframework/ios-arm64/Headers/pubkycoreFFI.h
-    bindings/ios/PubkyCore.xcframework/ios-arm64-simulator/Headers/pubkycoreFFI.h
-)
+headers=(bindings/ios/pubkycoreFFI.h)
+for slice in ios-arm64 ios-arm64-simulator; do
+    root="bindings/ios/PubkyCore.xcframework/$slice/Headers"
+    if [[ -e "$root/module.modulemap" ]]; then
+        echo "FAIL: $slice would overwrite the shared include/module.modulemap" >&2
+        exit 1
+    fi
+    cmp bindings/ios/module.modulemap "$root/pubkycoreFFI/module.modulemap"
+    cmp bindings/ios/pubkycoreFFI.h "$root/pubkycoreFFI/pubkycoreFFI.h"
+    headers+=("$root/pubkycoreFFI/pubkycoreFFI.h")
+done
 legacy="$PWD/tests/bindings/fixtures/uniffi_0_25_header.h"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
