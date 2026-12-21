@@ -108,9 +108,8 @@ impl ClientSettings {
     /// The only place the bindings build a `PubkyHttpClient`.
     ///
     /// The SDK panics on some inputs, for example a testnet host that makes an
-    /// invalid relay URL. Clients are built while the client lock is held, so a
-    /// panic unwinding through it would poison the lock for every later call.
-    /// A panic is reported as a build error instead, and the caller keeps its
+    /// invalid relay URL. Such a panic is returned as a `Build` error, so the
+    /// caller gets an error result instead of an unwinding panic, and keeps its
     /// current client.
     pub(crate) fn build(&self) -> Result<PubkyHttpClient, PubkyCoreError> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_client()))
@@ -371,8 +370,8 @@ mod tests {
     }
 
     /// The SDK panics while building a client for an empty testnet host. The
-    /// panic must not poison the client lock: the current client stays in use
-    /// and later configuration still works.
+    /// rebuild returns a `Build` error instead of unwinding, the current client
+    /// stays in use and later configuration still works.
     #[test]
     fn a_panicking_build_keeps_the_current_client_usable() {
         let client = NetworkClient::new();
@@ -478,10 +477,65 @@ mod tests {
         assert!(!Arc::ptr_eq(&before, &client.get_client()));
     }
 
+    /// Runs `test` again in a child process whose proxy settings exempt
+    /// loopback, and returns `true` inside that child, which then runs the
+    /// test body. The SDK client reads proxy settings from the environment and
+    /// offers no way to turn them off, and changing this process's environment
+    /// would race with other tests. The parent fails the test if the child
+    /// fails, runs no test, or does not finish within its own deadline.
+    fn in_loopback_child(test: &str) -> bool {
+        const CHILD: &str = "PUBKYCORE_LOOPBACK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let existing = ["NO_PROXY", "no_proxy"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .filter(|value| !value.is_empty());
+        let no_proxy = match existing {
+            Some(value) => format!("{value},127.0.0.1,localhost"),
+            None => "127.0.0.1,localhost".to_string(),
+        };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("NO_PROXY", &no_proxy)
+            .env("no_proxy", &no_proxy)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let timed_out = loop {
+            if child.try_wait().unwrap().is_some() {
+                break false;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                break true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // libtest also exits successfully when --exact matches no test, so
+        // require that exactly this one test ran and passed.
+        assert!(
+            !timed_out && out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "child run failed, timed out ({timed_out}) or did not run exactly one test\n\
+             --- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     /// A rebuilt client sends the configured user agent and enforces the
     /// configured deadline after a network switch, not only after `configure`.
     #[test]
     fn switched_client_applies_configured_http_settings() {
+        if !in_loopback_child("client::tests::switched_client_applies_configured_http_settings") {
+            return;
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -497,6 +551,19 @@ mod tests {
         client.switch_network(true).unwrap();
         client.switch_network(false).unwrap();
         let http = client.get_http_client();
+        // Bounds each request independently of the client deadline under
+        // test, so a missing deadline fails the test instead of hanging it.
+        let send = |address: std::net::SocketAddr| {
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    http.request(reqwest::Method::GET, &format!("http://{address}/"))
+                        .send(),
+                )
+                .await
+                .expect("the request outlived the test's own deadline")
+            })
+        };
 
         // Answers once and reports the request head it received.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -515,13 +582,7 @@ mod tests {
                 .unwrap();
             String::from_utf8(head).unwrap().to_ascii_lowercase()
         });
-        let response = runtime
-            .block_on(async {
-                http.request(reqwest::Method::GET, &format!("http://{address}/"))
-                    .send()
-                    .await
-            })
-            .unwrap();
+        let response = send(address).unwrap();
         assert!(response.status().is_success());
         let head = server.join().unwrap();
         assert!(
@@ -535,15 +596,14 @@ mod tests {
         let address = silent.local_addr().unwrap();
         let hold = std::thread::spawn(move || silent.accept().map(|(stream, _)| stream));
         let started = Instant::now();
-        let error = runtime
-            .block_on(async {
-                http.request(reqwest::Method::GET, &format!("http://{address}/"))
-                    .send()
-                    .await
-            })
-            .expect_err("a silent server must time out");
+        let error = send(address).expect_err("a silent server must time out");
         assert!(error.is_timeout(), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
-        drop(hold.join());
+        // The listener thread ends once it accepts, so this also shows that the
+        // timeout came from the silent server rather than a proxy.
+        assert!(
+            hold.is_finished(),
+            "the request never reached the silent server"
+        );
     }
 }

@@ -27,6 +27,7 @@ pub use client::{get_pubky_client, get_pubky_http_client, NetworkClient};
 use {
     client::TEST_HTTP,
     pubky::{Pubky, PubkyHttpClient},
+    std::time::Duration,
 };
 pub use events::*;
 pub use grant_features::*;
@@ -56,7 +57,6 @@ use pubky::{
 use serde_json::json;
 use std::str;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio;
 use tokio::runtime::Runtime;
 

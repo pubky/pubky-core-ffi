@@ -198,6 +198,8 @@ ps2RYQCZqHuOGJm7oFb8CwwgBw==
 
     fn client(roots: rustls::RootCertStore, address: SocketAddr) -> reqwest::Client {
         relay_http_client_builder(roots)
+            // Reach the local fixture even when the environment sets a proxy.
+            .no_proxy()
             .resolve("relay.test", address)
             .build()
             .unwrap()
