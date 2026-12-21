@@ -314,7 +314,15 @@ pub fn dispatch_approve_request(
                 return Err(error);
             }
         };
-        let outcome = approve_open(&mut signer, &keypair, &store, &identity, &request).await;
+        let outcome = approve_open(
+            &mut signer,
+            &keypair,
+            &store,
+            &identity,
+            &request,
+            &dispatch_origin,
+        )
+        .await;
         close(signer, home, &store, &identity, outcome).await
     })
 }
@@ -351,10 +359,9 @@ pub fn dispatch_resume(
                 for (hash, kept) in pending(&store, &identity)? {
                     let live = kept.as_ref().and_then(|kept| {
                         let request = EnrollmentRequest::parse(&kept.url).ok()?;
-                        (request.hash == hash && kept.is_live(unix_now()))
-                            .then_some((request, kept.origin_shown.clone()))
+                        (request.hash == hash && kept.is_live(unix_now())).then_some(request)
                     });
-                    let Some((request, shown)) = live else {
+                    let Some(request) = live else {
                         drop_pending_as_read(&store, &identity, &hash, kept.as_ref())?;
                         continue;
                     };
@@ -370,31 +377,31 @@ pub fn dispatch_resume(
                         Err(error) => return Err(error),
                     }
                     // At the Dispatch its review showed. Without one it can never start.
-                    match shown {
-                        Some(origin) if first.is_none() => first = Some((request, origin)),
-                        Some(_) => {}
-                        None => drop_pending(&store, &identity, &hash)?,
+                    if kept.is_some_and(|kept| kept.origin_shown.is_none()) {
+                        drop_pending(&store, &identity, &hash)?;
+                    } else if first.is_none() {
+                        first = Some(request);
                     }
                 }
-                let Some((request, origin)) = first else {
+                let Some(request) = first else {
                     return Ok(0);
                 };
-                // Checked again just before the first enrollment starts: a revocation that came
-                // in meanwhile stops it.
-                {
+                // Read again just before the first enrollment starts: a revocation that came in
+                // meanwhile stops it, and the latest confirmation says at which Dispatch.
+                let origin = {
                     let _kept = kept_lock();
-                    if !kept_approval(&store, &identity, &request.hash)?
-                        .is_some_and(|kept| kept.is_live(unix_now()))
-                    {
+                    let Some(kept) = kept_approval(&store, &identity, &request.hash)?
+                        .filter(|kept| kept.is_live(unix_now()))
+                    else {
                         return Ok(0);
-                    }
+                    };
                     match stop_revoked(&store, &identity, &request) {
-                        Ok(()) => {}
+                        Ok(()) => kept.origin_shown,
                         Err(error) if is_refusal(&error) => return Ok(0),
                         Err(error) => return Err(error),
                     }
-                }
-                match open_or_create(&store, &keypair, &home, Some(&origin)).await {
+                };
+                match open_or_create(&store, &keypair, &home, origin.as_deref()).await {
                     Ok(signer) => signer,
                     Err(error) => {
                         // Refused for good: nothing kept can finish.
@@ -576,6 +583,7 @@ async fn approve_open(
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &EnrollmentRequest,
+    shown: &str,
 ) -> Result<(), PubkyCoreError> {
     // Read again under the signer's lock: a resume or a revocation may have moved it on.
     stop_if_revoking(store, identity, request).map_err(pending_error)?;
@@ -606,8 +614,9 @@ async fn approve_open(
             "this request was answered through another link: ask the app again",
         ));
     }
-    // Before the signer finishes anything at a Dispatch the user didn't see.
-    if !sent && earlier.consent.is_none() && !at_shown_origin(signer, &kept) {
+    // Before the signer finishes, or an approval it already signed is delivered, at a Dispatch
+    // other than the one the user just saw.
+    if !sent && !at_origin(signer, shown) {
         drop_pending(store, identity, &request.hash).map_err(pending_error)?;
         return Err(refused(
             REFUSED_ORIGIN,
@@ -1158,9 +1167,13 @@ fn asked_paths(caps: &str) -> impl Iterator<Item = &str> {
 /// Whether the identity is enrolled at the Dispatch the user's review showed. An approval kept
 /// without one never goes on.
 fn at_shown_origin(signer: &Signer, kept: &Pending) -> bool {
-    let Some(shown) = &kept.origin_shown else {
-        return false;
-    };
+    kept.origin_shown
+        .as_deref()
+        .is_some_and(|shown| at_origin(signer, shown))
+}
+
+/// Whether the identity is enrolled at `shown`, or nowhere yet.
+fn at_origin(signer: &Signer, shown: &str) -> bool {
     stored_origin(signer).is_none_or(|origin| same_origin(shown, &origin))
 }
 
@@ -3100,13 +3113,14 @@ mod tests {
                 resume_open(&mut signer, &keypair, &store, &identity).await?,
                 0
             );
+            let shown = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
             for url in [
                 link.clone(),
                 link.replace("httprelay.pubky.app", "relay.example.com"),
             ] {
                 let retry = EnrollmentRequest::parse(&url)?;
                 keep_confirmed(&store, &identity, &hash, Pending::confirmed(&url))?;
-                let error = approve_open(&mut signer, &keypair, &store, &identity, &retry)
+                let error = approve_open(&mut signer, &keypair, &store, &identity, &retry, shown)
                     .await
                     .unwrap_err();
                 assert!(error.to_string().contains("dispatch-pending/unconfirmed: "));
@@ -3284,10 +3298,17 @@ mod tests {
         // Confirmed again after its hour, the same request still gets no second grant.
         let request = EnrollmentRequest::parse(&link).unwrap();
         keep_confirmed(&store, &identity, &hash, Pending::confirmed(&link)).unwrap();
-        let error = approve_open(&mut signer, &keypair, &store, &identity, &request)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = approve_open(
+            &mut signer,
+            &keypair,
+            &store,
+            &identity,
+            &request,
+            DISPATCH_ORIGIN,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("dispatch-pending/unconfirmed: "), "{error}");
         assert_eq!(posts.load(SeqCst), 2);
         signer.close().await.unwrap();
@@ -3329,6 +3350,52 @@ mod tests {
         let kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
         assert_eq!(kept.grant, GrantDelivery::Unsent);
         signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_signed_approval_is_not_delivered_at_another_dispatch_than_just_shown() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-retry-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        let key = "cd".repeat(32);
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        // A relay nobody runs.
+        let link = link.replace("https://httprelay.pubky.app/", "http://127.0.0.1:9/");
+        // Signed and published, then the relay didn't answer.
+        run({
+            let (path, key, keypair) = (path.clone(), key.clone(), keypair.clone());
+            let (link, identity) = (link.clone(), identity.clone());
+            async move {
+                let store = open_store(&path, &key)?;
+                let (mut signer, _) = scripted_signer(&store, &keypair).await;
+                let request = EnrollmentRequest::parse(&link)?;
+                let review = signer.review(&request.signed, &request.auth).unwrap();
+                let mut kept = Pending::confirmed(&link);
+                kept.origin_shown = Some(DISPATCH_ORIGIN.into());
+                kept.consent = Some(review.consent());
+                save_pending(&store, &identity, &hash, &kept)?;
+                signer.approve(review).await.unwrap();
+                signer.close().await.map_err(signer_error)
+            }
+        })
+        .unwrap();
+        let error = dispatch_approve_request(
+            link.clone(),
+            hex::encode(keypair.secret_key()),
+            path.clone(),
+            key.clone(),
+            review_json(&link, &identity, false, "https://dispatch.pubky.app"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("dispatch-refused/origin: "), "{error}");
+        let store = open_store(&path, &key).unwrap();
+        assert!(pending(&store, &identity).unwrap().is_empty());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
