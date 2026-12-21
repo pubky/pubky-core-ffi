@@ -27,6 +27,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -974,21 +975,27 @@ async fn send_grant(
 ) -> Result<(), PubkyCoreError> {
     kept.url.clone_from(&request.url);
     kept.grant = GrantDelivery::Unconfirmed;
-    {
-        // A revocation must not slip between checking the app and recording the attempt.
+    let mut send = std::pin::pin!(send);
+    // The SDK makes the grant when it is first polled. Checking the app, recording the attempt
+    // and that poll share the lock, so a revocation saved before the grant exists stops it.
+    let started = std::future::poll_fn(|cx| {
         let _kept = kept_lock();
-        stop_revoked(store, identity, request).map_err(pending_error)?;
-        kept.stop_if_expired().map_err(pending_error)?;
-        put_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
-    }
-    match send.await {
+        Poll::Ready(
+            stop_revoked(store, identity, request)
+                .and_then(|()| kept.stop_if_expired())
+                .and_then(|()| put_pending(store, identity, &request.hash, &kept))
+                .map(|()| send.as_mut().poll(cx)),
+        )
+    })
+    .await
+    .map_err(pending_error)?;
+    let sent = match started {
+        Poll::Ready(sent) => sent,
+        Poll::Pending => send.await,
+    };
+    match sent {
         Ok(()) => kept.grant = GrantDelivery::Sent,
-        // Link and capability validation happen before the SDK posts to the relay.
-        Err(
-            error @ (SdkError::Authentication(pubky::errors::AuthError::Validation(_))
-            | SdkError::Parse(_)
-            | SdkError::Request(RequestError::Validation { .. })),
-        ) => {
+        Err(error) if never_posted(&error) => {
             kept.grant = GrantDelivery::Unsent;
             save_pending(store, identity, &request.hash, &kept).map_err(|_| unconfirmed_grant())?;
             return Err(pending_error(PubkyCoreError::from(error)));
@@ -996,6 +1003,18 @@ async fn send_grant(
         Err(_) => return Err(unconfirmed_grant()),
     }
     save_pending(store, identity, &request.hash, &kept).map_err(|_| unconfirmed_grant())
+}
+
+/// Whether the SDK failed before the relay could have the grant: it checks the link and the
+/// capabilities first, and nothing leaves on a connection that was never made.
+fn never_posted(error: &SdkError) -> bool {
+    match error {
+        SdkError::Authentication(pubky::errors::AuthError::Validation(_))
+        | SdkError::Parse(_)
+        | SdkError::Request(RequestError::Validation { .. }) => true,
+        SdkError::Request(RequestError::Transport(error)) => error.is_connect(),
+        _ => false,
+    }
 }
 
 fn unconfirmed_grant() -> PubkyCoreError {
@@ -3147,7 +3166,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(saved().grant, GrantDelivery::Unsent);
-        send_grant(&store, "me", &request, saved(), async { Ok(()) })
+        // Nobody listens there any more, so the post never left.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap();
+        let unconnected = async {
+            let post = reqwest::Client::new().post(format!("http://{closed}/"));
+            Err(post.send().await.unwrap_err().into())
+        };
+        let error = send_grant(&store, "me", &request, saved(), unconnected)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("dispatch-pending/retry: "));
+        assert_eq!(saved().grant, GrantDelivery::Unsent);
+        let started = async {
+            // A revocation is saved either before the grant starts, which stops it, or after.
+            assert!(KEPT.try_lock().is_err());
+            Ok(())
+        };
+        send_grant(&store, "me", &request, saved(), started)
             .await
             .unwrap();
         assert_eq!(saved().grant, GrantDelivery::Sent);
