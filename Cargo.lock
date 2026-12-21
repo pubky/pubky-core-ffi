@@ -2148,7 +2148,9 @@ name = "pubky-dispatch-client"
 version = "0.1.0"
 source = "git+https://github.com/pubky/pubky-dispatch?rev=40bae79fa479a7aafd2ecd2e21f3c90571771f4a#40bae79fa479a7aafd2ecd2e21f3c90571771f4a"
 dependencies = [
+ "blake3",
  "bytes",
+ "ed25519-dalek",
  "getrandom 0.3.2",
  "http-body-util",
  "hyper",
