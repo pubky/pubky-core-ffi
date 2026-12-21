@@ -87,7 +87,13 @@ impl NetworkClient {
     // An explicit configuration must not start the default network first.
     fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
         let mut guard = self.state.lock().unwrap();
-        let state = guard.get_or_insert_with(|| NetworkState::new(PubkyHttpClient::new().unwrap()));
+        let state = guard.get_or_insert_with(|| {
+            #[cfg(test)]
+            if let Some(http) = TEST_HTTP.get() {
+                return NetworkState::new(http.clone());
+            }
+            NetworkState::new(PubkyHttpClient::new().unwrap())
+        });
         read(state)
     }
 
@@ -166,6 +172,10 @@ mod network_client_tests {
         assert!(!Arc::ptr_eq(&first, &network.get_client()));
     }
 }
+
+// Inject an ephemeral client before the first binding call in isolated tests.
+#[cfg(test)]
+static TEST_HTTP: std::sync::OnceLock<PubkyHttpClient> = std::sync::OnceLock::new();
 
 static NETWORK_CLIENT: Lazy<NetworkClient> = Lazy::new(NetworkClient::new);
 
