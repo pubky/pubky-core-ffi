@@ -252,20 +252,17 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   must approve again.
 - If the signer stops while sending the grant or loses the relay's reply,
   repeating the approval returns `dispatch-pending/unconfirmed`. Check the
-  requesting app before starting a new sign-in. Until expiry or revocation,
-  `dispatch_resume` skips this approval without counting it as delivered.
+  requesting app before starting a new sign-in. `dispatch_resume` skips this
+  approval without counting it as delivered, and keeps it past its hour: only
+  revoking the app removes it.
 - `first-enrollment-held` and `first-account-present` don't clear up on this
   device yet: tell the user instead of offering the approval again.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
-  the app's Homeserver grants. An approval still sending at that moment can
-  hand the app a token it exchanges for a grant later: that grant shows in
-  `list_grants` once the app uses it, which can be any time later. Note each
-  revoked app with the time `dispatch_revoke_app` returned, in Unix seconds as
-  `issued_at` is (read before the call, it can miss the late grant), and after
-  each `dispatch_resume` revoke that app's grants issued at or before it. One
-  approved after, here or on another device whose clock agrees, stays. Drop the
-  note when the user confirms an approval of that app here after the
-  revocation, so a clock corrected since can't sweep it. The revoked approval's App ID is revoked at the Dispatch all the same.
+  the app's Homeserver grants by the exact grant IDs the user chose. A grant sent
+  just before the revocation can appear in `list_grants` later, once the app uses
+  it. Never pick grants to revoke by `client_id` and time: a newer approval of the
+  same app can have the same `issued_at`. The user revokes such a grant like any
+  other in the list. The revoked approval's App ID stays revoked at the Dispatch.
 
 ## Building the SDK
 
