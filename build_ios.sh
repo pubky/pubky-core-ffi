@@ -50,8 +50,10 @@ rename_sqlite() {
     local lib="target/$1/release/libpubkycore.a" out="target/$1/release/renamed"
     rm -rf "$out" && mkdir -p "$out"
     nm -gU "$lib" 2>/dev/null | awk '$3 ~ /^_sqlite3/ { print $3, "_pubkycore" $3 }' | sort -u > "$out/names.txt"
-    # Without debug information: with it a slice comes close to GitHub's file size limit.
+    # Without debug information and bitcode, which no app links: with them a slice comes close to
+    # GitHub's file size limit.
     DYLD_FALLBACK_LIBRARY_PATH="$sysroot/lib" "$objcopy" --strip-debug \
+        --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline \
         --redefine-syms="$out/names.txt" "$lib" "$out/libpubkycore.a"
     if nm -g "$out/libpubkycore.a" 2>/dev/null | grep -q ' _sqlite3'; then
         echo "SQLite symbols keep their names in $1"; exit 1
