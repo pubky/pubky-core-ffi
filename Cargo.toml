@@ -29,17 +29,27 @@ pubky = "0.20.0"
 pubky-common = "0.20.0"
 bip39 = { version = "2.2.0", features = ["rand"] }
 
-# Android-only: pkarr's relay HTTP client (via reqwest 0.13's `rustls` feature) uses
-# rustls-platform-verifier, which must be handed the JVM + app Context once at startup
-# before any TLS handshake. We expose a JNI entrypoint (see src/rustls_init.rs) that the
-# Kotlin wrapper calls. Versions are pinned to match what pubky resolves so the
+# Android-only. reqwest 0.13's `rustls` feature verifies certificates with
+# rustls-platform-verifier for every client not given its own TLS configuration
+# (here the client `get_signup_token` builds). On Android it must be handed the JVM +
+# app Context once at startup, before any TLS handshake; we expose a JNI entrypoint
+# (see src/rustls_init.rs) that the Kotlin wrapper (bindings/android/RustlsInit.kt)
+# calls. Versions are pinned to match what pubky resolves so the
 # rustls-platform-verifier `GLOBAL` static is the same instance across the dep graph.
-# Still required until pkarr's relay client stops using the platform verifier (pkarr #262).
+#
+# rustls and webpki-roots build pkarr's relay client with bundled roots and no
+# revocation check (see src/relay_tls.rs). Both are already in pubky's graph with
+# these features, so no feature changes.
 [target.'cfg(target_os = "android")'.dependencies]
 rustls-platform-verifier = "0.7.0"
 jni = "0.22.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+webpki-roots = "1"
 
 [dev-dependencies]
+# For the relay TLS tests in src/relay_tls.rs.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+webpki-roots = "1"
 tokio = { version = "1.40.0", features = ["full"] }
 serde_json = "1.0.114"
 hex = "0.4.3"
