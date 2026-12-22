@@ -2600,10 +2600,18 @@ mod tests {
     }
 
     fn client_link(client_id: &str, scopes: &[&str]) -> (String, [u8; 32]) {
-        use pubky_dispatch_core::keys::AppKeys;
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        app_link(&keys, client_id, scopes)
+    }
+
+    /// The link of an app that has its keys already, as one that connects again has.
+    fn app_link(
+        keys: &pubky_dispatch_core::keys::AppKeys,
+        client_id: &str,
+        scopes: &[&str],
+    ) -> (String, [u8; 32]) {
         use pubky_dispatch_core::records::{app_record_path, AppRequestBody};
 
-        let keys = AppKeys::generate().unwrap();
         let client = Keypair::random().public_key();
         let secret = [5u8; 32];
         let auth = AuthRequest {
@@ -2612,9 +2620,8 @@ mod tests {
             caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
             secret,
         };
-        let body =
-            AppRequestBody::new(&keys, scopes.iter().map(|s| s.to_string()).collect(), &auth);
-        let request = AppRequest::sign(&keys, body).unwrap();
+        let body = AppRequestBody::new(keys, scopes.iter().map(|s| s.to_string()).collect(), &auth);
+        let request = AppRequest::sign(keys, body).unwrap();
         let signed = URL_SAFE_NO_PAD.encode(serde_json::to_vec(request.signed()).unwrap());
         let link = format!(
             "pubkyauth://signin_grant?caps={}&relay=https://httprelay.pubky.app/inbox/&secret={}&cid={client_id}&cpk={}\
@@ -4483,6 +4490,94 @@ mod tests {
             pubky_dispatch_signer::AppStanding::Removed
         );
         assert!(kept_approval(&store, &identity, &hash).unwrap().is_none());
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a shop asks for: its own requests, its settlements and the contacts.
+    const SHOP: [&str; 3] = [
+        "paykit_request:k3f9mq7x2bta8hnc",
+        "paykit_settlements",
+        "paykit_contacts",
+    ];
+
+    #[test]
+    fn a_shop_link_that_also_asks_for_a_bitcoin_account_is_reviewed() {
+        let (link, hash) = client_link("shop.example", &SHOP);
+        // The account is Bitkit's to answer: it changes nothing about the approval here.
+        let link = format!("{link}&x-bitkit-claim=watch-only-account-v1");
+        assert_eq!(EnrollmentRequest::parse(&link).unwrap().hash, hash);
+        let identity = Keypair::random().public_key().z32();
+        let review =
+            dispatch_review_request(link.clone(), identity, String::new(), String::new()).unwrap();
+        let review: DispatchEnrollmentReview = serde_json::from_str(&review).unwrap();
+        assert_eq!(review.scopes, SHOP);
+        assert_eq!(
+            review.capabilities,
+            format!("/pub/pubky-dispatch/v1/apps/{}.json:rw", review.app_id)
+        );
+    }
+
+    /// The app registers at the Dispatch with its certificate, as it does once it has its claim.
+    fn join(
+        dispatch: &pubky_dispatch_client::testing::ScriptedDispatch,
+        keys: &pubky_dispatch_core::keys::AppKeys,
+        signer: &Signer,
+    ) {
+        use pubky_dispatch_core::ops::OpKind;
+        use pubky_dispatch_core::records::{AppRecord, AppRecordBody};
+
+        let apps = signer.apps().unwrap();
+        let app = apps.iter().find(|app| app.app_id == keys.app_id_bytes());
+        let cert = app.unwrap().cert.as_ref().unwrap();
+        let body = AppRecordBody::new(cert, Vec::new(), cert.issued_at());
+        let record = AppRecord::sign(keys, body).unwrap().signed().clone();
+        dispatch.app_op(keys, OpKind::AppPut { record }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_app_that_connects_again_gets_its_renewed_certificate_and_stays_one_app() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-again-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let (relay, posts) = loopback_relay().await;
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let mut listed = Vec::new();
+        for _ in 0..2 {
+            let sent = posts.load(SeqCst);
+            let (link, hash) = app_link(&keys, "shop.example", &SHOP);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            confirm_and_approve(&mut signer, &keypair, &store, &link)
+                .await
+                .unwrap();
+            assert!(posts.load(SeqCst) > sent);
+            let apps = signer.apps().unwrap();
+            assert_eq!(apps.len(), 1);
+            assert_eq!(apps[0].app_id, keys.app_id_bytes());
+            assert_eq!(
+                enrolled_apps(&store, &identity, "shop.example").unwrap(),
+                [keys.app_id_bytes()]
+            );
+            // The claim it got holds the certificate listed now.
+            let kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+            let sealed = URL_SAFE_NO_PAD
+                .decode(kept.sealed_claim.unwrap().body)
+                .unwrap();
+            let request = EnrollmentRequest::parse(&link).unwrap();
+            let claim = request.open_body(&sealed).unwrap();
+            let approval: serde_json::Value =
+                serde_json::from_slice(&claim[..claim.len() - 64]).unwrap();
+            let cert: SignedDoc = serde_json::from_value(approval["cert"].clone()).unwrap();
+            assert_eq!(Some(cert.doc_hash().unwrap()), apps[0].listed_cert);
+            listed.push(apps[0].listed_cert);
+            join(&dispatch, &keys, &signer);
+        }
+        assert_ne!(listed[0], listed[1]);
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
