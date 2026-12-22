@@ -439,11 +439,6 @@ RustBuffer uniffi_pubkycore_fn_func_delete_with_session(RustBuffer url, RustBuff
 RustBuffer uniffi_pubkycore_fn_func_derive_grant_encryption_key(RustBuffer session_secret, RustBuffer path, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_ACK_APPROVAL
-#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_ACK_APPROVAL
-void uniffi_pubkycore_fn_func_dispatch_ack_approval(RustBuffer auth_url, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_APP_ENROLLED
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_APP_ENROLLED
 int8_t uniffi_pubkycore_fn_func_dispatch_app_enrolled(RustBuffer client_id, RustBuffer public_key, RustBuffer store_dir, RustBuffer store_key, RustCallStatus *_Nonnull out_status
@@ -454,14 +449,9 @@ int8_t uniffi_pubkycore_fn_func_dispatch_app_enrolled(RustBuffer client_id, Rust
 void uniffi_pubkycore_fn_func_dispatch_approve_request(RustBuffer auth_url, RustBuffer secret_key, RustBuffer store_dir, RustBuffer store_key, RustBuffer review, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_AUTH_URL
-#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_AUTH_URL
-RustBuffer uniffi_pubkycore_fn_func_dispatch_auth_url(RustBuffer grant_url, RustBuffer signed_request, RustBuffer dispatch_origin, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_AWAIT_APPROVAL
-#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_AWAIT_APPROVAL
-RustBuffer uniffi_pubkycore_fn_func_dispatch_await_approval(RustBuffer auth_url, uint32_t timeout_secs, RustCallStatus *_Nonnull out_status
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_ENROLLED_APPS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_ENROLLED_APPS
+RustBuffer uniffi_pubkycore_fn_func_dispatch_enrolled_apps(RustBuffer public_key, RustBuffer store_dir, RustBuffer store_key, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_INSTALL_ID
@@ -1129,12 +1119,6 @@ uint16_t uniffi_pubkycore_checksum_func_derive_grant_encryption_key(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ACK_APPROVAL
-#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ACK_APPROVAL
-uint16_t uniffi_pubkycore_checksum_func_dispatch_ack_approval(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_APP_ENROLLED
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_APP_ENROLLED
 uint16_t uniffi_pubkycore_checksum_func_dispatch_app_enrolled(void
@@ -1147,15 +1131,9 @@ uint16_t uniffi_pubkycore_checksum_func_dispatch_approve_request(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AUTH_URL
-#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AUTH_URL
-uint16_t uniffi_pubkycore_checksum_func_dispatch_auth_url(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AWAIT_APPROVAL
-#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AWAIT_APPROVAL
-uint16_t uniffi_pubkycore_checksum_func_dispatch_await_approval(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ENROLLED_APPS
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ENROLLED_APPS
+uint16_t uniffi_pubkycore_checksum_func_dispatch_enrolled_apps(void
     
 );
 #endif
