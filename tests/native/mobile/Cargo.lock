@@ -3728,6 +3728,7 @@ dependencies = [
  "pubky-dispatch-store-sqlite",
  "pubky-testnet",
  "reqwest 0.13.4",
+ "rustls",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -3739,6 +3740,7 @@ dependencies = [
  "tokio-util",
  "uniffi",
  "url",
+ "webpki-roots 1.0.8",
  "zeroize",
 ]
 
