@@ -509,11 +509,15 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_restore() != 47876:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 46676:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 33718:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_take_over_signing() != 17006:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -932,6 +936,14 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_restore.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_restore.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_resume.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -955,6 +967,13 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app.restype = ctypes.c_int8
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_take_over_signing.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_take_over_signing.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_generate_mnemonic_phrase.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -1583,6 +1602,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps.restype = ctype
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_restore.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_restore.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_resume.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_resume.restype = ctypes.c_uint16
@@ -1592,6 +1614,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_review_request.restype = ctyp
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_revoke_app.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_revoke_app.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_take_over_signing.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_take_over_signing.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.restype = ctypes.c_uint16
@@ -4508,6 +4533,41 @@ def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> 
         _UniffiConverterString.lower(store_key)))
 
 
+def dispatch_restore(secret_key: "str",store_dir: "str",store_key: "str",remembered: "typing.Optional[str]") -> "str":
+    """
+    Have this install sign for the identity of `secret_key` again after its records got lost, for
+    example by a reinstall. Call it as part of the user's own action, which confirms it: restoring
+    the identity in this app, or signing in with it.
+
+    It restores only when the newest `identity.json` names `remembered`, the ID that
+    [`dispatch_install_id`] gave before, or this install. The signer's backup is used. Only when that
+    is missing, unreadable or still stale at a second try does it go on with the identity key alone.
+
+    Returns JSON:
+    - `state`: `signing`, `other` when another install signs for the identity and nothing was done,
+    or `none` when the identity has no Dispatch account;
+    - `reconnect`: the client IDs of the apps that still have a Homeserver grant and no Dispatch
+    enrollment any more, so the user connects them again.
+
+    After an error or an interruption, call it again: it finishes what it started. A version it
+    signed before that, [`dispatch_resume`] delivers too.
+    """
+
+    _UniffiConverterString.check_lower(secret_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    _UniffiConverterOptionalString.check_lower(remembered)
+    
+    return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_restore,
+        _UniffiConverterString.lower(secret_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key),
+        _UniffiConverterOptionalString.lower(remembered)))
+
+
 def dispatch_resume(secret_key: "str",store_dir: "str",store_key: "str") -> "int":
     """
     Finish the approvals of this identity that were confirmed but not delivered, then run the
@@ -4570,6 +4630,29 @@ def dispatch_revoke_app(client_id: "str",secret_key: "str",store_dir: "str",stor
     
     return _UniffiConverterBool.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app,
         _UniffiConverterString.lower(client_id),
+        _UniffiConverterString.lower(secret_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key)))
+
+
+def dispatch_take_over_signing(secret_key: "str",store_dir: "str",store_key: "str") -> "str":
+    """
+    Take the identity of `secret_key` over from the app or device that signs for it now. That one
+    stops signing, and the apps the user connected stay connected. Call it only as the user's own
+    action, which confirms it.
+
+    Also the way on after `other-signer`, `first-account-present` and `first-enrollment-changed`.
+    It goes on, answers and is called again like [`dispatch_restore`], except that `state` is never
+    `other`.
+    """
+
+    _UniffiConverterString.check_lower(secret_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_take_over_signing,
         _UniffiConverterString.lower(secret_key),
         _UniffiConverterString.lower(store_dir),
         _UniffiConverterString.lower(store_key)))
@@ -5150,9 +5233,11 @@ __all__ = [
     "dispatch_approve_request",
     "dispatch_enrolled_apps",
     "dispatch_install_id",
+    "dispatch_restore",
     "dispatch_resume",
     "dispatch_review_request",
     "dispatch_revoke_app",
+    "dispatch_take_over_signing",
     "generate_mnemonic_phrase",
     "generate_mnemonic_phrase_and_keypair",
     "generate_secret_key",
