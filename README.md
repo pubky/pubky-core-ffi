@@ -212,7 +212,9 @@ same call. The retry delay can outlast the confirmation.
 
 Stopping delivery leaves the published App ID in place. If a new app
 cannot receive its approval and never delivered its app record, it cannot
-renew: it asks again with a new App ID. A revoked App ID cannot be reused.
+renew. Offer the user to revoke it, then the app asks again with a new App
+ID. In this order: revoking goes by client ID, so later it would remove the
+new enrollment too. A revoked App ID cannot be reused.
 
 The client reads up to six pieces at once under one timeout, enforcing
 each expected length as bytes arrive. The original channel must return
