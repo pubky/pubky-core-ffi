@@ -10,6 +10,10 @@ mod keypair;
 mod locks;
 #[cfg(target_os = "android")]
 mod rustls_init;
+mod session;
+pub use session::*;
+mod transfers;
+pub use transfers::*;
 mod storage;
 mod tests;
 mod types;
@@ -91,10 +95,12 @@ static TOKIO_RUNTIME: Lazy<Arc<Runtime>> =
 struct GrantAuthFlowSlot {
     flow: Option<PubkyGrantAuthFlow>,
     generation: u64,
+    cancelled: tokio_util::sync::CancellationToken,
 }
 
 impl GrantAuthFlowSlot {
     fn replace(&mut self, flow: Option<PubkyGrantAuthFlow>) {
+        std::mem::take(&mut self.cancelled).cancel();
         self.generation = self.generation.wrapping_add(1);
         self.flow = flow;
     }
@@ -588,7 +594,11 @@ pub fn sign_in_grant(secret_key: String, client_id: String) -> Vec<String> {
 pub fn sign_out(session_secret: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let pubky_client = get_pubky_client();
+        let (pubky_client, registry) = NETWORK_CLIENT.scope();
+        registry
+            .lock()
+            .unwrap()
+            .forget(session::key(&session_secret));
 
         let session = match pubky_client.restore_session(&session_secret).await {
             Ok(session) => session,
@@ -609,8 +619,8 @@ pub fn sign_out(session_secret: String) -> Vec<String> {
 
 #[uniffi::export]
 pub fn list_grants(session_secret: String) -> Result<String, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
-        let session = get_pubky_client().restore_session(&session_secret).await?;
+    storage::with_session(&session_secret, async {
+        let session = storage::restore_session(&session_secret).await?;
         let grants = GrantManager::new(&session).list().await?;
         Ok(serde_json::to_string(&grants)?)
     })
@@ -625,8 +635,7 @@ pub fn revoke_grant(session_secret: String, grant_id: String) -> Vec<String> {
 
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let pubky_client = get_pubky_client();
-        let session = match pubky_client.restore_session(&session_secret).await {
+        let session = match storage::restore_session(&session_secret).await {
             Ok(session) => session,
             Err(error) => {
                 return create_response_vector(true, format!("Failed to import session: {}", error))
@@ -636,6 +645,7 @@ pub fn revoke_grant(session_secret: String, grant_id: String) -> Vec<String> {
         match GrantManager::new(&session).revoke(&grant_id).await {
             Ok(()) => create_response_vector(false, "Grant revoked".to_string()),
             Err(error) => {
+                session::forget_if_sdk_rejected(&session_secret, &error);
                 create_response_vector(true, format!("Failed to revoke grant: {}", error))
             }
         }
@@ -646,8 +656,7 @@ pub fn revoke_grant(session_secret: String, grant_id: String) -> Vec<String> {
 pub fn revalidate_session(session_secret: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let pubky_client = get_pubky_client();
-        let session = match pubky_client.restore_session(&session_secret).await {
+        let session = match storage::restore_session(&session_secret).await {
             Ok(session) => session,
             Err(error) => {
                 return create_response_vector(true, format!("Failed to import session: {}", error))
@@ -674,11 +683,15 @@ pub fn revalidate_session(session_secret: String) -> Vec<String> {
                     Err(error) => create_response_vector(true, error),
                 }
             }
-            Ok(None) => create_response_vector(
-                true,
-                "Session is no longer valid (expired or invalidated)".to_string(),
-            ),
+            Ok(None) => {
+                forget_session(session_secret.clone());
+                create_response_vector(
+                    true,
+                    "Session is no longer valid (expired or invalidated)".to_string(),
+                )
+            }
             Err(error) => {
+                session::forget_if_sdk_rejected(&session_secret, &error);
                 create_response_vector(true, format!("Failed to revalidate session: {}", error))
             }
         }
@@ -1155,17 +1168,7 @@ pub fn await_auth_approval() -> Vec<String> {
 pub fn await_grant_auth_approval() -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let flow = {
-            let mut guard = GRANT_AUTH_FLOW.lock().unwrap();
-            guard.flow.take()
-        };
-
-        let flow = match flow {
-            Some(f) => f,
-            None => return create_response_vector(true, "No auth flow in progress".to_string()),
-        };
-
-        match flow.await_approval().await {
+        match auth_flow::wait_legacy().await {
             Ok(session) => {
                 let grant_secret = match export_grant_session_secret(&session).await {
                     Ok(secret) => secret,
@@ -1178,6 +1181,9 @@ pub fn await_grant_auth_approval() -> Vec<String> {
                     };
                 create_response_vector(false, session_data)
             }
+            Err(PubkyCoreError::State { .. }) => {
+                create_response_vector(true, "No auth flow in progress".into())
+            }
             Err(e) => create_response_vector(true, format!("Auth approval failed: {}", e)),
         }
     })
@@ -1188,8 +1194,7 @@ pub fn put_with_session(url: String, content: String, session_secret: String) ->
     let runtime = TOKIO_RUNTIME.clone();
     let content_bytes = content.into_bytes();
     runtime.block_on(async {
-        let pubky_client = get_pubky_client();
-        let session = match pubky_client.restore_session(&session_secret).await {
+        let session = match storage::restore_session(&session_secret).await {
             Ok(s) => s,
             Err(e) => {
                 return create_response_vector(true, format!("Failed to import session: {}", e))
@@ -1205,7 +1210,10 @@ pub fn put_with_session(url: String, content: String, session_secret: String) ->
 
         match session.storage().put(path, content_bytes).await {
             Ok(_) => create_response_vector(false, trimmed_url.to_string()),
-            Err(e) => create_response_vector(true, format!("Failed to put: {}", e)),
+            Err(e) => {
+                session::forget_if_sdk_rejected(&session_secret, &e);
+                create_response_vector(true, format!("Failed to put: {}", e))
+            }
         }
     })
 }
@@ -1214,8 +1222,7 @@ pub fn put_with_session(url: String, content: String, session_secret: String) ->
 pub fn delete_with_session(url: String, session_secret: String) -> Vec<String> {
     let runtime = TOKIO_RUNTIME.clone();
     runtime.block_on(async {
-        let pubky_client = get_pubky_client();
-        let session = match pubky_client.restore_session(&session_secret).await {
+        let session = match storage::restore_session(&session_secret).await {
             Ok(s) => s,
             Err(e) => {
                 return create_response_vector(true, format!("Failed to import session: {}", e))
@@ -1231,7 +1238,10 @@ pub fn delete_with_session(url: String, session_secret: String) -> Vec<String> {
 
         match session.storage().delete(path).await {
             Ok(_) => create_response_vector(false, "Deleted successfully".to_string()),
-            Err(e) => create_response_vector(true, format!("Failed to delete: {}", e)),
+            Err(e) => {
+                session::forget_if_sdk_rejected(&session_secret, &e);
+                create_response_vector(true, format!("Failed to delete: {}", e))
+            }
         }
     })
 }

@@ -31,6 +31,13 @@ import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 // This is a helper for safely working with byte buffers returned from the Rust code.
 // A rust-owned buffer is represented by its capacity, its current length, and a
@@ -922,6 +929,50 @@ internal open class UniffiVTableCallbackInterfacePubkyEventStreamListener(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -947,6 +998,8 @@ fun uniffi_pubkycore_checksum_func_await_grant_auth_approval(
 ): Short
 fun uniffi_pubkycore_checksum_func_await_grant_auth_flow(
 ): Short
+fun uniffi_pubkycore_checksum_func_begin_auth_flow(
+): Short
 fun uniffi_pubkycore_checksum_func_cancel_grant_auth_flow(
 ): Short
 fun uniffi_pubkycore_checksum_func_configure_client(
@@ -964,6 +1017,8 @@ fun uniffi_pubkycore_checksum_func_delete_file(
 fun uniffi_pubkycore_checksum_func_delete_with_session(
 ): Short
 fun uniffi_pubkycore_checksum_func_derive_grant_encryption_key(
+): Short
+fun uniffi_pubkycore_checksum_func_forget_session(
 ): Short
 fun uniffi_pubkycore_checksum_func_generate_mnemonic_phrase(
 ): Short
@@ -991,15 +1046,21 @@ fun uniffi_pubkycore_checksum_func_list_grants(
 ): Short
 fun uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair(
 ): Short
+fun uniffi_pubkycore_checksum_func_open_session(
+): Short
 fun uniffi_pubkycore_checksum_func_parse_auth_url(
 ): Short
 fun uniffi_pubkycore_checksum_func_parse_deep_link(
 ): Short
 fun uniffi_pubkycore_checksum_func_poll_grant_auth_flow(
 ): Short
+fun uniffi_pubkycore_checksum_func_public_download_file(
+): Short
 fun uniffi_pubkycore_checksum_func_public_exists(
 ): Short
 fun uniffi_pubkycore_checksum_func_public_get_bytes(
+): Short
+fun uniffi_pubkycore_checksum_func_public_get_bytes_limited(
 ): Short
 fun uniffi_pubkycore_checksum_func_public_list(
 ): Short
@@ -1022,6 +1083,8 @@ fun uniffi_pubkycore_checksum_func_resolve(
 fun uniffi_pubkycore_checksum_func_resolve_https(
 ): Short
 fun uniffi_pubkycore_checksum_func_restore_grant_auth_flow(
+): Short
+fun uniffi_pubkycore_checksum_func_resume_auth_flow(
 ): Short
 fun uniffi_pubkycore_checksum_func_revalidate_session(
 ): Short
@@ -1076,6 +1139,34 @@ fun uniffi_pubkycore_checksum_func_switch_network(
 fun uniffi_pubkycore_checksum_func_validate_mnemonic_phrase(
 ): Short
 fun uniffi_pubkycore_checksum_func_verify_custom_grant_proof(
+): Short
+fun uniffi_pubkycore_checksum_method_nativeauthflow_cancel(
+): Short
+fun uniffi_pubkycore_checksum_method_nativeauthflow_poll_approval(
+): Short
+fun uniffi_pubkycore_checksum_method_nativeauthflow_save(
+): Short
+fun uniffi_pubkycore_checksum_method_nativeauthflow_wait_for_approval(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_delete(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_download_file(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_exists(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_export_secret(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_get_bytes(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_list(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_public_key(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_put_bytes(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_stats(
+): Short
+fun uniffi_pubkycore_checksum_method_nativesession_upload_file(
 ): Short
 fun uniffi_pubkycore_checksum_method_pubkystoragelock_delete(
 ): Short
@@ -1150,6 +1241,42 @@ internal interface UniffiLib : Library {
 ): Pointer
 fun uniffi_pubkycore_fn_free_eventnotifier(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_pubkycore_fn_clone_nativeauthflow(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Pointer
+fun uniffi_pubkycore_fn_free_nativeauthflow(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_pubkycore_fn_method_nativeauthflow_cancel(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_pubkycore_fn_method_nativeauthflow_poll_approval(`ptr`: Pointer,
+): Long
+fun uniffi_pubkycore_fn_method_nativeauthflow_save(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_method_nativeauthflow_wait_for_approval(`ptr`: Pointer,
+): Long
+fun uniffi_pubkycore_fn_clone_nativesession(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Pointer
+fun uniffi_pubkycore_fn_free_nativesession(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_pubkycore_fn_method_nativesession_delete(`ptr`: Pointer,`path`: RustBuffer.ByValue,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_download_file(`ptr`: Pointer,`path`: RustBuffer.ByValue,`destination`: RustBuffer.ByValue,`maxBytes`: Long,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_exists(`ptr`: Pointer,`path`: RustBuffer.ByValue,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_export_secret(`ptr`: Pointer,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_get_bytes(`ptr`: Pointer,`path`: RustBuffer.ByValue,`maxBytes`: Long,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_list(`ptr`: Pointer,`path`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_public_key(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_method_nativesession_put_bytes(`ptr`: Pointer,`path`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_stats(`ptr`: Pointer,`path`: RustBuffer.ByValue,
+): Long
+fun uniffi_pubkycore_fn_method_nativesession_upload_file(`ptr`: Pointer,`path`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,
+): Long
 fun uniffi_pubkycore_fn_clone_pubkystoragelock(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Pointer
 fun uniffi_pubkycore_fn_free_pubkystoragelock(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1178,6 +1305,8 @@ fun uniffi_pubkycore_fn_func_await_grant_auth_approval(uniffi_out_err: UniffiRus
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_await_grant_auth_flow(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_begin_auth_flow(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Pointer
 fun uniffi_pubkycore_fn_func_cancel_grant_auth_flow(uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_pubkycore_fn_func_configure_client(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1196,6 +1325,8 @@ fun uniffi_pubkycore_fn_func_delete_with_session(`url`: RustBuffer.ByValue,`sess
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_derive_grant_encryption_key(`sessionSecret`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_forget_session(`sessionSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_pubkycore_fn_func_generate_mnemonic_phrase(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_generate_mnemonic_phrase_and_keypair(uniffi_out_err: UniffiRustCallStatus, 
@@ -1222,16 +1353,22 @@ fun uniffi_pubkycore_fn_func_list_grants(`sessionSecret`: RustBuffer.ByValue,uni
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_mnemonic_phrase_to_keypair(`mnemonicPhrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_open_session(`sessionSecret`: RustBuffer.ByValue,
+): Long
 fun uniffi_pubkycore_fn_func_parse_auth_url(`url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_parse_deep_link(`url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_poll_grant_auth_flow(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_public_download_file(`address`: RustBuffer.ByValue,`destination`: RustBuffer.ByValue,`maxBytes`: Long,
+): Long
 fun uniffi_pubkycore_fn_func_public_exists(`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_pubkycore_fn_func_public_get_bytes(`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_public_get_bytes_limited(`address`: RustBuffer.ByValue,`maxBytes`: Long,
+): Long
 fun uniffi_pubkycore_fn_func_public_list(`address`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_public_stats(`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1254,6 +1391,8 @@ fun uniffi_pubkycore_fn_func_resolve_https(`publicKey`: RustBuffer.ByValue,uniff
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_restore_grant_auth_flow(`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_resume_auth_flow(`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Pointer
 fun uniffi_pubkycore_fn_func_revalidate_session(`sessionSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_revoke_grant(`sessionSecret`: RustBuffer.ByValue,`grantId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1449,6 +1588,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_await_grant_auth_flow() != 22459.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_func_begin_auth_flow() != 57268.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_func_cancel_grant_auth_flow() != 6340.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1474,6 +1616,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_func_forget_session() != 57329.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398.toShort()) {
@@ -1515,6 +1660,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair() != 59088.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_func_open_session() != 41796.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_func_parse_auth_url() != 47180.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1524,10 +1672,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_poll_grant_auth_flow() != 37294.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_func_public_download_file() != 1763.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_func_public_exists() != 25987.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_public_get_bytes() != 9342.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_func_public_get_bytes_limited() != 6883.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_public_list() != 50453.toShort()) {
@@ -1561,6 +1715,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_restore_grant_auth_flow() != 51482.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_func_resume_auth_flow() != 8292.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_revalidate_session() != 12593.toShort()) {
@@ -1644,6 +1801,48 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_verify_custom_grant_proof() != 56177.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_method_nativeauthflow_cancel() != 3121.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativeauthflow_poll_approval() != 50910.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativeauthflow_save() != 1419.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativeauthflow_wait_for_approval() != 52996.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_delete() != 27121.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_download_file() != 21328.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_exists() != 24393.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_export_secret() != 29579.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_get_bytes() != 50782.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_list() != 14950.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_public_key() != 22929.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_put_bytes() != 30834.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_stats() != 60242.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_method_nativesession_upload_file() != 9905.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_method_pubkystoragelock_delete() != 553.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1681,6 +1880,46 @@ public fun uniffiEnsureInitialized() {
 }
 
 // Async support
+// Async return type handlers
+
+internal const val UNIFFI_RUST_FUTURE_POLL_READY = 0.toByte()
+internal const val UNIFFI_RUST_FUTURE_POLL_MAYBE_READY = 1.toByte()
+
+internal val uniffiContinuationHandleMap = UniffiHandleMap<CancellableContinuation<Byte>>()
+
+// FFI type for Rust future continuations
+internal object uniffiRustFutureContinuationCallbackImpl: UniffiRustFutureContinuationCallback {
+    override fun callback(data: Long, pollResult: Byte) {
+        uniffiContinuationHandleMap.remove(data).resume(pollResult)
+    }
+}
+
+internal suspend fun<T, F, E: kotlin.Exception> uniffiRustCallAsync(
+    rustFuture: Long,
+    pollFunc: (Long, UniffiRustFutureContinuationCallback, Long) -> Unit,
+    completeFunc: (Long, UniffiRustCallStatus) -> F,
+    freeFunc: (Long) -> Unit,
+    liftFunc: (F) -> T,
+    errorHandler: UniffiRustCallStatusErrorHandler<E>
+): T {
+    try {
+        do {
+            val pollResult = suspendCancellableCoroutine<Byte> { continuation ->
+                pollFunc(
+                    rustFuture,
+                    uniffiRustFutureContinuationCallbackImpl,
+                    uniffiContinuationHandleMap.insert(continuation)
+                )
+            }
+        } while (pollResult != UNIFFI_RUST_FUTURE_POLL_READY);
+
+        return liftFunc(
+            uniffiRustCallWithError(errorHandler, { status -> completeFunc(rustFuture, status) })
+        )
+    } finally {
+        freeFunc(rustFuture)
+    }
+}
 
 // Public interface members begin here.
 
@@ -2229,6 +2468,775 @@ public object FfiConverterTypeEventNotifier: FfiConverter<EventNotifier, Pointer
     override fun allocationSize(value: EventNotifier) = 8UL
 
     override fun write(value: EventNotifier, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * One independent grant request. Save before waiting if it must survive a restart.
+ */
+public interface NativeAuthFlowInterface {
+    
+    fun `cancel`()
+    
+    suspend fun `pollApproval`(): NativeSession?
+    
+    fun `save`(): GrantAuthFlowStateRecord
+    
+    suspend fun `waitForApproval`(): NativeSession
+    
+    companion object
+}
+
+/**
+ * One independent grant request. Save before waiting if it must survive a restart.
+ */
+open class NativeAuthFlow: Disposable, AutoCloseable, NativeAuthFlowInterface
+{
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_pubkycore_fn_free_nativeauthflow(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_clone_nativeauthflow(pointer!!, status)
+        }
+    }
+
+    override fun `cancel`()
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativeauthflow_cancel(
+        it, _status)
+}
+    }
+    
+    
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `pollApproval`() : NativeSession? {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativeauthflow_poll_approval(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterOptionalTypeNativeSession.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(PubkyCoreException::class)override fun `save`(): GrantAuthFlowStateRecord {
+            return FfiConverterTypeGrantAuthFlowStateRecord.lift(
+    callWithPointer {
+    uniffiRustCallWithError(PubkyCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativeauthflow_save(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `waitForApproval`() : NativeSession {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativeauthflow_wait_for_approval(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_pointer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_pointer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_pointer(future) },
+        // lift function
+        { FfiConverterTypeNativeSession.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+
+    
+    
+    companion object
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeAuthFlow: FfiConverter<NativeAuthFlow, Pointer> {
+
+    override fun lower(value: NativeAuthFlow): Pointer {
+        return value.callWithPointer { it }
+    }
+
+    override fun lift(value: Pointer): NativeAuthFlow {
+        return NativeAuthFlow(value)
+    }
+
+    override fun read(buf: ByteBuffer): NativeAuthFlow {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: NativeAuthFlow) = 8UL
+
+    override fun write(value: NativeAuthFlow, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * A live SDK session. Release the object to drop the caller's reference.
+ * All operations stay on the original network.
+ */
+public interface NativeSessionInterface {
+    
+    suspend fun `delete`(`path`: kotlin.String)
+    
+    suspend fun `downloadFile`(`path`: kotlin.String, `destination`: kotlin.String, `maxBytes`: kotlin.ULong)
+    
+    suspend fun `exists`(`path`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Store the returned credential only in secure storage.
+     */
+    suspend fun `exportSecret`(): kotlin.String
+    
+    suspend fun `getBytes`(`path`: kotlin.String, `maxBytes`: kotlin.ULong): kotlin.ByteArray
+    
+    suspend fun `list`(`path`: kotlin.String, `options`: StorageListOptions): StorageListPage
+    
+    fun `publicKey`(): kotlin.String
+    
+    suspend fun `putBytes`(`path`: kotlin.String, `content`: kotlin.ByteArray)
+    
+    suspend fun `stats`(`path`: kotlin.String): StorageResourceStats?
+    
+    /**
+     * Stream once. A transport failure may leave the remote outcome unknown.
+     */
+    suspend fun `uploadFile`(`path`: kotlin.String, `source`: kotlin.String)
+    
+    companion object
+}
+
+/**
+ * A live SDK session. Release the object to drop the caller's reference.
+ * All operations stay on the original network.
+ */
+open class NativeSession: Disposable, AutoCloseable, NativeSessionInterface
+{
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_pubkycore_fn_free_nativesession(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_clone_nativesession(pointer!!, status)
+        }
+    }
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `delete`(`path`: kotlin.String) {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_delete(
+                thisPtr,
+                FfiConverterString.lower(`path`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_void(future) },
+        // lift function
+        { Unit },
+        
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `downloadFile`(`path`: kotlin.String, `destination`: kotlin.String, `maxBytes`: kotlin.ULong) {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_download_file(
+                thisPtr,
+                FfiConverterString.lower(`path`),FfiConverterString.lower(`destination`),FfiConverterULong.lower(`maxBytes`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_void(future) },
+        // lift function
+        { Unit },
+        
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `exists`(`path`: kotlin.String) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_exists(
+                thisPtr,
+                FfiConverterString.lower(`path`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Store the returned credential only in secure storage.
+     */
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `exportSecret`() : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_export_secret(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `getBytes`(`path`: kotlin.String, `maxBytes`: kotlin.ULong) : kotlin.ByteArray {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_get_bytes(
+                thisPtr,
+                FfiConverterString.lower(`path`),FfiConverterULong.lower(`maxBytes`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterByteArray.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `list`(`path`: kotlin.String, `options`: StorageListOptions) : StorageListPage {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_list(
+                thisPtr,
+                FfiConverterString.lower(`path`),FfiConverterTypeStorageListOptions.lower(`options`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeStorageListPage.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    override fun `publicKey`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_public_key(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `putBytes`(`path`: kotlin.String, `content`: kotlin.ByteArray) {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_put_bytes(
+                thisPtr,
+                FfiConverterString.lower(`path`),FfiConverterByteArray.lower(`content`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_void(future) },
+        // lift function
+        { Unit },
+        
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `stats`(`path`: kotlin.String) : StorageResourceStats? {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_stats(
+                thisPtr,
+                FfiConverterString.lower(`path`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterOptionalTypeStorageResourceStats.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Stream once. A transport failure may leave the remote outcome unknown.
+     */
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `uploadFile`(`path`: kotlin.String, `source`: kotlin.String) {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_pubkycore_fn_method_nativesession_upload_file(
+                thisPtr,
+                FfiConverterString.lower(`path`),FfiConverterString.lower(`source`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_void(future) },
+        // lift function
+        { Unit },
+        
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
+    
+
+    
+    
+    companion object
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeSession: FfiConverter<NativeSession, Pointer> {
+
+    override fun lower(value: NativeSession): Pointer {
+        return value.callWithPointer { it }
+    }
+
+    override fun lift(value: Pointer): NativeSession {
+        return NativeSession(value)
+    }
+
+    override fun read(buf: ByteBuffer): NativeSession {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: NativeSession) = 8UL
+
+    override fun write(value: NativeSession, buf: ByteBuffer) {
         // The Rust code always expects pointers written as 8 bytes,
         // and will fail to compile if they don't fit.
         buf.putLong(Pointer.nativeValue(lower(value)))
@@ -3516,6 +4524,20 @@ sealed class PubkyCoreException: kotlin.Exception() {
             get() = "limit=${ `limit` }, details=${ `details` }"
     }
     
+    class FileIo(
+        
+        val `details`: kotlin.String
+        ) : PubkyCoreException() {
+        override val message
+            get() = "details=${ `details` }"
+    }
+    
+    class Cancelled(
+        ) : PubkyCoreException() {
+        override val message
+            get() = ""
+    }
+    
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<PubkyCoreException> {
         override fun lift(error_buf: RustBuffer.ByValue): PubkyCoreException = FfiConverterTypePubkyCoreError.lift(error_buf)
@@ -3571,6 +4593,10 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
                 FfiConverterULong.read(buf),
                 FfiConverterString.read(buf),
                 )
+            12 -> PubkyCoreException.FileIo(
+                FfiConverterString.read(buf),
+                )
+            13 -> PubkyCoreException.Cancelled()
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -3638,6 +4664,15 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
                 + FfiConverterULong.allocationSize(value.`limit`)
                 + FfiConverterString.allocationSize(value.`details`)
             )
+            is PubkyCoreException.FileIo -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`details`)
+            )
+            is PubkyCoreException.Cancelled -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
         }
     }
 
@@ -3702,6 +4737,15 @@ public object FfiConverterTypePubkyCoreError : FfiConverterRustBuffer<PubkyCoreE
                 buf.putInt(11)
                 FfiConverterULong.write(value.`limit`, buf)
                 FfiConverterString.write(value.`details`, buf)
+                Unit
+            }
+            is PubkyCoreException.FileIo -> {
+                buf.putInt(12)
+                FfiConverterString.write(value.`details`, buf)
+                Unit
+            }
+            is PubkyCoreException.Cancelled -> {
+                buf.putInt(13)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -4200,6 +5244,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeNativeSession: FfiConverterRustBuffer<NativeSession?> {
+    override fun read(buf: ByteBuffer): NativeSession? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeNativeSession.read(buf)
+    }
+
+    override fun allocationSize(value: NativeSession?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeNativeSession.allocationSize(value)
+        }
+    }
+
+    override fun write(value: NativeSession?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeNativeSession.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeStorageResourceStats: FfiConverterRustBuffer<StorageResourceStats?> {
     override fun read(buf: ByteBuffer): StorageResourceStats? {
         if (buf.get().toInt() == 0) {
@@ -4436,7 +5512,15 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
             FfiConverterTypeEventStreamUser.write(it, buf)
         }
     }
-} fun `auth`(`url`: kotlin.String, `secretKey`: kotlin.String): List<kotlin.String> {
+}
+
+
+
+
+
+
+
+ fun `auth`(`url`: kotlin.String, `secretKey`: kotlin.String): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_auth(
@@ -4484,6 +5568,16 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     uniffiRustCallWithError(PubkyCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_await_grant_auth_flow(
         _status)
+}
+    )
+    }
+    
+
+    @Throws(PubkyCoreException::class) fun `beginAuthFlow`(`config`: GrantAuthFlowConfig): NativeAuthFlow {
+            return FfiConverterTypeNativeAuthFlow.lift(
+    uniffiRustCallWithError(PubkyCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_begin_auth_flow(
+        FfiConverterTypeGrantAuthFlowConfig.lower(`config`),_status)
 }
     )
     }
@@ -4580,6 +5674,18 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
 }
     )
     }
+    
+
+        /**
+         * Stop reusing this grant for future imports on the current client.
+         * Already issued handles stay usable until dropped or remotely revoked.
+         */ fun `forgetSession`(`sessionSecret`: kotlin.String)
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_forget_session(
+        FfiConverterString.lower(`sessionSecret`),_status)
+}
+    
     
  fun `generateMnemonicPhrase`(): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
@@ -4713,6 +5819,21 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     )
     }
     
+
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+     suspend fun `openSession`(`sessionSecret`: kotlin.String) : NativeSession {
+        return uniffiRustCallAsync(
+        UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_open_session(FfiConverterString.lower(`sessionSecret`),),
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_pointer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_pointer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_pointer(future) },
+        // lift function
+        { FfiConverterTypeNativeSession.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
  fun `parseAuthUrl`(`url`: kotlin.String): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
     uniffiRustCall() { _status ->
@@ -4745,6 +5866,22 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     }
     
 
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+     suspend fun `publicDownloadFile`(`address`: kotlin.String, `destination`: kotlin.String, `maxBytes`: kotlin.ULong) {
+        return uniffiRustCallAsync(
+        UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_public_download_file(FfiConverterString.lower(`address`),FfiConverterString.lower(`destination`),FfiConverterULong.lower(`maxBytes`),),
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_void(future) },
+        // lift function
+        { Unit },
+        
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
+
     @Throws(PubkyCoreException::class) fun `publicExists`(`address`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(PubkyCoreException) { _status ->
@@ -4767,6 +5904,21 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     )
     }
     
+
+    @Throws(PubkyCoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+     suspend fun `publicGetBytesLimited`(`address`: kotlin.String, `maxBytes`: kotlin.ULong) : kotlin.ByteArray {
+        return uniffiRustCallAsync(
+        UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_public_get_bytes_limited(FfiConverterString.lower(`address`),FfiConverterULong.lower(`maxBytes`),),
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_pubkycore_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterByteArray.lift(it) },
+        // Error FFI converter
+        PubkyCoreException.ErrorHandler,
+    )
+    }
 
     @Throws(PubkyCoreException::class) fun `publicList`(`address`: kotlin.String, `options`: StorageListOptions): StorageListPage {
             return FfiConverterTypeStorageListPage.lift(
@@ -4870,6 +6022,16 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
             return FfiConverterString.lift(
     uniffiRustCallWithError(PubkyCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_restore_grant_auth_flow(
+        FfiConverterTypeGrantAuthFlowStateRecord.lower(`state`),_status)
+}
+    )
+    }
+    
+
+    @Throws(PubkyCoreException::class) fun `resumeAuthFlow`(`state`: GrantAuthFlowStateRecord): NativeAuthFlow {
+            return FfiConverterTypeNativeAuthFlow.lift(
+    uniffiRustCallWithError(PubkyCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_resume_auth_flow(
         FfiConverterTypeGrantAuthFlowStateRecord.lower(`state`),_status)
 }
     )

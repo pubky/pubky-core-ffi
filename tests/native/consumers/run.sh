@@ -25,8 +25,9 @@ if [[ ${LANGUAGE_DRIVER:-both} != kotlin ]]; then
 fi
 if [[ ${LANGUAGE_DRIVER:-both} != swift ]]; then
   : "${JNA_JAR:?set JNA_JAR to the JVM JNA 5.18.1 jar}"
-  export JNA_JAR
-  kotlinc -classpath "$JNA_JAR" bindings/android/pubkycore.kt "$dir/Consumer.kt" -include-runtime -d "$out/driver.jar"
+  : "${COROUTINES_JAR:?set COROUTINES_JAR to the kotlinx-coroutines-core-jvm 1.10.2 jar}"
+  export JNA_JAR COROUTINES_JAR
+  kotlinc -classpath "$JNA_JAR:$COROUTINES_JAR" bindings/android/pubkycore.kt "$dir/Consumer.kt" -include-runtime -d "$out/driver.jar"
 fi
 # Attach only to this copy of the isolated runner. No changes to its default cases.
 mkdir -p "$out/tests/native"

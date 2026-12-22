@@ -21,16 +21,6 @@ rm -rf "$PACKAGE_DIR"/*
 echo "Building Rust libraries..."
 cargo build
 
-# Modify Cargo.toml to ensure correct crate type
-echo "Updating Cargo.toml..."
-if [[ "$OSTYPE" == "darwin"* ]]; then
-    # macOS
-    sed -i '' 's/crate[-_]type = .*/crate-type = ["cdylib"]/' Cargo.toml
-else
-    # Linux and others
-    sed -i 's/crate[-_]type = .*/crate-type = ["cdylib"]/' Cargo.toml
-fi
-
 # Build release
 echo "Building release version..."
 if [[ "$OSTYPE" == "darwin"* ]]; then

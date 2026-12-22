@@ -48,6 +48,13 @@ def patch(source):
             raise SystemExit("Expected one {!r} in the generated code".format(ANCHOR))
         source = source.replace(ANCHOR, HELPER + ANCHOR)
     source, patched = METHOD_CALL.subn(r"_UniffiClonedHandleCall(\1, self),", source)
+    # Async methods construct the Rust future directly, without rust_call.
+    source, async_count = re.subn(
+        r"(_UniffiLib\.uniffi_\w+_fn_method_\w+)\(\s*self\._uniffi_clone_pointer\(\)\s*,",
+        r"_UniffiClonedHandleCall(\1, self)(",
+        source,
+    )
+    patched += async_count
     if UNPATCHED.search(source):
         raise SystemExit("An object method call still clones its handle first")
     return source, patched

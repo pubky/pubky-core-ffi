@@ -224,6 +224,7 @@ pub struct NetworkClient {
 }
 
 struct NetworkState {
+    sessions: crate::session::Registry,
     settings: ClientSettings,
     client: Arc<Pubky>,
     http: PubkyHttpClient,
@@ -234,6 +235,7 @@ impl NetworkState {
         let http = settings.build()?;
         Ok(Self {
             settings,
+            sessions: Default::default(),
             client: Arc::new(Pubky::with_client(http.clone())),
             http,
         })
@@ -243,6 +245,7 @@ impl NetworkState {
         #[cfg(test)]
         if let Some(http) = TEST_HTTP.get() {
             return Self {
+                sessions: Default::default(),
                 settings: ClientSettings::default(),
                 client: Arc::new(Pubky::with_client(http.clone())),
                 http: http.clone(),
@@ -325,6 +328,28 @@ impl NetworkClient {
         self.rebuild(|_| Ok(settings))
     }
 
+    /// The current client with its own session registry. Sessions restored
+    /// through one client are never handed out for another.
+    pub(crate) fn scope(&self) -> (Arc<Pubky>, crate::session::Registry) {
+        self.with_state(|state| (state.client.clone(), state.sessions.clone()))
+    }
+
+    /// The session registry of `client`, if it is still the current client.
+    pub(crate) fn registry_for(
+        &self,
+        client: &Arc<Pubky>,
+    ) -> Result<crate::session::Registry, PubkyCoreError> {
+        let (current, registry) = self.scope();
+        if Arc::ptr_eq(client, &current) {
+            Ok(registry)
+        } else {
+            Err(PubkyCoreError::State {
+                details: "The session belongs to a client that has since been replaced"
+                    .to_string(),
+            })
+        }
+    }
+
     pub fn get_client(&self) -> Arc<Pubky> {
         self.with_state(|state| state.client.clone())
     }
@@ -403,6 +428,32 @@ mod tests {
             })
             .unwrap();
         assert!(!Arc::ptr_eq(&original, &client.get_client()));
+    }
+
+    #[test]
+    fn a_new_client_gets_its_own_session_registry() {
+        let client = NetworkClient::new();
+        let (_, before) = client.scope();
+        assert!(client.switch_network(true).is_ok());
+        assert!(!Arc::ptr_eq(&before, &client.scope().1));
+        let (_, testnet) = client.scope();
+        assert!(client
+            .rebuild(|_| Err(PubkyCoreError::Validation {
+                details: "rejected".into()
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&testnet, &client.scope().1));
+    }
+
+    #[test]
+    fn only_the_current_client_can_register_sessions() {
+        let client = NetworkClient::new();
+        let (first, registry) = client.scope();
+        assert!(Arc::ptr_eq(&client.registry_for(&first).unwrap(), &registry));
+        client.switch_network(true).unwrap();
+        assert!(client.registry_for(&first).is_err());
+        let (current, registry) = client.scope();
+        assert!(Arc::ptr_eq(&client.registry_for(&current).unwrap(), &registry));
     }
 
     #[test]

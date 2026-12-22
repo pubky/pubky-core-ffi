@@ -27,6 +27,7 @@ import threading
 import itertools
 import traceback
 import typing
+import asyncio
 import platform
 
 # Used for default argument values
@@ -485,6 +486,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_await_grant_auth_flow() != 22459:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_begin_auth_flow() != 57268:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_cancel_grant_auth_flow() != 6340:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_configure_client() != 15379:
@@ -502,6 +505,8 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_pubkycore_checksum_func_delete_with_session() != 8170:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_forget_session() != 57329:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -529,15 +534,21 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair() != 59088:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_open_session() != 41796:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_parse_auth_url() != 47180:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_parse_deep_link() != 33525:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_poll_grant_auth_flow() != 37294:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_public_download_file() != 1763:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_public_exists() != 25987:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_public_get_bytes() != 9342:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_public_get_bytes_limited() != 6883:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_public_list() != 50453:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -560,6 +571,8 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_pubkycore_checksum_func_resolve_https() != 34852:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_restore_grant_auth_flow() != 51482:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_resume_auth_flow() != 8292:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_revalidate_session() != 12593:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -614,6 +627,34 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_pubkycore_checksum_func_validate_mnemonic_phrase() != 9633:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_verify_custom_grant_proof() != 56177:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativeauthflow_cancel() != 3121:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativeauthflow_poll_approval() != 50910:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativeauthflow_save() != 1419:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativeauthflow_wait_for_approval() != 52996:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_delete() != 27121:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_download_file() != 21328:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_exists() != 24393:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_export_secret() != 29579:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_get_bytes() != 50782:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_list() != 14950:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_public_key() != 22929:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_put_bytes() != 30834:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_stats() != 60242:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_method_nativesession_upload_file() != 9905:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_method_pubkystoragelock_delete() != 553:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -773,6 +814,99 @@ _UniffiLib.uniffi_pubkycore_fn_free_eventnotifier.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_free_eventnotifier.restype = None
+_UniffiLib.uniffi_pubkycore_fn_clone_nativeauthflow.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_clone_nativeauthflow.restype = ctypes.c_void_p
+_UniffiLib.uniffi_pubkycore_fn_free_nativeauthflow.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_free_nativeauthflow.restype = None
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_cancel.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_cancel.restype = None
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_poll_approval.argtypes = (
+    ctypes.c_void_p,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_poll_approval.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_save.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_save.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_wait_for_approval.argtypes = (
+    ctypes.c_void_p,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_wait_for_approval.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_clone_nativesession.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_clone_nativesession.restype = ctypes.c_void_p
+_UniffiLib.uniffi_pubkycore_fn_free_nativesession.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_free_nativesession.restype = None
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_delete.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_delete.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_download_file.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_download_file.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_exists.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_exists.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_export_secret.argtypes = (
+    ctypes.c_void_p,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_export_secret.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_get_bytes.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_get_bytes.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_list.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_list.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_public_key.argtypes = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_public_key.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_put_bytes.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_put_bytes.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_stats.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_stats.restype = ctypes.c_uint64
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_upload_file.argtypes = (
+    ctypes.c_void_p,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_pubkycore_fn_method_nativesession_upload_file.restype = ctypes.c_uint64
 _UniffiLib.uniffi_pubkycore_fn_clone_pubkystoragelock.argtypes = (
     ctypes.c_void_p,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -843,6 +977,11 @@ _UniffiLib.uniffi_pubkycore_fn_func_await_grant_auth_flow.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_await_grant_auth_flow.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_begin_auth_flow.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_begin_auth_flow.restype = ctypes.c_void_p
 _UniffiLib.uniffi_pubkycore_fn_func_cancel_grant_auth_flow.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -895,6 +1034,11 @@ _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_forget_session.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_forget_session.restype = None
 _UniffiLib.uniffi_pubkycore_fn_func_generate_mnemonic_phrase.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -958,6 +1102,10 @@ _UniffiLib.uniffi_pubkycore_fn_func_mnemonic_phrase_to_keypair.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_mnemonic_phrase_to_keypair.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_open_session.argtypes = (
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_pubkycore_fn_func_open_session.restype = ctypes.c_uint64
 _UniffiLib.uniffi_pubkycore_fn_func_parse_auth_url.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -972,6 +1120,12 @@ _UniffiLib.uniffi_pubkycore_fn_func_poll_grant_auth_flow.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_poll_grant_auth_flow.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_public_download_file.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_pubkycore_fn_func_public_download_file.restype = ctypes.c_uint64
 _UniffiLib.uniffi_pubkycore_fn_func_public_exists.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -982,6 +1136,11 @@ _UniffiLib.uniffi_pubkycore_fn_func_public_get_bytes.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_public_get_bytes.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_public_get_bytes_limited.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_pubkycore_fn_func_public_get_bytes_limited.restype = ctypes.c_uint64
 _UniffiLib.uniffi_pubkycore_fn_func_public_list.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1047,6 +1206,11 @@ _UniffiLib.uniffi_pubkycore_fn_func_restore_grant_auth_flow.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_restore_grant_auth_flow.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_resume_auth_flow.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_resume_auth_flow.restype = ctypes.c_void_p
 _UniffiLib.uniffi_pubkycore_fn_func_revalidate_session.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1487,6 +1651,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_await_grant_auth_approval.restype = ct
 _UniffiLib.uniffi_pubkycore_checksum_func_await_grant_auth_flow.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_await_grant_auth_flow.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_begin_auth_flow.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_begin_auth_flow.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_cancel_grant_auth_flow.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_cancel_grant_auth_flow.restype = ctypes.c_uint16
@@ -1514,6 +1681,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_delete_with_session.restype = ctypes.c
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_forget_session.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_forget_session.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.restype = ctypes.c_uint16
@@ -1553,6 +1723,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_list_grants.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_mnemonic_phrase_to_keypair.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_open_session.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_open_session.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_parse_auth_url.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_parse_auth_url.restype = ctypes.c_uint16
@@ -1562,12 +1735,18 @@ _UniffiLib.uniffi_pubkycore_checksum_func_parse_deep_link.restype = ctypes.c_uin
 _UniffiLib.uniffi_pubkycore_checksum_func_poll_grant_auth_flow.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_poll_grant_auth_flow.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_public_download_file.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_public_download_file.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_public_exists.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_public_exists.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_public_get_bytes.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_public_get_bytes.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_public_get_bytes_limited.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_public_get_bytes_limited.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_public_list.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_public_list.restype = ctypes.c_uint16
@@ -1601,6 +1780,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_resolve_https.restype = ctypes.c_uint1
 _UniffiLib.uniffi_pubkycore_checksum_func_restore_grant_auth_flow.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_restore_grant_auth_flow.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_resume_auth_flow.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_resume_auth_flow.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_revalidate_session.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_revalidate_session.restype = ctypes.c_uint16
@@ -1682,6 +1864,48 @@ _UniffiLib.uniffi_pubkycore_checksum_func_validate_mnemonic_phrase.restype = cty
 _UniffiLib.uniffi_pubkycore_checksum_func_verify_custom_grant_proof.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_verify_custom_grant_proof.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_cancel.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_cancel.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_poll_approval.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_poll_approval.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_save.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_save.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_wait_for_approval.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativeauthflow_wait_for_approval.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_delete.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_delete.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_download_file.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_download_file.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_exists.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_exists.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_export_secret.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_export_secret.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_get_bytes.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_get_bytes.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_list.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_list.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_public_key.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_public_key.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_put_bytes.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_put_bytes.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_stats.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_stats.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_upload_file.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_method_nativesession_upload_file.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_method_pubkystoragelock_delete.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_method_pubkystoragelock_delete.restype = ctypes.c_uint16
@@ -1861,6 +2085,10 @@ class _UniffiConverterBytes(_UniffiConverterRustBuffer):
     def write(value, buf):
         buf.write_i32(len(value))
         buf.write(value)
+
+
+
+
 
 
 
@@ -3141,6 +3369,23 @@ class PubkyCoreError:  # type: ignore
         def __repr__(self):
             return "PubkyCoreError.Oversized({})".format(str(self))
     _UniffiTempPubkyCoreError.Oversized = Oversized # type: ignore
+    class FileIo(_UniffiTempPubkyCoreError):
+        def __init__(self, details):
+            super().__init__(", ".join([
+                "details={!r}".format(details),
+            ]))
+            self.details = details
+
+        def __repr__(self):
+            return "PubkyCoreError.FileIo({})".format(str(self))
+    _UniffiTempPubkyCoreError.FileIo = FileIo # type: ignore
+    class Cancelled(_UniffiTempPubkyCoreError):
+        def __init__(self):
+            pass
+
+        def __repr__(self):
+            return "PubkyCoreError.Cancelled({})".format(str(self))
+    _UniffiTempPubkyCoreError.Cancelled = Cancelled # type: ignore
 
 PubkyCoreError = _UniffiTempPubkyCoreError # type: ignore
 del _UniffiTempPubkyCoreError
@@ -3200,6 +3445,13 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
                 _UniffiConverterUInt64.read(buf),
                 _UniffiConverterString.read(buf),
             )
+        if variant == 12:
+            return PubkyCoreError.FileIo(
+                _UniffiConverterString.read(buf),
+            )
+        if variant == 13:
+            return PubkyCoreError.Cancelled(
+            )
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -3243,6 +3495,11 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
             _UniffiConverterUInt64.check_lower(value.limit)
             _UniffiConverterString.check_lower(value.details)
             return
+        if isinstance(value, PubkyCoreError.FileIo):
+            _UniffiConverterString.check_lower(value.details)
+            return
+        if isinstance(value, PubkyCoreError.Cancelled):
+            return
 
     @staticmethod
     def write(value, buf):
@@ -3285,6 +3542,11 @@ class _UniffiConverterTypePubkyCoreError(_UniffiConverterRustBuffer):
             buf.write_i32(11)
             _UniffiConverterUInt64.write(value.limit, buf)
             _UniffiConverterString.write(value.details, buf)
+        if isinstance(value, PubkyCoreError.FileIo):
+            buf.write_i32(12)
+            _UniffiConverterString.write(value.details, buf)
+        if isinstance(value, PubkyCoreError.Cancelled):
+            buf.write_i32(13)
 
 
 
@@ -3875,6 +4137,33 @@ class _UniffiConverterOptionalBytes(_UniffiConverterRustBuffer):
 
 
 
+class _UniffiConverterOptionalTypeNativeSession(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiConverterTypeNativeSession.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiConverterTypeNativeSession.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiConverterTypeNativeSession.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+
+
 class _UniffiConverterOptionalTypeStorageResourceStats(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -4140,6 +4429,441 @@ class _UniffiConverterTypeEventNotifier:
     @classmethod
     def write(cls, value: EventNotifierProtocol, buf: _UniffiRustBuffer):
         buf.write_u64(cls.lower(value))
+class NativeAuthFlowProtocol(typing.Protocol):
+    """
+    One independent grant request. Save before waiting if it must survive a restart.
+    """
+
+    def cancel(self, ):
+        raise NotImplementedError
+    def poll_approval(self, ):
+        raise NotImplementedError
+    def save(self, ):
+        raise NotImplementedError
+    def wait_for_approval(self, ):
+        raise NotImplementedError
+# NativeAuthFlow is a Rust-only trait - it's a wrapper around a Rust implementation.
+class NativeAuthFlow():
+    """
+    One independent grant request. Save before waiting if it must survive a restart.
+    """
+
+    _pointer: ctypes.c_void_p
+    
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        pointer = getattr(self, "_pointer", None)
+        if pointer is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_free_nativeauthflow, pointer)
+
+    def _uniffi_clone_pointer(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_clone_nativeauthflow, self._pointer)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _make_instance_(cls, pointer):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required pointer.
+        inst = cls.__new__(cls)
+        inst._pointer = pointer
+        return inst
+
+
+    def cancel(self, ) -> None:
+        _uniffi_rust_call(_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_cancel, self),)
+
+
+
+
+
+    async def poll_approval(self, ) -> "typing.Optional[NativeSession]":
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_poll_approval, self)( 
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_free_rust_buffer,
+            # lift function
+            _UniffiConverterOptionalTypeNativeSession.lift,
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+
+    def save(self, ) -> "GrantAuthFlowStateRecord":
+        return _UniffiConverterTypeGrantAuthFlowStateRecord.lift(
+            _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_save, self),)
+        )
+
+
+
+
+    async def wait_for_approval(self, ) -> "NativeSession":
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativeauthflow_wait_for_approval, self)( 
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_pointer,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_pointer,
+            _UniffiLib.ffi_pubkycore_rust_future_free_pointer,
+            # lift function
+            _UniffiConverterTypeNativeSession.lift,
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+
+
+class _UniffiConverterTypeNativeAuthFlow:
+
+    @staticmethod
+    def lift(value: int):
+        return NativeAuthFlow._make_instance_(value)
+
+    @staticmethod
+    def check_lower(value: NativeAuthFlow):
+        if not isinstance(value, NativeAuthFlow):
+            raise TypeError("Expected NativeAuthFlow instance, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: NativeAuthFlowProtocol):
+        if not isinstance(value, NativeAuthFlow):
+            raise TypeError("Expected NativeAuthFlow instance, {} found".format(type(value).__name__))
+        return value._uniffi_clone_pointer()
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw pointer value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: NativeAuthFlowProtocol, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+class NativeSessionProtocol(typing.Protocol):
+    """
+    A live SDK session. Release the object to drop the caller's reference.
+    All operations stay on the original network.
+    """
+
+    def delete(self, path: "str"):
+        raise NotImplementedError
+    def download_file(self, path: "str",destination: "str",max_bytes: "int"):
+        raise NotImplementedError
+    def exists(self, path: "str"):
+        raise NotImplementedError
+    def export_secret(self, ):
+        """
+        Store the returned credential only in secure storage.
+        """
+
+        raise NotImplementedError
+    def get_bytes(self, path: "str",max_bytes: "int"):
+        raise NotImplementedError
+    def list(self, path: "str",options: "StorageListOptions"):
+        raise NotImplementedError
+    def public_key(self, ):
+        raise NotImplementedError
+    def put_bytes(self, path: "str",content: "bytes"):
+        raise NotImplementedError
+    def stats(self, path: "str"):
+        raise NotImplementedError
+    def upload_file(self, path: "str",source: "str"):
+        """
+        Stream once. A transport failure may leave the remote outcome unknown.
+        """
+
+        raise NotImplementedError
+# NativeSession is a Rust-only trait - it's a wrapper around a Rust implementation.
+class NativeSession():
+    """
+    A live SDK session. Release the object to drop the caller's reference.
+    All operations stay on the original network.
+    """
+
+    _pointer: ctypes.c_void_p
+    
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        pointer = getattr(self, "_pointer", None)
+        if pointer is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_free_nativesession, pointer)
+
+    def _uniffi_clone_pointer(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_clone_nativesession, self._pointer)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _make_instance_(cls, pointer):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required pointer.
+        inst = cls.__new__(cls)
+        inst._pointer = pointer
+        return inst
+
+    async def delete(self, path: "str") -> None:
+
+        _UniffiConverterString.check_lower(path)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_delete, self)( 
+        _UniffiConverterString.lower(path)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_void,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_void,
+            _UniffiLib.ffi_pubkycore_rust_future_free_void,
+            # lift function
+            lambda val: None,
+            
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+    async def download_file(self, path: "str",destination: "str",max_bytes: "int") -> None:
+
+        _UniffiConverterString.check_lower(path)
+        
+        _UniffiConverterString.check_lower(destination)
+        
+        _UniffiConverterUInt64.check_lower(max_bytes)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_download_file, self)( 
+        _UniffiConverterString.lower(path),
+        _UniffiConverterString.lower(destination),
+        _UniffiConverterUInt64.lower(max_bytes)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_void,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_void,
+            _UniffiLib.ffi_pubkycore_rust_future_free_void,
+            # lift function
+            lambda val: None,
+            
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+    async def exists(self, path: "str") -> "bool":
+        _UniffiConverterString.check_lower(path)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_exists, self)( 
+        _UniffiConverterString.lower(path)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_i8,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_i8,
+            _UniffiLib.ffi_pubkycore_rust_future_free_i8,
+            # lift function
+            _UniffiConverterBool.lift,
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+    async def export_secret(self, ) -> "str":
+        """
+        Store the returned credential only in secure storage.
+        """
+
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_export_secret, self)( 
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_free_rust_buffer,
+            # lift function
+            _UniffiConverterString.lift,
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+    async def get_bytes(self, path: "str",max_bytes: "int") -> "bytes":
+        _UniffiConverterString.check_lower(path)
+        
+        _UniffiConverterUInt64.check_lower(max_bytes)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_get_bytes, self)( 
+        _UniffiConverterString.lower(path),
+        _UniffiConverterUInt64.lower(max_bytes)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_free_rust_buffer,
+            # lift function
+            _UniffiConverterBytes.lift,
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+    async def list(self, path: "str",options: "StorageListOptions") -> "StorageListPage":
+        _UniffiConverterString.check_lower(path)
+        
+        _UniffiConverterTypeStorageListOptions.check_lower(options)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_list, self)( 
+        _UniffiConverterString.lower(path),
+        _UniffiConverterTypeStorageListOptions.lower(options)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_free_rust_buffer,
+            # lift function
+            _UniffiConverterTypeStorageListPage.lift,
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+
+    def public_key(self, ) -> "str":
+        return _UniffiConverterString.lift(
+            _uniffi_rust_call(_UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_public_key, self),)
+        )
+
+
+
+
+    async def put_bytes(self, path: "str",content: "bytes") -> None:
+
+        _UniffiConverterString.check_lower(path)
+        
+        _UniffiConverterBytes.check_lower(content)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_put_bytes, self)( 
+        _UniffiConverterString.lower(path),
+        _UniffiConverterBytes.lower(content)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_void,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_void,
+            _UniffiLib.ffi_pubkycore_rust_future_free_void,
+            # lift function
+            lambda val: None,
+            
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+    async def stats(self, path: "str") -> "typing.Optional[StorageResourceStats]":
+        _UniffiConverterString.check_lower(path)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_stats, self)( 
+        _UniffiConverterString.lower(path)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_pubkycore_rust_future_free_rust_buffer,
+            # lift function
+            _UniffiConverterOptionalTypeStorageResourceStats.lift,
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+    async def upload_file(self, path: "str",source: "str") -> None:
+
+        """
+        Stream once. A transport failure may leave the remote outcome unknown.
+        """
+
+        _UniffiConverterString.check_lower(path)
+        
+        _UniffiConverterString.check_lower(source)
+        
+        return await _uniffi_rust_call_async(
+            _UniffiClonedHandleCall(_UniffiLib.uniffi_pubkycore_fn_method_nativesession_upload_file, self)( 
+        _UniffiConverterString.lower(path),
+        _UniffiConverterString.lower(source)
+            ),
+            _UniffiLib.ffi_pubkycore_rust_future_poll_void,
+            _UniffiLib.ffi_pubkycore_rust_future_complete_void,
+            _UniffiLib.ffi_pubkycore_rust_future_free_void,
+            # lift function
+            lambda val: None,
+            
+            
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+        )
+
+
+
+
+
+class _UniffiConverterTypeNativeSession:
+
+    @staticmethod
+    def lift(value: int):
+        return NativeSession._make_instance_(value)
+
+    @staticmethod
+    def check_lower(value: NativeSession):
+        if not isinstance(value, NativeSession):
+            raise TypeError("Expected NativeSession instance, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: NativeSessionProtocol):
+        if not isinstance(value, NativeSession):
+            raise TypeError("Expected NativeSession instance, {} found".format(type(value).__name__))
+        return value._uniffi_clone_pointer()
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw pointer value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: NativeSessionProtocol, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
 class PubkyStorageLockProtocol(typing.Protocol):
     def delete(self, ):
         raise NotImplementedError
@@ -4254,7 +4978,69 @@ class _UniffiConverterTypePubkyStorageLock:
     def write(cls, value: PubkyStorageLockProtocol, buf: _UniffiRustBuffer):
         buf.write_u64(cls.lower(value))
 
-# Async support
+# Async support# RustFuturePoll values
+_UNIFFI_RUST_FUTURE_POLL_READY = 0
+_UNIFFI_RUST_FUTURE_POLL_MAYBE_READY = 1
+
+# Stores futures for _uniffi_continuation_callback
+_UniffiContinuationHandleMap = _UniffiHandleMap()
+
+_UNIFFI_GLOBAL_EVENT_LOOP = None
+
+"""
+Set the event loop to use for async functions
+
+This is needed if some async functions run outside of the eventloop, for example:
+    - A non-eventloop thread is spawned, maybe from `EventLoop.run_in_executor` or maybe from the
+      Rust code spawning its own thread.
+    - The Rust code calls an async callback method from a sync callback function, using something
+      like `pollster` to block on the async call.
+
+In this case, we need an event loop to run the Python async function, but there's no eventloop set
+for the thread.  Use `uniffi_set_event_loop` to force an eventloop to be used in this case.
+"""
+def uniffi_set_event_loop(eventloop: asyncio.BaseEventLoop):
+    global _UNIFFI_GLOBAL_EVENT_LOOP
+    _UNIFFI_GLOBAL_EVENT_LOOP = eventloop
+
+def _uniffi_get_event_loop():
+    if _UNIFFI_GLOBAL_EVENT_LOOP is not None:
+        return _UNIFFI_GLOBAL_EVENT_LOOP
+    else:
+        return asyncio.get_running_loop()
+
+# Continuation callback for async functions
+# lift the return value or error and resolve the future, causing the async function to resume.
+@_UNIFFI_RUST_FUTURE_CONTINUATION_CALLBACK
+def _uniffi_continuation_callback(future_ptr, poll_code):
+    (eventloop, future) = _UniffiContinuationHandleMap.remove(future_ptr)
+    eventloop.call_soon_threadsafe(_uniffi_set_future_result, future, poll_code)
+
+def _uniffi_set_future_result(future, poll_code):
+    if not future.cancelled():
+        future.set_result(poll_code)
+
+async def _uniffi_rust_call_async(rust_future, ffi_poll, ffi_complete, ffi_free, lift_func, error_ffi_converter):
+    try:
+        eventloop = _uniffi_get_event_loop()
+
+        # Loop and poll until we see a _UNIFFI_RUST_FUTURE_POLL_READY value
+        while True:
+            future = eventloop.create_future()
+            ffi_poll(
+                rust_future,
+                _uniffi_continuation_callback,
+                _UniffiContinuationHandleMap.insert((eventloop, future)),
+            )
+            poll_code = await future
+            if poll_code == _UNIFFI_RUST_FUTURE_POLL_READY:
+                break
+
+        return lift_func(
+            _uniffi_rust_call_with_error(error_ffi_converter, ffi_complete, rust_future)
+        )
+    finally:
+        ffi_free(rust_future)
 
 def auth(url: "str",secret_key: "str") -> "typing.List[str]":
     _UniffiConverterString.check_lower(url)
@@ -4296,6 +5082,13 @@ def await_grant_auth_approval() -> "typing.List[str]":
 
 def await_grant_auth_flow() -> "str":
     return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_await_grant_auth_flow,))
+
+
+def begin_auth_flow(config: "GrantAuthFlowConfig") -> "NativeAuthFlow":
+    _UniffiConverterTypeGrantAuthFlowConfig.check_lower(config)
+    
+    return _UniffiConverterTypeNativeAuthFlow.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_begin_auth_flow,
+        _UniffiConverterTypeGrantAuthFlowConfig.lower(config)))
 
 
 def cancel_grant_auth_flow() -> None:
@@ -4396,6 +5189,18 @@ def derive_grant_encryption_key(session_secret: "str",path: "str") -> "typing.Op
         _UniffiConverterString.lower(path)))
 
 
+def forget_session(session_secret: "str") -> None:
+    """
+    Stop reusing this grant for future imports on the current client.
+    Already issued handles stay usable until dropped or remotely revoked.
+    """
+
+    _UniffiConverterString.check_lower(session_secret)
+    
+    _uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_forget_session,
+        _UniffiConverterString.lower(session_secret))
+
+
 def generate_mnemonic_phrase() -> "typing.List[str]":
     return _UniffiConverterSequenceString.lift(_uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_generate_mnemonic_phrase,))
 
@@ -4494,6 +5299,23 @@ def mnemonic_phrase_to_keypair(mnemonic_phrase: "str") -> "typing.List[str]":
     return _UniffiConverterSequenceString.lift(_uniffi_rust_call(_UniffiLib.uniffi_pubkycore_fn_func_mnemonic_phrase_to_keypair,
         _UniffiConverterString.lower(mnemonic_phrase)))
 
+async def open_session(session_secret: "str") -> "NativeSession":
+
+    _UniffiConverterString.check_lower(session_secret)
+    
+    return await _uniffi_rust_call_async(
+        _UniffiLib.uniffi_pubkycore_fn_func_open_session(
+        _UniffiConverterString.lower(session_secret)),
+        _UniffiLib.ffi_pubkycore_rust_future_poll_pointer,
+        _UniffiLib.ffi_pubkycore_rust_future_complete_pointer,
+        _UniffiLib.ffi_pubkycore_rust_future_free_pointer,
+        # lift function
+        _UniffiConverterTypeNativeSession.lift,
+        
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+    )
 
 def parse_auth_url(url: "str") -> "typing.List[str]":
     _UniffiConverterString.check_lower(url)
@@ -4516,6 +5338,30 @@ def poll_grant_auth_flow() -> "typing.Optional[str]":
 
     return _UniffiConverterOptionalString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_poll_grant_auth_flow,))
 
+async def public_download_file(address: "str",destination: "str",max_bytes: "int") -> None:
+
+    _UniffiConverterString.check_lower(address)
+    
+    _UniffiConverterString.check_lower(destination)
+    
+    _UniffiConverterUInt64.check_lower(max_bytes)
+    
+    return await _uniffi_rust_call_async(
+        _UniffiLib.uniffi_pubkycore_fn_func_public_download_file(
+        _UniffiConverterString.lower(address),
+        _UniffiConverterString.lower(destination),
+        _UniffiConverterUInt64.lower(max_bytes)),
+        _UniffiLib.ffi_pubkycore_rust_future_poll_void,
+        _UniffiLib.ffi_pubkycore_rust_future_complete_void,
+        _UniffiLib.ffi_pubkycore_rust_future_free_void,
+        # lift function
+        lambda val: None,
+        
+        
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+    )
 
 def public_exists(address: "str") -> "bool":
     _UniffiConverterString.check_lower(address)
@@ -4534,6 +5380,26 @@ def public_get_bytes(address: "str") -> "bytes":
     return _UniffiConverterBytes.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_public_get_bytes,
         _UniffiConverterString.lower(address)))
 
+async def public_get_bytes_limited(address: "str",max_bytes: "int") -> "bytes":
+
+    _UniffiConverterString.check_lower(address)
+    
+    _UniffiConverterUInt64.check_lower(max_bytes)
+    
+    return await _uniffi_rust_call_async(
+        _UniffiLib.uniffi_pubkycore_fn_func_public_get_bytes_limited(
+        _UniffiConverterString.lower(address),
+        _UniffiConverterUInt64.lower(max_bytes)),
+        _UniffiLib.ffi_pubkycore_rust_future_poll_rust_buffer,
+        _UniffiLib.ffi_pubkycore_rust_future_complete_rust_buffer,
+        _UniffiLib.ffi_pubkycore_rust_future_free_rust_buffer,
+        # lift function
+        _UniffiConverterBytes.lift,
+        
+    # Error FFI converter
+_UniffiConverterTypePubkyCoreError,
+
+    )
 
 def public_list(address: "str",options: "StorageListOptions") -> "StorageListPage":
     _UniffiConverterString.check_lower(address)
@@ -4647,6 +5513,13 @@ def restore_grant_auth_flow(state: "GrantAuthFlowStateRecord") -> "str":
     _UniffiConverterTypeGrantAuthFlowStateRecord.check_lower(state)
     
     return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_restore_grant_auth_flow,
+        _UniffiConverterTypeGrantAuthFlowStateRecord.lower(state)))
+
+
+def resume_auth_flow(state: "GrantAuthFlowStateRecord") -> "NativeAuthFlow":
+    _UniffiConverterTypeGrantAuthFlowStateRecord.check_lower(state)
+    
+    return _UniffiConverterTypeNativeAuthFlow.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_resume_auth_flow,
         _UniffiConverterTypeGrantAuthFlowStateRecord.lower(state)))
 
 
@@ -4960,6 +5833,7 @@ __all__ = [
     "await_auth_approval",
     "await_grant_auth_approval",
     "await_grant_auth_flow",
+    "begin_auth_flow",
     "cancel_grant_auth_flow",
     "configure_client",
     "configure_client_discovery",
@@ -4969,6 +5843,7 @@ __all__ = [
     "delete_file",
     "delete_with_session",
     "derive_grant_encryption_key",
+    "forget_session",
     "generate_mnemonic_phrase",
     "generate_mnemonic_phrase_and_keypair",
     "generate_secret_key",
@@ -4982,11 +5857,14 @@ __all__ = [
     "list",
     "list_grants",
     "mnemonic_phrase_to_keypair",
+    "open_session",
     "parse_auth_url",
     "parse_deep_link",
     "poll_grant_auth_flow",
+    "public_download_file",
     "public_exists",
     "public_get_bytes",
+    "public_get_bytes_limited",
     "public_list",
     "public_stats",
     "publish",
@@ -4998,6 +5876,7 @@ __all__ = [
     "resolve",
     "resolve_https",
     "restore_grant_auth_flow",
+    "resume_auth_flow",
     "revalidate_session",
     "revoke_grant",
     "save_grant_auth_flow",
@@ -5026,6 +5905,8 @@ __all__ = [
     "validate_mnemonic_phrase",
     "verify_custom_grant_proof",
     "EventNotifier",
+    "NativeAuthFlow",
+    "NativeSession",
     "PubkyStorageLock",
     "EventListener",
     "PubkyEventStreamListener",

@@ -84,6 +84,7 @@ and Python libraries keep their certificate checks.
    // app/build.gradle.kts
    dependencies {
        implementation("net.java.dev.jna:jna:5.18.1@aar")
+       implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
        implementation("rustls:rustls-platform-verifier:0.1.1")
    }
    ```

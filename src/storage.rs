@@ -6,7 +6,18 @@ use pubky::{PubkyResource, PubkySession, ResourcePath, ResourceStats};
 use std::time::UNIX_EPOCH;
 
 pub(crate) async fn restore_session(secret: &str) -> Result<PubkySession, PubkyCoreError> {
-    Ok(get_pubky_client().restore_session(secret).await?)
+    crate::session::shared(secret).await
+}
+
+/// Runs a call on the shared session for `secret`, and stops reusing that
+/// session if the homeserver refused its grant.
+pub(crate) fn with_session<T>(
+    secret: &str,
+    call: impl std::future::Future<Output = Result<T, PubkyCoreError>>,
+) -> Result<T, PubkyCoreError> {
+    let result = TOKIO_RUNTIME.block_on(call);
+    crate::session::forget_if_rejected(secret, &result);
+    result
 }
 
 pub(crate) fn session_path(session: &PubkySession, input: &str) -> Result<String, PubkyCoreError> {
@@ -23,7 +34,7 @@ pub(crate) fn session_path(session: &PubkySession, input: &str) -> Result<String
     Ok(resource.path.as_str().to_string())
 }
 
-fn resource_stats(stats: ResourceStats) -> StorageResourceStats {
+pub(crate) fn resource_stats(stats: ResourceStats) -> StorageResourceStats {
     let last_modified_ms = stats.last_modified.and_then(|time| {
         time.duration_since(UNIX_EPOCH)
             .ok()
@@ -38,7 +49,7 @@ fn resource_stats(stats: ResourceStats) -> StorageResourceStats {
     }
 }
 
-fn apply_list_options<'a>(
+pub(crate) fn apply_list_options<'a>(
     mut builder: pubky::ListBuilder<'a>,
     options: StorageListOptions,
 ) -> pubky::ListBuilder<'a> {
@@ -52,7 +63,7 @@ fn apply_list_options<'a>(
     builder
 }
 
-fn list_page(resources: Vec<PubkyResource>) -> StorageListPage {
+pub(crate) fn list_page(resources: Vec<PubkyResource>) -> StorageListPage {
     let entries = resources
         .into_iter()
         .map(|resource| resource.to_pubky_url())
@@ -109,7 +120,7 @@ pub fn session_get_bytes(
     path_or_address: String,
     session_secret: String,
 ) -> Result<Vec<u8>, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    with_session(&session_secret, async {
         let session = restore_session(&session_secret).await?;
         let path = session_path(&session, &path_or_address)?;
         let response = session.storage().get(path).await?;
@@ -122,7 +133,7 @@ pub fn session_exists(
     path_or_address: String,
     session_secret: String,
 ) -> Result<bool, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    with_session(&session_secret, async {
         let session = restore_session(&session_secret).await?;
         let path = session_path(&session, &path_or_address)?;
         Ok(session.storage().exists(path).await?)
@@ -134,7 +145,7 @@ pub fn session_stats(
     path_or_address: String,
     session_secret: String,
 ) -> Result<Option<StorageResourceStats>, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    with_session(&session_secret, async {
         let session = restore_session(&session_secret).await?;
         let path = session_path(&session, &path_or_address)?;
         Ok(session.storage().stats(path).await?.map(resource_stats))
@@ -147,7 +158,7 @@ pub fn session_list(
     session_secret: String,
     options: StorageListOptions,
 ) -> Result<StorageListPage, PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    with_session(&session_secret, async {
         let session = restore_session(&session_secret).await?;
         let path = session_path(&session, &path_or_address)?;
         let storage = session.storage();
@@ -164,7 +175,7 @@ pub fn session_put_bytes(
     content: Vec<u8>,
     session_secret: String,
 ) -> Result<(), PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    with_session(&session_secret, async {
         let session = restore_session(&session_secret).await?;
         let path = session_path(&session, &path_or_address)?;
         session.storage().put(path, content).await?;
@@ -177,7 +188,7 @@ pub fn session_delete(
     path_or_address: String,
     session_secret: String,
 ) -> Result<(), PubkyCoreError> {
-    TOKIO_RUNTIME.block_on(async {
+    with_session(&session_secret, async {
         let session = restore_session(&session_secret).await?;
         let path = session_path(&session, &path_or_address)?;
         session.storage().delete(path).await?;
