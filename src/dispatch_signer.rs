@@ -441,7 +441,8 @@ pub fn dispatch_resume(
 /// The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
 /// first approval. Keep it in device-only secure storage beside `store_key`: if the records in
 /// `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
-/// Read it again after each approval. Sends nothing.
+/// The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
+/// padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
 #[uniffi::export]
 pub fn dispatch_install_id(
     secret_key: String,

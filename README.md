@@ -242,6 +242,9 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
   folder) out of backups.
+- `dispatch_install_id` returns 16 bytes in lowercase hex. `signer` in the
+  pubky's `identity.json` has them as base64url without padding: decode both and
+  compare the bytes.
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
