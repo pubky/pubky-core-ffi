@@ -483,7 +483,9 @@ pub fn dispatch_app_enrolled(
 
 /// Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
 /// `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
-/// whether there was one. A revocation cut short goes on at [`dispatch_resume`].
+/// whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
+/// refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
+/// then the app stays enrolled, and the user revokes it where the identity is managed.
 #[uniffi::export]
 pub fn dispatch_revoke_app(
     client_id: String,
@@ -706,10 +708,17 @@ async fn approve_open(
         ));
     }
     retry_first_enrollment(signer).await.map_err(signer_error)?;
-    if let Err(error) = signer.resume().await {
+    let resumed = match (signer.resume().await, signer.status()) {
+        // Another install took over earlier: the signer has nothing to resume then.
+        (Ok(()), SignerStatus::ManagedBy { install }) => Err(SignerError::NotNamed { install }),
+        (resumed, _) => resumed,
+    };
+    if let Err(error) = resumed {
         // What stopped for the user won't finish on its own: nothing to resume.
         if let Some(code) = stopped_for_user(signer, &error) {
-            drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+            earlier
+                .retire_claim(store, identity, request, pieces)
+                .map_err(pending_error)?;
             return Err(refused(code, &format!("signer: {error}")));
         }
         return Err(signer_error(error));
@@ -4356,6 +4365,18 @@ mod tests {
                 .unwrap()
         }
 
+        /// The user has another install, with its records in `store`, take over as the signer.
+        async fn take_over(&self, store: &Arc<SqliteStore>, keypair: &Keypair) -> Signer {
+            let confirmed = UserConfirmed::shown_and_confirmed();
+            let mut other =
+                Signer::restore_new(self.env(store), keyring(keypair).unwrap(), confirmed)
+                    .await
+                    .unwrap();
+            other.resume().await.unwrap();
+            assert_eq!(other.status(), SignerStatus::Signing);
+            other
+        }
+
         /// The Dispatch can't be reached for the next version of `identity.json`.
         fn lose_next_version(&self) {
             self.dispatch
@@ -4908,13 +4929,7 @@ mod tests {
                 let mut signer = scripted.create(&here, &keypair).await;
                 signer.resume().await.unwrap();
                 // The user has the other phone take over.
-                let confirmed = UserConfirmed::shown_and_confirmed();
-                let mut other =
-                    Signer::restore_new(scripted.env(&there), keyring(&keypair)?, confirmed)
-                        .await
-                        .unwrap();
-                other.resume().await.unwrap();
-                assert_eq!(other.status(), SignerStatus::Signing);
+                let other = scripted.take_over(&there, &keypair).await;
 
                 let (relay, posts) = loopback_relay().await;
                 for _ in 0..2 {
@@ -4976,6 +4991,73 @@ mod tests {
         assert_eq!(posts.load(SeqCst), sent);
         signer.close().await.unwrap();
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_known_takeover_is_named_for_an_interrupted_approval_and_a_revocation() {
+        const OTHER: &str = "dispatch-refused/other-signer: ";
+        let dir = std::env::temp_dir().join(format!("dispatch-known-test-{}", unix_now_nanos()));
+        let open =
+            |name: &str| open_store(dir.join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (here, there) = (open("here"), open("there"));
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let scripted = Scripted::new(&keypair);
+        let mut signer = scripted.create(&here, &keypair).await;
+        let (relay, _) = loopback_relay().await;
+        // Nothing listens there any more.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/inbox/", listener.local_addr().unwrap())
+        };
+        let link = |client: &str, relay: &str| {
+            let (link, hash) = client_link(client, &["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", relay);
+            (link, hash)
+        };
+        let (connected, _) = link("shop.example", &relay);
+        confirm_and_approve(&mut signer, &keypair, &here, &connected)
+            .await
+            .unwrap();
+        // Signed, and stopped on the way to the relay.
+        let (interrupted, hash) = link("to.bitkit", &closed);
+        confirm_and_approve(&mut signer, &keypair, &here, &interrupted)
+            .await
+            .unwrap_err();
+        let kept = kept_approval(&here, &identity, &hash).unwrap().unwrap();
+        assert!(kept.sealed_claim.is_some());
+
+        // Another approval finds out that another install took over.
+        let other = scripted.take_over(&there, &keypair).await;
+        let (next, _) = link("next.example", &relay);
+        for link in [&next, &interrupted] {
+            let error = confirm_and_approve(&mut signer, &keypair, &here, link)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(OTHER), "{error}");
+        }
+        assert!(kept_approval(&here, &identity, &hash).unwrap().is_none());
+
+        // The app stays enrolled: its revocation stays kept, for when this install signs again.
+        put_revoking(&here, &identity, "shop.example", true).unwrap();
+        let revoked = revoke_open(
+            &mut signer,
+            &here,
+            &identity,
+            "shop.example",
+            &mut Vec::new(),
+        )
+        .await;
+        let resumed = resume_open(&mut signer, &keypair, &here, &identity, &mut Vec::new()).await;
+        for error in [revoked.unwrap_err(), resumed.unwrap_err()] {
+            assert!(error.to_string().contains(OTHER), "{error}");
+        }
+        assert!(revoking(&here, &identity, "shop.example").unwrap());
+        signer.close().await.unwrap();
+        other.close().await.unwrap();
+        drop((here, there));
         let _ = std::fs::remove_dir_all(dir);
     }
 

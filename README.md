@@ -245,7 +245,8 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
-  `first-account-present` or `other-signer`. Show the user why; nothing is kept.
+  `first-account-present` or `other-signer`. Show the user why; no approval is
+  kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -269,6 +270,10 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
   it. Never pick grants to revoke by `client_id` and time: a newer approval of the
   same app can have the same `issued_at`. The user revokes such a grant like any
   other in the list. The revoked approval's App ID stays revoked at the Dispatch.
+- `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
+  user revokes it on the device or in the app that manages the pubky. The
+  revocation stays kept here. `dispatch_resume` returns the same refusal until
+  this device signs for the pubky again, then finishes it.
 
 ## Building the SDK
 
