@@ -261,7 +261,8 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
   more. `first-account-present` and `other-signer` don't clear up on this device
   yet: tell the user instead of offering the approval again.
 - Approving the same request again within its hour succeeds without sending
-  anything. The app reads the first answer while the relay has it.
+  anything. The app reads the first answer while the relay has it. After that hour,
+  approving it again signs and sends a new answer.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
   the app's Homeserver grants by the exact grant IDs the user chose. A grant sent
   just before the revocation can appear in `list_grants` later, once the app uses

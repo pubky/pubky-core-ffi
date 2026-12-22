@@ -725,7 +725,7 @@ async fn approve_open(
             )),
         };
     }
-    let approved = match signer.approved(&request.hash).map_err(signer_error)? {
+    let approved = match held_claim(signer, &request.hash, &earlier).await? {
         Some(approved) => approved,
         None => {
             // The user is here and confirmed this request: a fresh review is what they saw.
@@ -897,6 +897,20 @@ async fn resume_open(
     }
 }
 
+/// The claim the signer holds for `kept`, when it signed it before. The app already got the claim
+/// of a sent approval that `kept` replaced: the signer drops that one, so that what the user
+/// confirmed now is signed.
+async fn held_claim(
+    signer: &mut Signer,
+    hash: &[u8; 32],
+    kept: &Pending,
+) -> Result<Option<ApprovedRequest>, PubkyCoreError> {
+    if kept.replaces_sent {
+        signer.claim_delivered(hash).await.map_err(signer_error)?;
+    }
+    signer.approved(hash).map_err(signer_error)
+}
+
 /// Sign and deliver one kept approval whose grant hasn't gone out. `Ok(false)` when it was
 /// dropped instead.
 async fn resume_one(
@@ -908,7 +922,7 @@ async fn resume_one(
     kept: Pending,
     pieces: &mut Abandoned,
 ) -> Result<bool, PubkyCoreError> {
-    let approved = match signer.approved(&request.hash).map_err(signer_error)? {
+    let approved = match held_claim(signer, &request.hash, &kept).await? {
         Some(approved) => approved,
         // This claim was released before. A withheld claim must never fall
         // through to a new approval using the earlier consent.
@@ -952,6 +966,7 @@ async fn resume_one(
             let mut kept = kept;
             if kept.consent.is_none() {
                 kept.consent = Some(review.consent());
+                kept.replaces_sent = false;
                 save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             }
             if let Err(error) =
@@ -1095,11 +1110,15 @@ async fn finish_delivery(
     hash: &[u8; 32],
 ) -> Result<(), PubkyCoreError> {
     signer.claim_delivered(hash).await.map_err(signer_error)?;
-    let kept = kept_approval(store, identity, hash).map_err(pending_error)?;
-    if kept.is_some_and(|kept| kept.is_live(unix_now())) {
-        return Ok(());
+    match kept_approval(store, identity, hash).map_err(pending_error)? {
+        // Only as read: what the user confirmed since its hour ended stays.
+        Some(sent) if sent.grant == GrantDelivery::Sent && !sent.stands(unix_now()) => {
+            drop_pending_as_read(store, identity, hash, Some(&sent))
+                .map(drop)
+                .map_err(pending_error)
+        }
+        _ => Ok(()),
     }
-    drop_pending(store, identity, hash).map_err(pending_error)
 }
 
 /// Each SDK call creates a fresh grant. Record the attempt before polling it so a crash
@@ -1772,6 +1791,9 @@ struct Pending {
     /// The certificate the renewal the user confirmed replaces, hex.
     #[serde(default)]
     renews_certificate_shown: Option<String>,
+    /// It replaced an approval whose grant was sent, and isn't signed yet ([`held_claim`]).
+    #[serde(default)]
+    replaces_sent: bool,
 }
 
 impl Pending {
@@ -1786,11 +1808,21 @@ impl Pending {
             renews_shown: false,
             origin_shown: None,
             renews_certificate_shown: None,
+            replaces_sent: false,
         }
     }
 
     fn has_approval(&self) -> bool {
         self.consent.is_some() || self.sealed_claim.is_some()
+    }
+
+    /// Whether it stays when the user confirms the same request again at `now`.
+    fn stands(&self, now: u64) -> bool {
+        match self.grant {
+            GrantDelivery::Unconfirmed => true,
+            GrantDelivery::Sent => self.is_live(now),
+            GrantDelivery::Unsent => self.has_approval() && self.is_live(now),
+        }
     }
 
     fn retire_claim(
@@ -1968,22 +2000,21 @@ fn save_pending(
 
 /// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
 /// consent goes on from where it stopped, within its hour: confirming it again doesn't extend
-/// that, so neither an old relay nor a consent that no longer applies is retried longer. Past
-/// its hour, what the user confirms now replaces it. Keep any grant that may have gone out.
+/// that, so neither an old relay nor a consent that no longer applies is retried longer. One
+/// whose grant was sent answers the same request for its hour. Past its hour, what the user
+/// confirms now replaces it. Always keep a grant that may have gone out.
 fn keep_confirmed(
     store: &Arc<SqliteStore>,
     identity: &str,
     hash: &[u8; 32],
-    confirmed: Pending,
+    mut confirmed: Pending,
 ) -> Result<Option<Pending>, PubkyCoreError> {
     match kept_approval(store, identity, hash)? {
-        Some(earlier)
-            if earlier.grant != GrantDelivery::Unsent
-                || (earlier.has_approval() && earlier.is_live(confirmed.saved_at)) =>
-        {
-            Ok(None)
-        }
+        Some(earlier) if earlier.stands(confirmed.saved_at) => Ok(None),
         replaced => {
+            confirmed.replaces_sent = replaced.as_ref().is_some_and(|earlier| {
+                earlier.replaces_sent || earlier.grant == GrantDelivery::Sent
+            });
             put_pending(store, identity, hash, &confirmed)?;
             Ok(replaced)
         }
@@ -4485,6 +4516,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The user confirms the review of `link`, made at the scripted Dispatch.
+    fn confirm(
+        signer: &Signer,
+        store: &Arc<SqliteStore>,
+        identity: &str,
+        link: &str,
+    ) -> Result<EnrollmentRequest, PubkyCoreError> {
+        let request = EnrollmentRequest::parse(link)?;
+        note_listed(store, identity, signer)?;
+        let renewed = noted_listed(store, identity, &request.app_request.body().app_id)?;
+        let mut confirmed = Pending::confirmed(link);
+        confirmed.renews_shown = renewed.is_some();
+        confirmed.renews_certificate_shown = renewed.map(hex::encode);
+        confirmed.origin_shown = Some(pubky_dispatch_client::testing::DISPATCH_ORIGIN.into());
+        keep_confirmed(store, identity, &request.hash, confirmed)?;
+        Ok(request)
+    }
+
     /// The user confirms the review of `link` and approves it at the scripted Dispatch.
     async fn confirm_and_approve(
         signer: &mut Signer,
@@ -4493,15 +4542,8 @@ mod tests {
         link: &str,
     ) -> Result<(), PubkyCoreError> {
         let shown = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
-        let request = EnrollmentRequest::parse(link)?;
         let identity = keypair.public_key().z32();
-        note_listed(store, &identity, signer)?;
-        let renewed = noted_listed(store, &identity, &request.app_request.body().app_id)?;
-        let mut confirmed = Pending::confirmed(link);
-        confirmed.renews_shown = renewed.is_some();
-        confirmed.renews_certificate_shown = renewed.map(hex::encode);
-        confirmed.origin_shown = Some(shown.into());
-        keep_confirmed(store, &identity, &request.hash, confirmed)?;
+        let request = confirm(signer, store, &identity, link)?;
         let pieces = &mut Vec::new();
         approve_open(signer, keypair, store, &identity, &request, shown, pieces).await
     }
@@ -4640,6 +4682,69 @@ mod tests {
             join(&dispatch, &keys, &signer);
         }
         assert_ne!(listed[0], listed[1]);
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_request_confirmed_again_after_its_hour_is_answered_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-hour-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let (relay, posts) = loopback_relay().await;
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let (link, hash) = app_link(&keys, "shop.example", &SHOP);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        confirm_and_approve(&mut signer, &keypair, &store, &link)
+            .await
+            .unwrap();
+        // Whether the call that sent the grant stopped before the signer dropped its claim, and
+        // whether a resume finishes the new approval.
+        for (claim_held, resumes) in [(false, false), (true, false), (true, true)] {
+            join(&dispatch, &keys, &signer);
+            if claim_held {
+                let request = EnrollmentRequest::parse(&link).unwrap();
+                let review = signer.review(&request.signed, &request.auth).unwrap();
+                signer.approve(review).await.unwrap();
+                join(&dispatch, &keys, &signer);
+            }
+            let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+            assert_eq!(kept.grant, GrantDelivery::Sent);
+            kept.saved_at -= PENDING_TTL_SECS + 1;
+            save_pending(&store, &identity, &hash, &kept).unwrap();
+            let listed = signer.apps().unwrap()[0].listed_cert;
+            let sent = posts.load(SeqCst);
+            if resumes {
+                confirm(&signer, &store, &identity, &link).unwrap();
+                // A resume that read the approval it replaced leaves it.
+                finish_delivery(&mut signer, &store, &identity, &hash)
+                    .await
+                    .unwrap();
+                let resumed =
+                    resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+                assert_eq!(resumed.unwrap(), 1);
+            } else {
+                confirm_and_approve(&mut signer, &keypair, &store, &link)
+                    .await
+                    .unwrap();
+            }
+            // The app gets a new grant, with the renewed certificate the user confirmed.
+            assert!(posts.load(SeqCst) > sent);
+            let apps = signer.apps().unwrap();
+            assert_eq!(apps.len(), 1);
+            assert_ne!(apps[0].listed_cert, listed);
+            // Once: its hour starts again.
+            let sent = posts.load(SeqCst);
+            confirm_and_approve(&mut signer, &keypair, &store, &link)
+                .await
+                .unwrap();
+            assert_eq!(posts.load(SeqCst), sent);
+        }
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -5154,20 +5259,28 @@ mod tests {
             let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
             assert!(kept.url == "pubkyauth://now" && kept.consent.is_none());
         }
-        // A granted one is left as it is.
-        let mut granted = consented();
-        granted.grant = GrantDelivery::Sent;
-        granted.saved_at = 10_000;
-        let granted_url = granted.url.clone();
-        save_pending(&store, "me", &[2u8; 32], &granted).unwrap();
-        keep_confirmed(&store, "me", &[2u8; 32], Pending::confirmed(&granted_url)).unwrap();
-        assert_eq!(
-            kept_approval(&store, "me", &[2u8; 32])
-                .unwrap()
-                .unwrap()
-                .saved_at,
-            10_000
-        );
+        // A granted one is left as it is for its hour, and one that may be granted for good.
+        let live = unix_now() - PENDING_TTL_SECS / 2;
+        for (n, (grant, saved_at, stays)) in [
+            (GrantDelivery::Sent, live, true),
+            (GrantDelivery::Sent, 10_000, false),
+            (GrantDelivery::Unconfirmed, live, true),
+            (GrantDelivery::Unconfirmed, 10_000, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hash = [n as u8 + 30; 32];
+            let mut granted = consented();
+            granted.grant = grant;
+            granted.saved_at = saved_at;
+            save_pending(&store, "me", &hash, &granted).unwrap();
+            keep_confirmed(&store, "me", &hash, Pending::confirmed(&granted.url)).unwrap();
+            let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
+            assert_eq!(kept.saved_at == saved_at, stays);
+            assert_eq!(kept.grant == grant, stays);
+            assert_eq!(kept.replaces_sent, !stays);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }
