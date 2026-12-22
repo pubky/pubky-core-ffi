@@ -111,9 +111,15 @@ pub const REFUSED_ORIGIN: &str = "origin";
 /// The signer refused the request itself, or the review changed since the user saw it.
 pub const REFUSED_REQUEST: &str = "request";
 /// The identity's first enrollment is held at its Dispatch (Dispatch account binding 3), which
-/// refused it or gave an answer that can't be trusted. Approving again tries it once more; one
-/// whose creation expired is refused the same way each time.
+/// refused it or gave an answer that can't be trusted. Approving again tries it once more.
 pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
+/// The first enrollment this device signed expired at the Dispatch before it was taken: approving
+/// again is refused the same way each time.
+pub const REFUSED_FIRST_ENROLLMENT_EXPIRED: &str = "first-enrollment-expired";
+/// The identity's account at the Dispatch isn't as it was when this device signed its first
+/// enrollment. Another install may have set the identity up, or the Dispatch's accounts were
+/// replaced. Approving again is refused the same way each time.
+pub const REFUSED_FIRST_ENROLLMENT_CHANGED: &str = "first-enrollment-changed";
 /// The identity already has an account at its Dispatch that this device's signer doesn't hold
 /// (a reinstall, a new phone or a second device): this device can't approve for it yet.
 pub const REFUSED_FIRST_ACCOUNT_PRESENT: &str = "first-account-present";
@@ -621,10 +627,7 @@ async fn revoke_kept(
 
 /// The refusal code when the signer stopped for the user: it won't go on by itself.
 fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str> {
-    let changed = Alert::FirstEnrollmentHeld {
-        reason: FirstEnrollmentStop::Changed,
-    };
-    if matches!(error, SignerError::NotNamed { .. }) || signer.alerts().contains(&changed) {
+    if matches!(error, SignerError::NotNamed { .. }) {
         return Some(REFUSED_OTHER_SIGNER);
     }
     if matches!(error, SignerError::Refused(Refusal::FirstAccountPresent))
@@ -632,9 +635,20 @@ fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str
     {
         return Some(REFUSED_FIRST_ACCOUNT_PRESENT);
     }
-    (matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld))
-        || matches!(signer.status(), SignerStatus::FirstEnrollmentHeld))
-    .then_some(REFUSED_FIRST_ENROLLMENT_HELD)
+    if !matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld))
+        && !matches!(signer.status(), SignerStatus::FirstEnrollmentHeld)
+    {
+        return None;
+    }
+    let held = |reason| Alert::FirstEnrollmentHeld { reason };
+    let alerts = signer.alerts();
+    Some(if alerts.contains(&held(FirstEnrollmentStop::Expired)) {
+        REFUSED_FIRST_ENROLLMENT_EXPIRED
+    } else if alerts.contains(&held(FirstEnrollmentStop::Changed)) {
+        REFUSED_FIRST_ENROLLMENT_CHANGED
+    } else {
+        REFUSED_FIRST_ENROLLMENT_HELD
+    })
 }
 
 /// The user approves again: a first enrollment the Dispatch refused, or answered in a way that
@@ -4306,6 +4320,7 @@ mod tests {
         dispatch: Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
         files: Arc<pubky_dispatch_client::testing::TestHomeserver>,
         clock: Arc<pubky_dispatch_client::clock::TestClock>,
+        transport: Arc<pubky_dispatch_client::transport::MockTransport>,
     }
 
     impl Scripted {
@@ -4314,8 +4329,10 @@ mod tests {
 
             let key = pubky_dispatch_core::keys::IdentityKey::from_secret(keypair.secret());
             let clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(START_MS));
+            let dispatch = ScriptedDispatch::unenrolled(&key, [9; 32], clock.clone());
             Self {
-                dispatch: ScriptedDispatch::unenrolled(&key, [9; 32], clock.clone()),
+                transport: dispatch.transport(),
+                dispatch,
                 files: Arc::new(TestHomeserver::new()),
                 clock,
             }
@@ -4351,7 +4368,7 @@ mod tests {
             SignerEnv {
                 store: StoreHandle::inline(store.clone()),
                 clock: self.clock.clone(),
-                transport: self.dispatch.transport(),
+                transport: self.transport.clone(),
                 homeserver: Arc::new(Home {
                     files: self.files.clone(),
                     identity: self.dispatch.identity(),
@@ -4857,7 +4874,8 @@ mod tests {
         use pubky_dispatch_core::http::ErrorCode;
 
         const HELD: Option<&str> = Some("dispatch-refused/first-enrollment-held: ");
-        const OTHER: Option<&str> = Some("dispatch-refused/other-signer: ");
+        const EXPIRED: Option<&str> = Some("dispatch-refused/first-enrollment-expired: ");
+        const CHANGED: Option<&str> = Some("dispatch-refused/first-enrollment-changed: ");
         let refused = |code, current| Fault::Error {
             path: "/v1/enroll".into(),
             code,
@@ -4873,15 +4891,15 @@ mod tests {
             refused(ErrorCode::Conflict, current)
         };
         let (relay, _) = loopback_relay().await;
-        for (faults, outcomes) in [
-            (vec![too_large()], [HELD, None]),
-            (vec![unsigned()], [HELD, None]),
+        for (faults, outcomes, enrolls) in [
+            (vec![too_large()], [HELD, None], 2),
+            (vec![unsigned()], [HELD, None], 2),
             // Once per approval, not until it works.
-            (vec![too_large(), unsigned()], [HELD, HELD]),
-            // Sent again, an expired enrollment stays expired.
-            (vec![binding("expired")], [HELD, HELD]),
-            // Another install set the pubky up meanwhile.
-            (vec![binding("changed")], [OTHER, OTHER]),
+            (vec![too_large(), unsigned()], [HELD, HELD], 2),
+            // Not sent again: it would only be refused the same way.
+            (vec![binding("expired")], [EXPIRED, EXPIRED], 1),
+            // The Dispatch says so also when nobody signs for the pubky yet.
+            (vec![binding("changed")], [CHANGED, CHANGED], 1),
         ] {
             let dir = std::env::temp_dir().join(format!("dispatch-held-test-{}", unix_now_nanos()));
             let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
@@ -4905,6 +4923,11 @@ mod tests {
                 // A refusal keeps nothing.
                 assert!(pending(&store, &identity).unwrap().is_empty());
             }
+            let sent = scripted.transport.requests();
+            let sent = sent
+                .iter()
+                .filter(|sent| sent.path_and_query == "/v1/enroll");
+            assert_eq!(sent.count(), enrolls);
             signer.close().await.unwrap();
             drop(store);
             let _ = std::fs::remove_dir_all(dir);

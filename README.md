@@ -245,6 +245,7 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
+  `first-enrollment-expired`, `first-enrollment-changed`,
   `first-account-present` or `other-signer`. Show the user why; no approval is
   kept.
 - An approval kept after a failure that may clear up starts with
@@ -259,8 +260,12 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
   approval without counting it as delivered, and keeps it past its hour: only
   revoking the app removes it.
 - After `first-enrollment-held`, approving again tries the first enrollment once
-  more. `first-account-present` and `other-signer` don't clear up on this device
-  yet: tell the user instead of offering the approval again.
+  more. `first-enrollment-expired`, `first-enrollment-changed`,
+  `first-account-present` and `other-signer` don't clear up on this device yet:
+  tell the user instead of offering the approval again.
+- `other-signer` means that another app or device signs for the pubky. After
+  `first-enrollment-changed` that is likely but not certain: the Dispatch also
+  answers so when its accounts were replaced and nobody signs for the pubky.
 - Approving the same request again within its hour succeeds without sending
   anything. The app reads the first answer while the relay has it. After that hour,
   approving it again signs and sends a new answer.
