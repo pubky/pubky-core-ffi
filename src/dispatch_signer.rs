@@ -782,8 +782,7 @@ async fn resume_open(
             // The app may have its grant: kept past its hour, so that the same request never
             // gets a second one.
             Some(GrantDelivery::Unconfirmed) => continue,
-            // The app has its grant: only the signer's record of it is left, which delivers
-            // nothing.
+            // The app has its grant: nothing is delivered again.
             Some(GrantDelivery::Sent) => {
                 if let Err(error) = finish_delivery(signer, store, identity, &hash).await {
                     failure.get_or_insert(error);
@@ -1035,7 +1034,8 @@ async fn deliver(
     finish_delivery(signer, store, identity, &approved.request).await
 }
 
-/// The app has its grant: the signer drops its claim, then the kept approval goes. Sends nothing.
+/// The app has its grant: the signer drops its claim. The approval stays kept for its hour, so
+/// that the same request gets no second one, then it goes. Sends nothing.
 async fn finish_delivery(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
@@ -1043,6 +1043,10 @@ async fn finish_delivery(
     hash: &[u8; 32],
 ) -> Result<(), PubkyCoreError> {
     signer.claim_delivered(hash).await.map_err(signer_error)?;
+    let kept = kept_approval(store, identity, hash).map_err(pending_error)?;
+    if kept.is_some_and(|kept| kept.is_live(unix_now())) {
+        return Ok(());
+    }
     drop_pending(store, identity, hash).map_err(pending_error)
 }
 
@@ -3836,7 +3840,7 @@ mod tests {
             .unwrap();
         let expected: Vec<_> = request.piece_channels(&sealed).collect();
 
-        // A sent grant has observable local work left, with nothing to deliver.
+        // A sent grant has nothing to deliver and stays for its hour.
         let mut sent = Pending::confirmed(&live);
         sent.grant = GrantDelivery::Sent;
         save_pending(&store, &identity, &live_hash, &sent).unwrap();
@@ -3849,7 +3853,9 @@ mod tests {
                     assert_eq!(expected.len(), 26);
                     assert!(uploads == [expected]);
                     crate::dispatch_companion::discard_with(uploads, |_| {
-                        assert!(pending(&store, &identity).unwrap().is_empty());
+                        let left = pending(&store, &identity).unwrap();
+                        assert_eq!(left.len(), 1);
+                        assert_eq!(left[0].0, live_hash);
                         started = true;
                         std::future::pending()
                     })
@@ -4370,13 +4376,13 @@ mod tests {
             save_pending(&store, &identity, &hash, &kept).unwrap();
             (kept.url, hash)
         };
-        keep(GrantDelivery::Unsent, 0);
+        let (_, sent_now) = keep(GrantDelivery::Unsent, 0);
         let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
         assert_eq!(resumed.unwrap(), 1);
         // Its claim and its grant.
         let sent = posts.load(SeqCst);
-        // Granted by an earlier call: only the signer's record is left, within the hour or not.
-        keep(GrantDelivery::Sent, 0);
+        // Granted by an earlier call: kept for its hour, for the same request.
+        let (_, sent_before) = keep(GrantDelivery::Sent, 0);
         keep(GrantDelivery::Sent, PENDING_TTL_SECS);
         let (link, hash) = keep(GrantDelivery::Unconfirmed, PENDING_TTL_SECS);
 
@@ -4385,10 +4391,8 @@ mod tests {
                 resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 0);
             let left = pending(&store, &identity).unwrap();
-            assert_eq!(
-                left.iter().map(|(hash, _)| *hash).collect::<Vec<_>>(),
-                [hash]
-            );
+            let left: std::collections::BTreeSet<_> = left.iter().map(|(hash, _)| *hash).collect();
+            assert_eq!(left, [sent_now, sent_before, hash].into());
         }
         // Confirmed again after its hour, the same request still gets no second grant.
         let request = EnrollmentRequest::parse(&link).unwrap();
@@ -4407,6 +4411,78 @@ mod tests {
         .to_string();
         assert!(error.contains("dispatch-pending/unconfirmed: "), "{error}");
         assert_eq!(posts.load(SeqCst), sent);
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The user confirms the review of `link` and approves it at the scripted Dispatch.
+    async fn confirm_and_approve(
+        signer: &mut Signer,
+        keypair: &Keypair,
+        store: &Arc<SqliteStore>,
+        link: &str,
+    ) -> Result<(), PubkyCoreError> {
+        let shown = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+        let request = EnrollmentRequest::parse(link)?;
+        let identity = keypair.public_key().z32();
+        note_listed(store, &identity, signer)?;
+        let renewed = noted_listed(store, &identity, &request.app_request.body().app_id)?;
+        let mut confirmed = Pending::confirmed(link);
+        confirmed.renews_shown = renewed.is_some();
+        confirmed.renews_certificate_shown = renewed.map(hex::encode);
+        confirmed.origin_shown = Some(shown.into());
+        keep_confirmed(store, &identity, &request.hash, confirmed)?;
+        let pieces = &mut Vec::new();
+        approve_open(signer, keypair, store, &identity, &request, shown, pieces).await
+    }
+
+    #[tokio::test]
+    async fn the_same_request_is_answered_once_until_the_app_is_revoked() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-same-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, _) = scripted_signer(&store, &keypair).await;
+        let (relay, posts) = loopback_relay().await;
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        // The user scans it again, with a resume in between: answered once, one app.
+        let mut sent = 0;
+        for round in 0..3 {
+            confirm_and_approve(&mut signer, &keypair, &store, &link)
+                .await
+                .unwrap();
+            if round == 0 {
+                sent = posts.load(SeqCst);
+            }
+            assert_eq!(posts.load(SeqCst), sent);
+            assert_eq!(signer.apps().unwrap().len(), 1);
+            let resumed =
+                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+            assert_eq!(resumed.unwrap(), 0);
+        }
+        // Revoked, the same request brings nothing back.
+        put_revoking(&store, &identity, "to.bitkit", true).unwrap();
+        revoke_open(&mut signer, &store, &identity, "to.bitkit", &mut Vec::new())
+            .await
+            .unwrap();
+        assert!(is_refusal(
+            &stop_revoked(&store, &identity, &request).unwrap_err()
+        ));
+        let again = confirm_and_approve(&mut signer, &keypair, &store, &link).await;
+        assert!(is_refusal(&again.unwrap_err()));
+        assert_eq!(posts.load(SeqCst), sent);
+        let apps = signer.apps().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(
+            apps[0].standing,
+            pubky_dispatch_signer::AppStanding::Removed
+        );
+        assert!(kept_approval(&store, &identity, &hash).unwrap().is_none());
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
