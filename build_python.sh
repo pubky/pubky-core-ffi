@@ -2,6 +2,9 @@
 
 set -e  # Exit immediately if a command exits with a non-zero status.
 
+# Keep the paths of the machine that builds out of the libraries.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build"
+
 echo "Starting Python build process..."
 
 # Define output directories

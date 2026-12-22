@@ -10,6 +10,9 @@ readonly JNILIBS_DIR="$BASE_DIR/jniLibs"
 readonly NDK_VERSION_FILE="$SCRIPT_DIR/.ndk-version"
 readonly CARGO_NDK_VERSION="3.5.4"
 
+# Keep the paths of the machine that builds out of the libraries.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build"
+
 echo "Starting Android build process..."
 
 if [[ -z "${ANDROID_SDK_ROOT:-}" ]]; then
