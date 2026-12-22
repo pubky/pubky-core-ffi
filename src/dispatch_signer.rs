@@ -477,7 +477,7 @@ pub fn dispatch_app_enrolled(
     let store = open_store(&store_dir, &store_key)?;
     // An approval kept but not signed yet counts too: revoking must stop it.
     Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty()
-        || !kept_for_app(&store, &identity, &client_id)?.is_empty()
+        || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
         || revoking(&store, &identity, &client_id)?)
 }
 
@@ -504,7 +504,7 @@ pub fn dispatch_revoke_app(
         let (had, revoked) = {
             let _kept = kept_lock();
             let had = !enrolled_apps(&store, &identity, &client_id)?.is_empty()
-                || !kept_for_app(&store, &identity, &client_id)?.is_empty()
+                || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
                 || revoking(&store, &identity, &client_id)?;
             if had {
                 put_revoking(&store, &identity, &client_id, true)?;
@@ -512,7 +512,7 @@ pub fn dispatch_revoke_app(
                 // before this call gets to them (an expiry, a resume).
                 let mut apps = enrolled_apps(&store, &identity, &client_id)?;
                 apps.extend(
-                    kept_for_app(&store, &identity, &client_id)?
+                    kept_for_app(&store, &identity, &client_id, &[])?
                         .into_iter()
                         .map(|(_, app_id, _)| app_id),
                 );
@@ -606,7 +606,7 @@ async fn revoke_kept(
             }
         }
     }
-    drop_kept_for_app(store, identity, client_id, pieces)?;
+    drop_kept_for_app(store, identity, client_id, &apps, pieces)?;
     if let Some(error) = failure {
         return Err(error);
     }
@@ -1669,19 +1669,21 @@ fn transport_error(error: SdkError) -> TransportError {
 /// Keep the original row for conditional removal after revocation.
 type KeptApp = ([u8; 32], [u8; 16], Pending);
 
-/// The kept approvals for the app `client_id`.
+/// The kept approvals for the app `client_id`, and under any client ID those for `app_ids`.
 fn kept_for_app(
     store: &Arc<SqliteStore>,
     identity: &str,
     client_id: &str,
+    app_ids: &[[u8; 16]],
 ) -> Result<Vec<KeptApp>, PubkyCoreError> {
     Ok(pending(store, identity)?
         .into_iter()
         .filter_map(|(hash, kept)| {
             let kept = kept?;
             let request = EnrollmentRequest::parse(&kept.url).ok()?;
-            (request.auth.client_id == client_id)
-                .then(|| (hash, request.app_request.body().app_id, kept))
+            let app_id = request.app_request.body().app_id;
+            (request.auth.client_id == client_id || app_ids.contains(&app_id))
+                .then_some((hash, app_id, kept))
         })
         .collect())
 }
@@ -1716,7 +1718,7 @@ fn finish_unsigned_revocation(
         None => return Ok(()),
     };
     let mut batch = WriteBatch::new();
-    for (hash, app_id, _) in kept_for_app(store, identity, client_id)? {
+    for (hash, app_id, _) in kept_for_app(store, identity, client_id, &[])? {
         batch
             .delete(&pending_ns(identity), hash.to_vec())
             .and_then(|batch| batch.put(&revoked_ns(identity), app_id.to_vec(), vec![1]))
@@ -1737,14 +1739,16 @@ fn finish_unsigned_revocation(
 }
 
 /// Drop the kept approvals of the app `client_id` the user revoked, and never approve their
-/// App IDs again.
+/// App IDs again. A renewal under another client's ID may have kept one for an App ID in
+/// `revoked`: that one goes too, whether or not its grant arrived.
 fn drop_kept_for_app(
     store: &Arc<SqliteStore>,
     identity: &str,
     client_id: &str,
+    revoked: &[[u8; 16]],
     pieces: &mut Abandoned,
 ) -> Result<(), PubkyCoreError> {
-    let kept = kept_for_app(store, identity, client_id)?;
+    let kept = kept_for_app(store, identity, client_id, revoked)?;
     let apps: Vec<[u8; 16]> = kept.iter().map(|(_, app_id, _)| *app_id).collect();
     mark_revoked(store, identity, &apps)?;
     for (hash, _, read) in kept {
@@ -4745,6 +4749,61 @@ mod tests {
                 .unwrap();
             assert_eq!(posts.load(SeqCst), sent);
         }
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn revoking_an_app_clears_its_app_id_under_every_client_id() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-ids-test-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+        let store = open_store(&path, &key).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let (relay, posts) = loopback_relay().await;
+        // One app, renewed under other client IDs.
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let clients = ["shop.example", "shop.renamed", "shop.new"];
+        let mut links = Vec::new();
+        for client in clients {
+            let (link, _) = app_link(&keys, client, &SHOP);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            confirm_and_approve(&mut signer, &keypair, &store, &link)
+                .await
+                .unwrap();
+            join(&dispatch, &keys, &signer);
+            links.push(link);
+        }
+        // The relay's reply to one grant got lost.
+        let request = EnrollmentRequest::parse(&links[1]).unwrap();
+        let mut unconfirmed = kept_approval(&store, &identity, &request.hash)
+            .unwrap()
+            .unwrap();
+        unconfirmed.grant = GrantDelivery::Unconfirmed;
+        save_pending(&store, &identity, &request.hash, &unconfirmed).unwrap();
+        let enrolled = |client: &str| {
+            dispatch_app_enrolled(client.into(), identity.clone(), path.clone(), key.clone())
+        };
+        assert!(clients.iter().all(|client| enrolled(client).unwrap()));
+
+        put_revoking(&store, &identity, "shop.new", true).unwrap();
+        revoke_open(&mut signer, &store, &identity, "shop.new", &mut Vec::new())
+            .await
+            .unwrap();
+        for client in clients {
+            assert!(!enrolled(client).unwrap(), "{client}");
+        }
+        // No link of the revoked App ID gets another grant.
+        let sent = posts.load(SeqCst);
+        for link in &links {
+            let again = confirm_and_approve(&mut signer, &keypair, &store, link).await;
+            assert!(is_refusal(&again.unwrap_err()));
+        }
+        assert_eq!(posts.load(SeqCst), sent);
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
