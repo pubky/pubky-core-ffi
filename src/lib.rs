@@ -41,8 +41,8 @@ use pubky::pkarr::Timestamp;
 use pubky::pkarr::{dns, SignedPacket};
 use pubky::recovery_file;
 use pubky::{
-    AuthFlowKind, Capabilities, ClientId, GrantId, GrantManager, Pubky, PubkyGrantAuthFlow,
-    PubkyHttpClient, PubkySession, PublicKey,
+    AuthFlowKind, BuildError, Capabilities, ClientId, GrantId, GrantManager, Pubky,
+    PubkyGrantAuthFlow, PubkyHttpClient, PubkyHttpClientBuilder, PubkySession, PublicKey,
 };
 use serde_json::json;
 use std::str;
@@ -55,17 +55,47 @@ pub struct NetworkClient {
     state: Mutex<Option<NetworkState>>,
 }
 
+/// How long the Dispatch signer waits for one request to the Homeserver, unless the app set its
+/// own limit.
+const SIGNER_REQUEST_LIMIT: Duration = Duration::from_secs(30);
+
 struct NetworkState {
     client: Arc<Pubky>,
     http: PubkyHttpClient,
+    builder: PubkyHttpClientBuilder,
+    request_timeout: Option<Duration>,
+    signer: Option<Arc<Pubky>>,
 }
 
 impl NetworkState {
-    fn new(http: PubkyHttpClient) -> Self {
-        Self {
+    fn new(
+        mut builder: PubkyHttpClientBuilder,
+        request_timeout: Option<Duration>,
+    ) -> Result<Self, BuildError> {
+        if let Some(timeout) = request_timeout {
+            builder.request_timeout(timeout);
+        }
+        let http = builder.build()?;
+        Ok(Self {
             client: Arc::new(Pubky::with_client(http.clone())),
             http,
+            builder,
+            request_timeout,
+            signer: None,
+        })
+    }
+
+    /// A client of its own with the same settings and a limit for each request, made when it is
+    /// first needed. On the shared client the limit would also end event streams and relay waits.
+    fn signer_client(&mut self, limit: Duration) -> Result<Arc<Pubky>, BuildError> {
+        if let Some(signer) = &self.signer {
+            return Ok(Arc::clone(signer));
         }
+        let mut builder = self.builder.clone();
+        builder.request_timeout(self.request_timeout.unwrap_or(limit));
+        let signer = Arc::new(Pubky::with_client(builder.build()?));
+        self.signer = Some(Arc::clone(&signer));
+        Ok(signer)
     }
 }
 
@@ -76,32 +106,25 @@ impl NetworkClient {
         }
     }
 
-    fn install(&self, http: PubkyHttpClient) {
-        let state = NetworkState::new(http);
+    fn install(&self, state: NetworkState) {
         *self.state.lock().unwrap() = Some(state);
     }
 
     // An explicit configuration must not start the default network first.
-    fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
+    fn with_state<T>(&self, read: impl FnOnce(&mut NetworkState) -> T) -> T {
         let mut guard = self.state.lock().unwrap();
-        let state = guard.get_or_insert_with(|| {
-            #[cfg(test)]
-            if let Some(http) = TEST_HTTP.get() {
-                return NetworkState::new(http.clone());
-            }
-            NetworkState::new(PubkyHttpClient::new().unwrap())
-        });
+        let state = guard
+            .get_or_insert_with(|| NetworkState::new(PubkyHttpClient::builder(), None).unwrap());
         read(state)
     }
 
     pub fn switch_network(&self, use_testnet: bool) {
-        let http = if use_testnet {
-            PubkyHttpClient::testnet().unwrap()
-        } else {
-            PubkyHttpClient::new().unwrap()
-        };
+        let mut builder = PubkyHttpClient::builder();
+        if use_testnet {
+            builder.testnet();
+        }
 
-        self.install(http);
+        self.install(NetworkState::new(builder, None).unwrap());
     }
 
     pub fn configure(&self, config: PubkyClientConfig) -> Result<(), PubkyCoreError> {
@@ -113,9 +136,6 @@ impl NetworkClient {
             builder.testnet();
         }
 
-        if let Some(timeout) = config.request_timeout_ms {
-            builder.request_timeout(Duration::from_millis(timeout));
-        }
         if let Some(timeout) = config.read_timeout_ms {
             builder.read_timeout(Duration::from_millis(timeout));
         }
@@ -135,7 +155,8 @@ impl NetworkClient {
             builder.user_agent_extra(extra);
         }
 
-        self.install(builder.build()?);
+        let request_timeout = config.request_timeout_ms.map(Duration::from_millis);
+        self.install(NetworkState::new(builder, request_timeout)?);
         Ok(())
     }
 
@@ -145,6 +166,10 @@ impl NetworkClient {
 
     pub fn get_http_client(&self) -> PubkyHttpClient {
         self.with_state(|state| state.http.clone())
+    }
+
+    fn get_signer_client(&self) -> Result<Arc<Pubky>, BuildError> {
+        self.with_state(|state| state.signer_client(SIGNER_REQUEST_LIMIT))
     }
 }
 
@@ -164,15 +189,56 @@ mod network_client_tests {
         network.configure(config.clone()).unwrap();
         let first = network.get_client();
         let _http = network.get_http_client();
+        let signer = network.get_signer_client().unwrap();
         assert!(Arc::ptr_eq(&first, &network.get_client()));
+        assert!(Arc::ptr_eq(&signer, &network.get_signer_client().unwrap()));
         network.configure(config).unwrap();
         assert!(!Arc::ptr_eq(&first, &network.get_client()));
+        assert!(!Arc::ptr_eq(&signer, &network.get_signer_client().unwrap()));
+    }
+
+    /// Whether a client gets the whole of an answer that takes three times `LIMIT`, when the
+    /// server waits before it (a relay) and in the middle of it (an event stream).
+    async fn gets_slow_answers(client: &PubkyHttpClient) -> [bool; 2] {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\n";
+        let mut got = [false; 2];
+        for (got, (first, last)) in got
+            .iter_mut()
+            .zip([("", format!("{HEAD}event")), (HEAD, "event".into())])
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 4096]).await;
+                let _ = socket.write_all(first.as_bytes()).await;
+                tokio::time::sleep(LIMIT * 3).await;
+                let _ = socket.write_all(last.as_bytes()).await;
+            });
+            let request = client.request(pubky::Method::GET, &url);
+            let body = async { request.send().await?.text().await }.await;
+            *got = body.is_ok_and(|body| body == "event");
+        }
+        got
+    }
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    #[tokio::test]
+    async fn only_the_signers_requests_have_the_limit() {
+        let mut network = NetworkState::new(PubkyHttpClient::builder(), None).unwrap();
+        let signer = network.signer_client(LIMIT).unwrap();
+        assert_eq!(gets_slow_answers(signer.client()).await, [false; 2]);
+        assert_eq!(gets_slow_answers(&network.http).await, [true; 2]);
+        assert_eq!(gets_slow_answers(network.client.client()).await, [true; 2]);
+        // The app's own limit counts, for every request.
+        let builder = PubkyHttpClient::builder();
+        let mut network = NetworkState::new(builder, Some(LIMIT * 5)).unwrap();
+        let signer = network.signer_client(LIMIT).unwrap();
+        assert_eq!(gets_slow_answers(signer.client()).await, [true; 2]);
     }
 }
-
-// Inject an ephemeral client before the first binding call in isolated tests.
-#[cfg(test)]
-static TEST_HTTP: std::sync::OnceLock<PubkyHttpClient> = std::sync::OnceLock::new();
 
 static NETWORK_CLIENT: Lazy<NetworkClient> = Lazy::new(NetworkClient::new);
 
@@ -182,6 +248,11 @@ pub fn get_pubky_client() -> Arc<Pubky> {
 
 pub fn get_pubky_http_client() -> PubkyHttpClient {
     NETWORK_CLIENT.get_http_client()
+}
+
+/// The client for the Dispatch signer's Homeserver requests: each of them ends after a time.
+fn get_signer_client() -> Result<Arc<Pubky>, BuildError> {
+    NETWORK_CLIENT.get_signer_client()
 }
 
 #[uniffi::export]

@@ -38,7 +38,7 @@ use paykit_lib::signer::PaykitProtocol;
 use pubky::deep_links::{DeepLink, GrantRelayChannel};
 use pubky::errors::RequestError;
 use pubky::{
-    Capabilities, ClientId, Error as SdkError, HttpRelayInboxChannel, Keypair, PubkySession,
+    Capabilities, ClientId, Error as SdkError, HttpRelayInboxChannel, Keypair, Pubky, PubkySession,
 };
 use pubky_dispatch_client::clock::SystemClock;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
@@ -1633,7 +1633,8 @@ impl SecretVault for CallVault {
     }
 }
 
-/// The identity's Homeserver through a root session, signed in on first use.
+/// The identity's Homeserver through a root session, signed in on first use. Its client ends each
+/// request after a time. An ended write may have arrived: the signer writes the same bytes again.
 struct RootHomeserver {
     keypair: Keypair,
     session: tokio::sync::OnceCell<PubkySession>,
@@ -1650,16 +1651,22 @@ impl RootHomeserver {
     async fn session(&self) -> Result<&PubkySession, TransportError> {
         self.session
             .get_or_try_init(|| async {
-                let client_id = ClientId::new(SIGNER_CLIENT_ID)
+                let client = crate::get_signer_client()
                     .map_err(|error| TransportError::Other(error.to_string()))?;
-                get_pubky_client()
-                    .signer(self.keypair.clone())
-                    .signin(client_id)
-                    .await
-                    .map_err(transport_error)
+                sign_in(&client, &self.keypair).await
             })
             .await
     }
+}
+
+async fn sign_in(client: &Pubky, keypair: &Keypair) -> Result<PubkySession, TransportError> {
+    let client_id = ClientId::new(SIGNER_CLIENT_ID)
+        .map_err(|error| TransportError::Other(error.to_string()))?;
+    client
+        .signer(keypair.clone())
+        .signin(client_id)
+        .await
+        .map_err(transport_error)
 }
 
 impl Homeserver for RootHomeserver {
@@ -2611,7 +2618,8 @@ fn run<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, PubkyCoreError>> + Send + 'static,
 ) -> Result<T, PubkyCoreError> {
     // On the runtime's workers: the signer needs a larger stack than an app's calling thread
-    // may have.
+    // may have. Never aborted: dropping a signer call that is running would leave open which of its
+    // writes arrived, and the next call could pass them. Limits belong to its single requests.
     TOKIO_RUNTIME
         .block_on(TOKIO_RUNTIME.spawn(work))
         .unwrap_or_else(|error| {
@@ -2710,6 +2718,165 @@ mod tests {
             claim_channel_id(&secret),
             URL_SAFE_NO_PAD.encode(expected.finalize().as_bytes())
         );
+    }
+
+    /// The settings to reach a Homeserver that never answers the first request for a resource, and
+    /// the requests a client gave up on it.
+    async fn stalling_homeserver(
+        identity: &Keypair,
+    ) -> (
+        pubky::PubkyHttpClientBuilder,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        use pubky::pkarr::{dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let homeserver = pubky::pkarr::Keypair::random();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut endpoint = SVCB::new(1, ".".try_into().unwrap());
+        endpoint.set_port(listener.local_addr().unwrap().port());
+        let address = std::net::Ipv4Addr::LOCALHOST.into();
+        let server = SignedPacket::builder()
+            .https(".".try_into().unwrap(), endpoint, 3600)
+            .address(".".try_into().unwrap(), address, 3600)
+            .sign(&homeserver)
+            .unwrap();
+        let name = homeserver.public_key().to_string();
+        let alias = SVCB::new(0, name.as_str().try_into().unwrap());
+        let identity_key = pubky::pkarr::Keypair::from_secret_key(&identity.secret());
+        let user = SignedPacket::builder()
+            .https("_pubky".try_into().unwrap(), alias, 3600)
+            .sign(&identity_key)
+            .unwrap();
+        let cache = InMemoryCache::new(std::num::NonZeroUsize::new(2).unwrap());
+        cache.put(&homeserver.public_key().into(), &server);
+        cache.put(&identity_key.public_key().into(), &user);
+        let cache: Arc<dyn Cache> = Arc::new(cache);
+        let mut builder = pubky::PubkyHttpClient::builder();
+        builder.pkarr(|pkarr| {
+            let pkarr = pkarr.no_default_network().bootstrap(&["127.0.0.1:1"]);
+            pkarr.cache(cache)
+        });
+
+        let session = serde_json::json!({
+            "token": "bearer",
+            "session": {
+                "homeserver": name,
+                "pubky": identity.public_key().z32(),
+                "client_id": SIGNER_CLIENT_ID,
+                "capabilities": ["/:rw"],
+                "grant_id": pubky::GrantId::generate(),
+                "token_expires_at": unix_now() + 3600,
+                "grant_expires_at": unix_now() + 3600,
+                "created_at": unix_now(),
+            },
+        })
+        .to_string();
+        let tls = homeserver.to_rpk_rustls_server_config();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let (gave_up, given_up) = tokio::sync::mpsc::unbounded_channel();
+        let known = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (tls, gave_up) = (tls.clone(), gave_up.clone());
+                let (known, session) = (known.clone(), session.clone());
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(tls.accept(socket).await.unwrap());
+                    let (mut request, mut length) = (String::new(), 0);
+                    stream.read_line(&mut request).await.unwrap();
+                    let request = request.rsplit_once(' ').unwrap().0;
+                    loop {
+                        let mut header = String::new();
+                        stream.read_line(&mut header).await.unwrap();
+                        if let Some(value) =
+                            header.to_ascii_lowercase().strip_prefix("content-length: ")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    stream.read_exact(&mut vec![0; length]).await.unwrap();
+                    if known.lock().unwrap().insert(request.to_owned()) {
+                        // Nothing more comes, until the client closes the connection.
+                        let mut rest = Vec::new();
+                        let _ = stream.read_to_end(&mut rest).await;
+                        assert!(rest.is_empty());
+                        let _ = gave_up.send(request.to_owned());
+                        return;
+                    }
+                    let body = match request {
+                        "POST /auth/grant/session" => &session,
+                        _ => "stored",
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                });
+            }
+        });
+        (builder, given_up)
+    }
+
+    #[tokio::test]
+    async fn a_homeserver_that_never_answers_ends_only_that_request() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        const PATH: &str = "/pub/test/record.json";
+
+        async fn within<T>(call: impl std::future::Future<Output = T>) -> T {
+            let ended = tokio::time::timeout(LIMIT * 20, call).await;
+            ended.expect("a request without a limit")
+        }
+        fn open<T>(ended: Result<T, TransportError>) -> bool {
+            matches!(ended, Err(TransportError::Other(_)))
+        }
+
+        let keypair = Keypair::random();
+        let (builder, mut given_up) = stalling_homeserver(&keypair).await;
+        let mut network = crate::NetworkState::new(builder, None).unwrap();
+        let client = network.signer_client(LIMIT).unwrap();
+
+        // Every first request ends at the limit, with nothing of it left, and the next one works.
+        assert!(open(within(sign_in(&client, &keypair)).await));
+        let ended = within(given_up.recv()).await;
+        assert_eq!(ended.unwrap(), "POST /auth/grant/session");
+        let session = within(sign_in(&client, &keypair)).await.unwrap();
+        let home = RootHomeserver {
+            keypair,
+            session: tokio::sync::OnceCell::new_with(Some(session)),
+        };
+
+        // Before its first request the SDK asks which features the server has, and goes on without
+        // an answer.
+        assert!(open(within(home.get(PATH)).await));
+        for request in ["GET /info", &format!("GET {PATH}")] {
+            let ended = within(given_up.recv()).await;
+            assert_eq!(ended.unwrap(), request);
+        }
+        let stored = within(home.get(PATH)).await.unwrap();
+        assert_eq!(stored.unwrap(), b"stored");
+
+        assert!(open(within(home.put(PATH, vec![1; 100])).await));
+        let ended = within(given_up.recv()).await;
+        assert_eq!(ended.unwrap(), format!("PUT {PATH}"));
+        within(home.put(PATH, vec![2; 100])).await.unwrap();
+
+        assert!(open(within(home.delete(PATH)).await));
+        let ended = within(given_up.recv()).await;
+        assert_eq!(ended.unwrap(), format!("DELETE {PATH}"));
+        within(home.delete(PATH)).await.unwrap();
+
+        // The sign-out when the signer is closed.
+        let session = home.session.into_inner().unwrap();
+        let (_, session) = within(session.signout()).await.unwrap_err();
+        let ended = within(given_up.recv()).await.unwrap();
+        assert!(ended.starts_with("DELETE /auth/"), "{ended}");
+        assert!(within(session.signout()).await.is_ok());
     }
 
     #[test]
