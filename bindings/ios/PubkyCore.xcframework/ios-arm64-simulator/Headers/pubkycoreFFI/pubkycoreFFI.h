@@ -464,6 +464,11 @@ RustBuffer uniffi_pubkycore_fn_func_dispatch_auth_url(RustBuffer grant_url, Rust
 RustBuffer uniffi_pubkycore_fn_func_dispatch_await_approval(RustBuffer auth_url, uint32_t timeout_secs, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_INSTALL_ID
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_INSTALL_ID
+RustBuffer uniffi_pubkycore_fn_func_dispatch_install_id(RustBuffer secret_key, RustBuffer store_dir, RustBuffer store_key, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_RESUME
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_DISPATCH_RESUME
 uint32_t uniffi_pubkycore_fn_func_dispatch_resume(RustBuffer secret_key, RustBuffer store_dir, RustBuffer store_key, RustCallStatus *_Nonnull out_status
@@ -1127,7 +1132,7 @@ uint16_t uniffi_pubkycore_checksum_func_derive_grant_encryption_key(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ACK_APPROVAL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ACK_APPROVAL
 uint16_t uniffi_pubkycore_checksum_func_dispatch_ack_approval(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_APP_ENROLLED
@@ -1145,13 +1150,19 @@ uint16_t uniffi_pubkycore_checksum_func_dispatch_approve_request(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AUTH_URL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AUTH_URL
 uint16_t uniffi_pubkycore_checksum_func_dispatch_auth_url(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AWAIT_APPROVAL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AWAIT_APPROVAL
 uint16_t uniffi_pubkycore_checksum_func_dispatch_await_approval(void
-
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_INSTALL_ID
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_INSTALL_ID
+uint16_t uniffi_pubkycore_checksum_func_dispatch_install_id(void
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_RESUME

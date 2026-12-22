@@ -936,6 +936,8 @@ internal open class UniffiVTableCallbackInterfacePubkyEventStreamListener(
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -986,6 +988,8 @@ fun uniffi_pubkycore_checksum_func_dispatch_approve_request(
 fun uniffi_pubkycore_checksum_func_dispatch_auth_url(
 ): Short
 fun uniffi_pubkycore_checksum_func_dispatch_await_approval(
+): Short
+fun uniffi_pubkycore_checksum_func_dispatch_install_id(
 ): Short
 fun uniffi_pubkycore_checksum_func_dispatch_resume(
 ): Short
@@ -1222,15 +1226,17 @@ fun uniffi_pubkycore_fn_func_delete_with_session(`url`: RustBuffer.ByValue,`sess
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_derive_grant_encryption_key(`sessionSecret`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-fun uniffi_pubkycore_fn_func_dispatch_ack_approval(`authUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+fun uniffi_pubkycore_fn_func_dispatch_ack_approval(`authUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_pubkycore_fn_func_dispatch_app_enrolled(`clientId`: RustBuffer.ByValue,`publicKey`: RustBuffer.ByValue,`storeDir`: RustBuffer.ByValue,`storeKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_pubkycore_fn_func_dispatch_approve_request(`authUrl`: RustBuffer.ByValue,`secretKey`: RustBuffer.ByValue,`storeDir`: RustBuffer.ByValue,`storeKey`: RustBuffer.ByValue,`review`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-fun uniffi_pubkycore_fn_func_dispatch_auth_url(`grantUrl`: RustBuffer.ByValue,`signedRequest`: RustBuffer.ByValue,`dispatchOrigin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+fun uniffi_pubkycore_fn_func_dispatch_auth_url(`grantUrl`: RustBuffer.ByValue,`signedRequest`: RustBuffer.ByValue,`dispatchOrigin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-fun uniffi_pubkycore_fn_func_dispatch_await_approval(`authUrl`: RustBuffer.ByValue,`timeoutSecs`: Int,uniffi_out_err: UniffiRustCallStatus,
+fun uniffi_pubkycore_fn_func_dispatch_await_approval(`authUrl`: RustBuffer.ByValue,`timeoutSecs`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_pubkycore_fn_func_dispatch_install_id(`secretKey`: RustBuffer.ByValue,`storeDir`: RustBuffer.ByValue,`storeKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_dispatch_resume(`secretKey`: RustBuffer.ByValue,`storeDir`: RustBuffer.ByValue,`storeKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Int
@@ -1530,13 +1536,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_dispatch_await_approval() != 10766.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 46676.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 15018.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 33718.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398.toShort()) {
@@ -4598,13 +4607,13 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * Acknowledge only after the app durably accepts the approval. Safe to retry.
          */
     @Throws(PubkyCoreException::class) fun `dispatchAckApproval`(`authUrl`: kotlin.String)
-        =
+        = 
     uniffiRustCallWithError(PubkyCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_dispatch_ack_approval(
         FfiConverterString.lower(`authUrl`),_status)
 }
-
-
+    
+    
 
         /**
          * Whether an approval on this device enrolled the app `client_id` for the identity
@@ -4655,7 +4664,7 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
 }
     )
     }
-
+    
 
         /**
          * Read the companion approval from the locally saved Dispatch URL off the UI thread.
@@ -4670,7 +4679,24 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
 }
     )
     }
+    
 
+        /**
+         * The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
+         * first approval. Keep it in device-only secure storage beside `store_key`: if the records in
+         * `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
+         * The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
+         * padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
+         */
+    @Throws(PubkyCoreException::class) fun `dispatchInstallId`(`secretKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCallWithError(PubkyCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_dispatch_install_id(
+        FfiConverterString.lower(`secretKey`),FfiConverterString.lower(`storeDir`),FfiConverterString.lower(`storeKey`),_status)
+}
+    )
+    }
+    
 
         /**
          * Finish the approvals of this identity that were confirmed but not delivered, then run the
@@ -4707,7 +4733,9 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
         /**
          * Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
          * `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
-         * whether there was one. A revocation cut short goes on at [`dispatch_resume`].
+         * whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
+         * refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
+         * then the app stays enrolled, and the user revokes it where the identity is managed.
          */
     @Throws(PubkyCoreException::class) fun `dispatchRevokeApp`(`clientId`: kotlin.String, `secretKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
