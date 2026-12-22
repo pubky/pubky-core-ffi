@@ -690,9 +690,13 @@ async fn approve_open(
             "this request was answered through another link: ask the app again",
         ));
     }
+    // Before the signer finishes another app's approval: this app has its grant.
+    if sent {
+        return finish_delivery(signer, store, identity, &request.hash).await;
+    }
     // Before the signer finishes, or an approval it already signed is delivered, at a Dispatch
     // other than the one the user just saw.
-    if !sent && !at_origin(signer, shown) {
+    if !at_origin(signer, shown) {
         earlier
             .retire_claim(store, identity, request, pieces)
             .map_err(pending_error)?;
@@ -712,9 +716,6 @@ async fn approve_open(
     }
     mark_enrolled(store, identity).map_err(pending_error)?;
     save_origin(store, identity, signer, None).map_err(pending_error)?;
-    if sent {
-        return finish_delivery(signer, store, identity, &request.hash).await;
-    }
     if earlier.has_approval() {
         return match resume_one(signer, keypair, store, identity, request, earlier, pieces).await? {
             true => Ok(()),
@@ -4354,6 +4355,15 @@ mod tests {
                 .await
                 .unwrap()
         }
+
+        /// The Dispatch can't be reached for the next version of `identity.json`.
+        fn lose_next_version(&self) {
+            self.dispatch
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: "/identity".into(),
+                    after: 0,
+                });
+        }
     }
 
     async fn scripted_signer(
@@ -4930,6 +4940,42 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         assert_eq!(install("here"), Some(hex::encode(ids[0])));
         assert_eq!(install("there"), Some(hex::encode(ids[1])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_granted_request_is_answered_without_finishing_another_app() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-alone-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let scripted = Scripted::new(&keypair);
+        let mut signer = scripted.create(&store, &keypair).await;
+        let (relay, posts) = loopback_relay().await;
+        let link = |client: &str| {
+            let (link, _) = client_link(client, &["paykit_pay", "paykit_contacts"]);
+            link.replace("https://httprelay.pubky.app/inbox/", &relay)
+        };
+        let (granted, waiting) = (link("to.bitkit"), link("shop.example"));
+        confirm_and_approve(&mut signer, &keypair, &store, &granted)
+            .await
+            .unwrap();
+        let sent = posts.load(SeqCst);
+        scripted.lose_next_version();
+        let error = confirm_and_approve(&mut signer, &keypair, &store, &waiting)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        // The other app's version would fail again.
+        scripted.lose_next_version();
+        confirm_and_approve(&mut signer, &keypair, &store, &granted)
+            .await
+            .unwrap();
+        assert_eq!(posts.load(SeqCst), sent);
+        signer.close().await.unwrap();
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 
