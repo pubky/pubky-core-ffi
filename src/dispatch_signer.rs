@@ -51,9 +51,9 @@ pub(super) use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AddOutcome, AppReview, ApprovalConsent, ApprovedRequest, Homeserver, IdentityKeyring,
-    IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus,
-    UserConfirmed, VaultError,
+    AddOutcome, Alert, AppReview, ApprovalConsent, ApprovedRequest, FirstEnrollmentStop,
+    Homeserver, IdentityKeyring, IdentitySecret, Protocols, Refusal, SecretVault, Signer,
+    SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
 use url::Url;
@@ -110,11 +110,9 @@ pub const REFUSED_LINK: &str = "link";
 pub const REFUSED_ORIGIN: &str = "origin";
 /// The signer refused the request itself, or the review changed since the user saw it.
 pub const REFUSED_REQUEST: &str = "request";
-/// The identity's first enrollment is held for the user at its Dispatch (Dispatch account
-/// binding 3): no approval goes on until it is dealt with. These bindings can't deal with it
-/// yet (a restart of the first enrollment, or a restore, isn't exposed), so every later
-/// approval for the identity on this device is refused the same way, though its review still
-/// reads as not enrolled: tell the user, instead of offering the approval again.
+/// The identity's first enrollment is held at its Dispatch (Dispatch account binding 3), which
+/// refused it or gave an answer that can't be trusted. Approving again tries it once more; one
+/// whose creation expired is refused the same way each time.
 pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
 /// The identity already has an account at its Dispatch that this device's signer doesn't hold
 /// (a reinstall, a new phone or a second device): this device can't approve for it yet.
@@ -603,6 +601,24 @@ fn first_enrollment_stopped(signer: &Signer, error: &SignerError) -> Option<&'st
     .then_some(REFUSED_FIRST_ENROLLMENT_HELD)
 }
 
+/// The user approves again: a first enrollment the Dispatch refused, or answered in a way that
+/// proves nothing, is sent once more, as it was. One that expired or changed meanwhile would only
+/// be refused again.
+async fn retry_first_enrollment(signer: &mut Signer) -> Result<(), SignerError> {
+    let held = signer.alert_occurrences().into_iter().find(|held| {
+        matches!(
+            held.alert,
+            Alert::FirstEnrollmentHeld {
+                reason: FirstEnrollmentStop::Unconfirmed | FirstEnrollmentStop::Refused(_),
+            }
+        )
+    });
+    match held {
+        Some(held) => signer.clear_alert(&held).await,
+        None => Ok(()),
+    }
+}
+
 async fn approve_open(
     signer: &mut Signer,
     keypair: &Keypair,
@@ -651,6 +667,7 @@ async fn approve_open(
             "the identity is enrolled at another Dispatch than the review showed",
         ));
     }
+    retry_first_enrollment(signer).await.map_err(signer_error)?;
     if let Err(error) = signer.resume().await {
         // A first enrollment stopped for the user won't finish on its own: nothing to resume.
         if let Some(code) = first_enrollment_stopped(signer, &error) {
@@ -4581,6 +4598,63 @@ mod tests {
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn each_approval_tries_a_held_first_enrollment_once_more() {
+        use pubky_dispatch_client::testing::Fault;
+        use pubky_dispatch_core::http::ErrorCode;
+
+        const HELD: Option<&str> = Some("dispatch-refused/first-enrollment-held: ");
+        let refused = |code, current| Fault::Error {
+            path: "/v1/enroll".into(),
+            code,
+            current,
+        };
+        let too_large = || refused(ErrorCode::TooLarge, serde_json::Value::Null);
+        let unsigned = || Fault::BeforeTheBody {
+            path: "/v1/enroll".into(),
+            code: ErrorCode::TooLarge,
+        };
+        let expired = || {
+            let current = serde_json::json!({ "binding": "expired" });
+            refused(ErrorCode::Conflict, current)
+        };
+        let (relay, _) = loopback_relay().await;
+        for (faults, outcomes) in [
+            (vec![too_large()], [HELD, None]),
+            (vec![unsigned()], [HELD, None]),
+            // Once per approval, not until it works.
+            (vec![too_large(), unsigned()], [HELD, HELD]),
+            // Sent again, an expired enrollment stays expired.
+            (vec![expired()], [HELD, HELD]),
+        ] {
+            let dir = std::env::temp_dir().join(format!("dispatch-held-test-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let scripted = Scripted::new(&keypair);
+            let mut signer = scripted.create(&store, &keypair).await;
+            for fault in faults {
+                scripted.dispatch.fail_next(fault);
+            }
+            for outcome in outcomes {
+                let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+                let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+                let approved = confirm_and_approve(&mut signer, &keypair, &store, &link).await;
+                let Some(code) = outcome else {
+                    approved.unwrap();
+                    continue;
+                };
+                let error = approved.unwrap_err().to_string();
+                assert!(error.contains(code), "{error}");
+                // A refusal keeps nothing.
+                assert!(pending(&store, &identity).unwrap().is_empty());
+            }
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
