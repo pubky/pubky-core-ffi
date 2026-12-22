@@ -3,7 +3,6 @@
 mod auth;
 mod auth_flow;
 mod binding_error;
-mod dispatch_client;
 mod dispatch_companion;
 mod dispatch_signer;
 mod events;
@@ -20,7 +19,6 @@ mod utils;
 pub use auth::*;
 pub use auth_flow::*;
 pub use binding_error::*;
-pub use dispatch_client::*;
 pub use events::*;
 pub use grant_features::*;
 pub use keypair::*;

@@ -60,14 +60,15 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::dispatch_companion::{
-    check_capacity, discard_pieces, within_window, Abandoned, DeliveryWindow, SEAL_OVERHEAD,
+    check_capacity, discard_pieces, relay_error, within_window, Abandoned, DeliveryWindow,
+    SEAL_OVERHEAD,
 };
 use crate::{
     get_pubky_client, keypair::get_keypair_from_secret_key, PubkyCoreError, TOKIO_RUNTIME,
 };
 
-pub(super) const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
-pub(super) const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
+const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
+const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
 /// The store namespace holding approvals the user confirmed and the app has not received yet,
 /// one per identity, keyed by request hash (signer host guide 3.2).
 const PENDING_NS: &str = "pubky-core-ffi/dispatch-pending/";
@@ -1160,12 +1161,12 @@ async fn send_grant(
             kept.grant = GrantDelivery::Unsent;
             kept.defer(retry_after.map(|delay| delay.as_secs()));
             save_pending(store, identity, &request.hash, &kept).map_err(|_| unconfirmed_grant())?;
-            return Err(pending_error(crate::dispatch_client::relay_error(error)));
+            return Err(pending_error(relay_error(error)));
         }
         Err(error) if never_posted(&error) => {
             kept.grant = GrantDelivery::Unsent;
             save_pending(store, identity, &request.hash, &kept).map_err(|_| unconfirmed_grant())?;
-            return Err(pending_error(crate::dispatch_client::relay_error(error)));
+            return Err(pending_error(relay_error(error)));
         }
         Err(_) => return Err(unconfirmed_grant()),
     }
@@ -4555,6 +4556,65 @@ mod tests {
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_large_approval_posts_its_pieces_first_and_the_index_last() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("http://{}/inbox/", listener.local_addr().unwrap());
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let sealed = seal_claim(&[1; 3000], &request.auth.secret).unwrap();
+        let server = std::thread::spawn(move || {
+            [(); 3].map(|()| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut input = BufReader::new(&socket);
+                let (mut path, mut length) = (String::new(), 0);
+                for line in input.by_ref().lines().map(Result::unwrap) {
+                    if let Some(posted) = line.strip_prefix("POST ") {
+                        path = posted.split(' ').next().unwrap().to_owned();
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ")
+                    {
+                        length = value.parse().unwrap();
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                input.read_exact(&mut body).unwrap();
+                let reply = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
+                socket.write_all(reply).unwrap();
+                (path, body)
+            })
+        });
+        let client = crate::get_pubky_http_client();
+        let consent_left = || Ok(std::time::Duration::MAX);
+        request
+            .post_sealed(&client, &sealed, consent_left)
+            .await
+            .unwrap();
+
+        let [first, second, (path, index)] = server.join().unwrap();
+        assert_eq!(path, request.claim_channel().unwrap().to_url().path());
+        let index = request.open_body(&index).unwrap();
+        let mut expected = b"PKA1".to_vec();
+        expected.extend((sealed.len() as u32).to_be_bytes());
+        expected.extend(2u16.to_be_bytes());
+        expected.extend(blake3::hash(&sealed).as_bytes());
+        assert_eq!(index, expected);
+        // The pieces go out together, on channels of their own.
+        let channels: Vec<_> = request.piece_channels(&sealed).collect();
+        let pieces = channels.iter().map(|channel| {
+            let path = channel.to_url().path().to_owned();
+            let sent = [&first, &second].into_iter().find(|sent| sent.0 == path);
+            sent.unwrap().1.clone()
+        });
+        assert_eq!(pieces.collect::<Vec<_>>().concat(), sealed);
     }
 
     /// What a shop asks for: its own requests, its settlements and the contacts.

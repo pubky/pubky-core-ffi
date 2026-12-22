@@ -2239,7 +2239,6 @@ dependencies = [
  "crypto_secretbox",
  "futures-util",
  "hex",
- "http",
  "jni",
  "once_cell",
  "paykit-lib",
