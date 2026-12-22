@@ -233,17 +233,17 @@ an explicit reconnect with a new request.
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled` and `dispatch_revoke_app` let a signer app approve an
-app's Pubky Dispatch enrollment carried by a Pubky Auth link (Paykit). Their
-doc comments in `src/dispatch_signer.rs` say what each does.
+`dispatch_app_enrolled`, `dispatch_revoke_app` and `dispatch_install_id` let a
+signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth
+link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
   folder) out of backups.
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
-  `signature`, `link`, `origin`, `request`, `first-enrollment-held` or
-  `first-account-present`. Show the user why; nothing is kept.
+  `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
+  `first-account-present` or `other-signer`. Show the user why; nothing is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -255,8 +255,11 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   requesting app before starting a new sign-in. `dispatch_resume` skips this
   approval without counting it as delivered, and keeps it past its hour: only
   revoking the app removes it.
-- `first-enrollment-held` and `first-account-present` don't clear up on this
-  device yet: tell the user instead of offering the approval again.
+- After `first-enrollment-held`, approving again tries the first enrollment once
+  more. `first-account-present` and `other-signer` don't clear up on this device
+  yet: tell the user instead of offering the approval again.
+- Approving the same request again within its hour succeeds without sending
+  anything. The app reads the first answer while the relay has it.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
   the app's Homeserver grants by the exact grant IDs the user chose. A grant sent
   just before the revocation can appear in `list_grants` later, once the app uses
