@@ -1824,7 +1824,9 @@ impl Pending {
     fn stands(&self, now: u64) -> bool {
         match self.grant {
             GrantDelivery::Unconfirmed => true,
-            GrantDelivery::Sent => self.is_live(now),
+            // One dated ahead stays too: the clock was set back since, and without it the request
+            // would get a second grant.
+            GrantDelivery::Sent => now.saturating_sub(self.saved_at) < PENDING_TTL_SECS,
             GrantDelivery::Unsent => self.has_approval() && self.is_live(now),
         }
     }
@@ -4576,6 +4578,12 @@ mod tests {
             }
             assert_eq!(posts.load(SeqCst), sent);
             assert_eq!(signer.apps().unwrap().len(), 1);
+            if round == 1 {
+                // Granted on a clock two minutes fast, corrected since.
+                let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+                kept.saved_at += 2 * 60;
+                save_pending(&store, &identity, &hash, &kept).unwrap();
+            }
             let resumed =
                 resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 0);
