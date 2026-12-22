@@ -45,7 +45,7 @@ def main():
     libraries.append(ROOT / "python/pubkycore/libpubkycore.dylib")
     for arch in ("ios-arm64", "ios-arm64-simulator"):
         directory = ROOT / "ios/PubkyCore.xcframework" / arch
-        require((directory / "Headers/pubkycoreFFI.h").read_text() == header, f"{arch}: stale header")
+        require((directory / "Headers/pubkycoreFFI/pubkycoreFFI.h").read_text() == header, f"{arch}: stale header")
         libraries.append(directory / "libpubkycore.a")
     for lib in libraries:
         flags = ["-D"] if lib.suffix == ".so" else []
