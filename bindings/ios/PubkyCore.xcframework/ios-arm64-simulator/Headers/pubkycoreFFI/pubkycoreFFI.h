@@ -409,6 +409,11 @@ void uniffi_pubkycore_fn_func_cancel_grant_auth_flow(RustCallStatus *_Nonnull ou
 void uniffi_pubkycore_fn_func_configure_client(RustBuffer config, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_CONFIGURE_CLIENT_DISCOVERY
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_CONFIGURE_CLIENT_DISCOVERY
+void uniffi_pubkycore_fn_func_configure_client_discovery(RustBuffer config, RustBuffer discovery, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_CREATE_CUSTOM_GRANT_PROOF
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_FN_FUNC_CREATE_CUSTOM_GRANT_PROOF
 RustBuffer uniffi_pubkycore_fn_func_create_custom_grant_proof(RustBuffer session_secret, RustBuffer data_json, RustCallStatus *_Nonnull out_status
@@ -1045,6 +1050,12 @@ uint16_t uniffi_pubkycore_checksum_func_cancel_grant_auth_flow(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_CONFIGURE_CLIENT
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_CONFIGURE_CLIENT
 uint16_t uniffi_pubkycore_checksum_func_configure_client(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_CONFIGURE_CLIENT_DISCOVERY
+#define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_CONFIGURE_CLIENT_DISCOVERY
+uint16_t uniffi_pubkycore_checksum_func_configure_client_discovery(void
     
 );
 #endif

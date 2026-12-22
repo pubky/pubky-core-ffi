@@ -7,6 +7,7 @@ the same UniFFI surface.
 
 | Pubky capability | FFI surface |
 | --- | --- |
+| PKARR discovery | `configure_client_discovery`, `DiscoveryConfig` |
 | Mainnet/testnet and HTTP configuration | `configure_client`, `switch_network` |
 | Android certificate verifier initialization | `RustlsInit.ensure` (`bindings/android/RustlsInit.kt`) |
 | Public byte reads | `public_get_bytes` |

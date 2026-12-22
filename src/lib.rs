@@ -19,7 +19,10 @@ pub use auth::*;
 pub use auth_flow::*;
 pub use binding_error::*;
 use client::NETWORK_CLIENT;
-pub use client::{get_pubky_client, get_pubky_http_client, NetworkClient};
+pub use client::{
+    configure_client_discovery, get_pubky_client, get_pubky_http_client, DiscoveryConfig,
+    NetworkClient,
+};
 // The native regression suite (tests/native/mobile) is mounted in this module
 // and reaches these through `super::*`.
 #[cfg(test)]

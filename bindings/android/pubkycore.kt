@@ -920,6 +920,8 @@ internal open class UniffiVTableCallbackInterfacePubkyEventStreamListener(
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -948,6 +950,8 @@ fun uniffi_pubkycore_checksum_func_await_grant_auth_flow(
 fun uniffi_pubkycore_checksum_func_cancel_grant_auth_flow(
 ): Short
 fun uniffi_pubkycore_checksum_func_configure_client(
+): Short
+fun uniffi_pubkycore_checksum_func_configure_client_discovery(
 ): Short
 fun uniffi_pubkycore_checksum_func_create_custom_grant_proof(
 ): Short
@@ -1177,6 +1181,8 @@ fun uniffi_pubkycore_fn_func_await_grant_auth_flow(uniffi_out_err: UniffiRustCal
 fun uniffi_pubkycore_fn_func_cancel_grant_auth_flow(uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_pubkycore_fn_func_configure_client(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_pubkycore_fn_func_configure_client_discovery(`config`: RustBuffer.ByValue,`discovery`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_pubkycore_fn_func_create_custom_grant_proof(`sessionSecret`: RustBuffer.ByValue,`dataJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1447,6 +1453,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_configure_client() != 15379.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pubkycore_checksum_func_configure_client_discovery() != 57993.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_create_custom_grant_proof() != 54066.toShort()) {
@@ -2690,6 +2699,45 @@ public object FfiConverterTypeCustomGrantProof: FfiConverterRustBuffer<CustomGra
     override fun write(value: CustomGrantProof, buf: ByteBuffer) {
             FfiConverterString.write(value.`grant`, buf)
             FfiConverterString.write(value.`proof`, buf)
+    }
+}
+
+
+
+/**
+ * Mainnet PKARR discovery. None uses the SDK relay defaults, an empty list disables relays.
+ */
+data class DiscoveryConfig (
+    var `useDht`: kotlin.Boolean, 
+    var `relays`: List<kotlin.String>?, 
+    var `relayTimeoutMs`: kotlin.ULong?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDiscoveryConfig: FfiConverterRustBuffer<DiscoveryConfig> {
+    override fun read(buf: ByteBuffer): DiscoveryConfig {
+        return DiscoveryConfig(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalSequenceString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DiscoveryConfig) = (
+            FfiConverterBoolean.allocationSize(value.`useDht`) +
+            FfiConverterOptionalSequenceString.allocationSize(value.`relays`) +
+            FfiConverterOptionalULong.allocationSize(value.`relayTimeoutMs`)
+    )
+
+    override fun write(value: DiscoveryConfig, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`useDht`, buf)
+            FfiConverterOptionalSequenceString.write(value.`relays`, buf)
+            FfiConverterOptionalULong.write(value.`relayTimeoutMs`, buf)
     }
 }
 
@@ -4454,6 +4502,18 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
     uniffiRustCallWithError(PubkyCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_configure_client(
         FfiConverterTypePubkyClientConfig.lower(`config`),_status)
+}
+    
+    
+
+        /**
+         * Replace the client and set mainnet discovery explicitly. Testnet uses its local routes.
+         */
+    @Throws(PubkyCoreException::class) fun `configureClientDiscovery`(`config`: PubkyClientConfig, `discovery`: DiscoveryConfig)
+        = 
+    uniffiRustCallWithError(PubkyCoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_configure_client_discovery(
+        FfiConverterTypePubkyClientConfig.lower(`config`),FfiConverterTypeDiscoveryConfig.lower(`discovery`),_status)
 }
     
     

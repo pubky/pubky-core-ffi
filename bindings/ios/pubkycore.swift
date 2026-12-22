@@ -1166,6 +1166,87 @@ public func FfiConverterTypeCustomGrantProof_lower(_ value: CustomGrantProof) ->
 }
 
 
+/**
+ * Mainnet PKARR discovery. None uses the SDK relay defaults, an empty list disables relays.
+ */
+public struct DiscoveryConfig {
+    public var useDht: Bool
+    public var relays: [String]?
+    public var relayTimeoutMs: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(useDht: Bool, relays: [String]?, relayTimeoutMs: UInt64?) {
+        self.useDht = useDht
+        self.relays = relays
+        self.relayTimeoutMs = relayTimeoutMs
+    }
+}
+
+#if compiler(>=6)
+extension DiscoveryConfig: Sendable {}
+#endif
+
+
+extension DiscoveryConfig: Equatable, Hashable {
+    public static func ==(lhs: DiscoveryConfig, rhs: DiscoveryConfig) -> Bool {
+        if lhs.useDht != rhs.useDht {
+            return false
+        }
+        if lhs.relays != rhs.relays {
+            return false
+        }
+        if lhs.relayTimeoutMs != rhs.relayTimeoutMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(useDht)
+        hasher.combine(relays)
+        hasher.combine(relayTimeoutMs)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDiscoveryConfig: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DiscoveryConfig {
+        return
+            try DiscoveryConfig(
+                useDht: FfiConverterBool.read(from: &buf), 
+                relays: FfiConverterOptionSequenceString.read(from: &buf), 
+                relayTimeoutMs: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DiscoveryConfig, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.useDht, into: &buf)
+        FfiConverterOptionSequenceString.write(value.relays, into: &buf)
+        FfiConverterOptionUInt64.write(value.relayTimeoutMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDiscoveryConfig_lift(_ buf: RustBuffer) throws -> DiscoveryConfig {
+    return try FfiConverterTypeDiscoveryConfig.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDiscoveryConfig_lower(_ value: DiscoveryConfig) -> RustBuffer {
+    return FfiConverterTypeDiscoveryConfig.lower(value)
+}
+
+
 public struct EventStreamConfig {
     public var users: [EventStreamUser]
     public var homeserver: String?
@@ -3661,6 +3742,16 @@ public func configureClient(config: PubkyClientConfig)throws   {try rustCallWith
 }
 }
 /**
+ * Replace the client and set mainnet discovery explicitly. Testnet uses its local routes.
+ */
+public func configureClientDiscovery(config: PubkyClientConfig, discovery: DiscoveryConfig)throws   {try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
+    uniffi_pubkycore_fn_func_configure_client_discovery(
+        FfiConverterTypePubkyClientConfig_lower(config),
+        FfiConverterTypeDiscoveryConfig_lower(discovery),$0
+    )
+}
+}
+/**
  * Create an application-defined proof using a Grant session's proof-of-possession key.
  * This operation is local and does not contact the homeserver.
  */
@@ -4215,6 +4306,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_configure_client() != 15379) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_pubkycore_checksum_func_configure_client_discovery() != 57993) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_create_custom_grant_proof() != 54066) {

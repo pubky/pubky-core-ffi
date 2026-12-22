@@ -489,6 +489,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_configure_client() != 15379:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_configure_client_discovery() != 57993:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_create_custom_grant_proof() != 54066:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_create_recovery_file() != 13366:
@@ -850,6 +852,12 @@ _UniffiLib.uniffi_pubkycore_fn_func_configure_client.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_configure_client.restype = None
+_UniffiLib.uniffi_pubkycore_fn_func_configure_client_discovery.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_configure_client_discovery.restype = None
 _UniffiLib.uniffi_pubkycore_fn_func_create_custom_grant_proof.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1485,6 +1493,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_cancel_grant_auth_flow.restype = ctype
 _UniffiLib.uniffi_pubkycore_checksum_func_configure_client.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_configure_client.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_configure_client_discovery.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_configure_client_discovery.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_create_custom_grant_proof.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_create_custom_grant_proof.restype = ctypes.c_uint16
@@ -2065,6 +2076,53 @@ class _UniffiConverterTypeCustomGrantProof(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiConverterString.write(value.grant, buf)
         _UniffiConverterString.write(value.proof, buf)
+
+
+class DiscoveryConfig:
+    """
+    Mainnet PKARR discovery. None uses the SDK relay defaults, an empty list disables relays.
+    """
+
+    use_dht: "bool"
+    relays: "typing.Optional[typing.List[str]]"
+    relay_timeout_ms: "typing.Optional[int]"
+    def __init__(self, use_dht: "bool", relays: "typing.Optional[typing.List[str]]", relay_timeout_ms: "typing.Optional[int]"):
+        self.use_dht = use_dht
+        self.relays = relays
+        self.relay_timeout_ms = relay_timeout_ms
+
+    def __str__(self):
+        return "DiscoveryConfig(use_dht={}, relays={}, relay_timeout_ms={})".format(self.use_dht, self.relays, self.relay_timeout_ms)
+
+    def __eq__(self, other):
+        if self.use_dht != other.use_dht:
+            return False
+        if self.relays != other.relays:
+            return False
+        if self.relay_timeout_ms != other.relay_timeout_ms:
+            return False
+        return True
+
+class _UniffiConverterTypeDiscoveryConfig(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DiscoveryConfig(
+            use_dht=_UniffiConverterBool.read(buf),
+            relays=_UniffiConverterOptionalSequenceString.read(buf),
+            relay_timeout_ms=_UniffiConverterOptionalUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiConverterBool.check_lower(value.use_dht)
+        _UniffiConverterOptionalSequenceString.check_lower(value.relays)
+        _UniffiConverterOptionalUInt64.check_lower(value.relay_timeout_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiConverterBool.write(value.use_dht, buf)
+        _UniffiConverterOptionalSequenceString.write(value.relays, buf)
+        _UniffiConverterOptionalUInt64.write(value.relay_timeout_ms, buf)
 
 
 class EventStreamConfig:
@@ -4251,6 +4309,20 @@ def configure_client(config: "PubkyClientConfig") -> None:
         _UniffiConverterTypePubkyClientConfig.lower(config))
 
 
+def configure_client_discovery(config: "PubkyClientConfig",discovery: "DiscoveryConfig") -> None:
+    """
+    Replace the client and set mainnet discovery explicitly. Testnet uses its local routes.
+    """
+
+    _UniffiConverterTypePubkyClientConfig.check_lower(config)
+    
+    _UniffiConverterTypeDiscoveryConfig.check_lower(discovery)
+    
+    _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_configure_client_discovery,
+        _UniffiConverterTypePubkyClientConfig.lower(config),
+        _UniffiConverterTypeDiscoveryConfig.lower(discovery))
+
+
 def create_custom_grant_proof(session_secret: "str",data_json: "str") -> "CustomGrantProof":
     """
     Create an application-defined proof using a Grant session's proof-of-possession key.
@@ -4870,6 +4942,7 @@ __all__ = [
     "AccountQuota",
     "Capability",
     "CustomGrantProof",
+    "DiscoveryConfig",
     "EventStreamConfig",
     "EventStreamUser",
     "GrantAuthFlowConfig",
@@ -4889,6 +4962,7 @@ __all__ = [
     "await_grant_auth_flow",
     "cancel_grant_auth_flow",
     "configure_client",
+    "configure_client_discovery",
     "create_custom_grant_proof",
     "create_recovery_file",
     "decrypt_recovery_file",
