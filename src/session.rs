@@ -140,14 +140,59 @@ impl<T: Clone + Send + Sync + 'static> Sessions<T> {
         self.recent.push_front((key, slot.clone()));
         self.recent.truncate(LEGACY_CAPACITY);
     }
+    /// Register `value` as the session for `key`, replacing any session
+    /// already registered, also in the legacy cache. Handles issued for the
+    /// replaced session keep it.
+    fn supply(&mut self, key: Key, value: T) -> Arc<Slot<T>> {
+        let slot = Arc::new(Slot::ready(value));
+        self.live.insert(key, Arc::downgrade(&slot));
+        for (k, cached) in self.recent.iter_mut() {
+            if *k == key {
+                *cached = slot.clone();
+            }
+        }
+        slot
+    }
 }
 impl<T> Sessions<T> {
     pub(crate) fn forget(&mut self, key: Key) {
         self.live.remove(&key);
         self.recent.retain(|(k, _)| *k != key);
     }
+    /// [`Sessions::forget`], but only while `slot` is still the registered
+    /// session for `key`, so a newer session for the grant is kept.
+    fn forget_slot(&mut self, key: Key, slot: &Arc<Slot<T>>) {
+        if self
+            .live
+            .get(&key)
+            .is_some_and(|s| std::ptr::eq(s.as_ptr(), Arc::as_ptr(slot)))
+        {
+            self.live.remove(&key);
+        }
+        self.recent
+            .retain(|(k, cached)| *k != key || !Arc::ptr_eq(cached, slot));
+    }
 }
 pub(crate) type Registry = Arc<Mutex<Sessions<PubkySession>>>;
+
+/// Where a handle's grant session is registered.
+struct Entry<T> {
+    key: Key,
+    registry: Weak<Mutex<Sessions<T>>>,
+}
+impl<T> Entry<T> {
+    /// Stop handing out `slot` once the homeserver has refused its grant, as
+    /// the secret-based calls do. A newer session for the grant is kept.
+    fn evict_if_refused<R>(&self, slot: &Arc<Slot<T>>, result: &Result<R, PubkyCoreError>) {
+        if let Err(PubkyCoreError::CredentialRefresh { status }) = result {
+            if rejects_grant(*status) {
+                if let Some(registry) = self.registry.upgrade() {
+                    registry.lock().unwrap().forget_slot(self.key, slot);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) fn key(secret: &str) -> Key {
     Sha256::digest(secret.as_bytes()).into()
@@ -242,8 +287,20 @@ pub(crate) fn forget_if_sdk_rejected(secret: &str, error: &pubky::Error) {
 #[derive(uniffi::Object)]
 pub struct NativeSession {
     slot: Arc<Slot<PubkySession>>,
+    // `None` for cookie sessions, which are never shared.
+    entry: Option<Entry<PubkySession>>,
 }
 impl NativeSession {
+    /// Pass `result` through, evicting this handle's grant if it was refused.
+    pub(crate) fn checked<R>(
+        &self,
+        result: Result<R, PubkyCoreError>,
+    ) -> Result<R, PubkyCoreError> {
+        if let Some(entry) = &self.entry {
+            entry.evict_if_refused(&self.slot, &result);
+        }
+        result
+    }
     /// Borrow the live SDK session from Rust code linked into the same library.
     pub fn sdk_session(&self) -> &PubkySession {
         self.slot.get().unwrap()
@@ -270,16 +327,30 @@ impl NativeSession {
         let secret = crate::export_grant_session_secret(&session)
             .await
             .map_err(|details| PubkyCoreError::State { details })?;
-        let slot = registry.lock().unwrap().slot(key(&secret));
-        slot.fill(session);
-        Ok(Arc::new(Self { slot }))
+        let key = key(&secret);
+        let slot = registry.lock().unwrap().supply(key, session);
+        Ok(Arc::new(Self {
+            slot,
+            entry: Some(Entry {
+                key,
+                registry: Arc::downgrade(registry),
+            }),
+        }))
     }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn open_session(session_secret: String) -> Result<Arc<NativeSession>, PubkyCoreError> {
+    let scope = NETWORK_CLIENT.scope();
+    let entry = session_secret
+        .starts_with(crate::grant_features::GRANT_SECRET_PREFIX)
+        .then(|| Entry {
+            key: key(&session_secret),
+            registry: Arc::downgrade(&scope.1),
+        });
     Ok(Arc::new(NativeSession {
-        slot: import(NETWORK_CLIENT.scope(), &session_secret, false).await?,
+        slot: import(scope, &session_secret, false).await?,
+        entry,
     }))
 }
 
@@ -300,27 +371,42 @@ impl NativeSession {
     }
     pub async fn put_bytes(&self, path: String, content: Vec<u8>) -> Result<(), PubkyCoreError> {
         let s = self.sdk_session();
-        s.storage().put(session_path(s, &path)?, content).await?;
-        Ok(())
+        self.checked(
+            async {
+                s.storage().put(session_path(s, &path)?, content).await?;
+                Ok(())
+            }
+            .await,
+        )
     }
     pub async fn delete(&self, path: String) -> Result<(), PubkyCoreError> {
         let s = self.sdk_session();
-        s.storage().delete(session_path(s, &path)?).await?;
-        Ok(())
+        self.checked(
+            async {
+                s.storage().delete(session_path(s, &path)?).await?;
+                Ok(())
+            }
+            .await,
+        )
     }
     pub async fn exists(&self, path: String) -> Result<bool, PubkyCoreError> {
         let s = self.sdk_session();
-        Ok(s.storage().exists(session_path(s, &path)?).await?)
+        self.checked(async { Ok(s.storage().exists(session_path(s, &path)?).await?) }.await)
     }
     pub async fn stats(
         &self,
         path: String,
     ) -> Result<Option<crate::StorageResourceStats>, PubkyCoreError> {
         let s = self.sdk_session();
-        Ok(s.storage()
-            .stats(session_path(s, &path)?)
-            .await?
-            .map(crate::storage::resource_stats))
+        self.checked(
+            async {
+                Ok(s.storage()
+                    .stats(session_path(s, &path)?)
+                    .await?
+                    .map(crate::storage::resource_stats))
+            }
+            .await,
+        )
     }
     pub async fn list(
         &self,
@@ -328,13 +414,18 @@ impl NativeSession {
         options: crate::StorageListOptions,
     ) -> Result<crate::StorageListPage, PubkyCoreError> {
         let s = self.sdk_session();
-        let storage = s.storage();
-        let builder = storage.list(session_path(s, &path)?)?;
-        Ok(crate::storage::list_page(
-            crate::storage::apply_list_options(builder, options)
-                .send()
-                .await?,
-        ))
+        self.checked(
+            async {
+                let storage = s.storage();
+                let builder = storage.list(session_path(s, &path)?)?;
+                Ok(crate::storage::list_page(
+                    crate::storage::apply_list_options(builder, options)
+                        .send()
+                        .await?,
+                ))
+            }
+            .await,
+        )
     }
 }
 
@@ -421,6 +512,72 @@ mod tests {
         cache.retain(id, &held);
         assert!(!Arc::ptr_eq(&fresh, &held));
         assert!(!cache.recent.iter().any(|(k, _)| *k == id));
+    }
+
+    /// A supplied session replaces one a legacy call already cached, for
+    /// later secret-based calls too. Handles issued earlier keep theirs.
+    #[tokio::test]
+    async fn a_supplied_session_replaces_the_cached_one() {
+        let registry = Arc::new(Mutex::new(Sessions::<usize>::default()));
+        let id = key("supplied");
+        let cached = restore_shared(&registry, id, || async { Ok(1) })
+            .await
+            .unwrap();
+        registry.lock().unwrap().retain(id, &cached);
+
+        let supplied = registry.lock().unwrap().supply(id, 2);
+        assert_eq!(supplied.get(), Some(&2));
+        assert_eq!(cached.get(), Some(&1));
+        let next = restore_shared(&registry, id, || async { Err(validation("restored")) })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&next, &supplied));
+
+        // The legacy cache now holds the supplied session, even without a handle.
+        drop((supplied, next));
+        let legacy = restore_shared(&registry, id, || async { Err(validation("restored")) })
+            .await
+            .unwrap();
+        assert_eq!(legacy.get(), Some(&2));
+        assert_eq!(registry.lock().unwrap().recent.len(), 1);
+    }
+
+    /// A refusal seen through a handle evicts that handle's session, so the
+    /// next import restores again, but never a newer session for the grant.
+    #[tokio::test]
+    async fn a_refused_handle_evicts_only_its_own_session() {
+        let registry: Registry = Default::default();
+        let id = key("refused");
+        let old = registry.lock().unwrap().slot(id);
+        registry.lock().unwrap().retain(id, &old);
+        let handle = NativeSession {
+            slot: old.clone(),
+            entry: Some(Entry {
+                key: id,
+                registry: Arc::downgrade(&registry),
+            }),
+        };
+        let refused = |status| {
+            Err::<(), _>(PubkyCoreError::CredentialRefresh {
+                status: Some(status),
+            })
+        };
+
+        // Other failures keep the session.
+        assert!(handle.checked(refused(500)).is_err());
+        assert!(handle.checked(Err::<(), _>(validation("path"))).is_err());
+        assert!(Arc::ptr_eq(&registry.lock().unwrap().slot(id), &old));
+
+        assert!(handle.checked(refused(401)).is_err());
+        assert!(registry.lock().unwrap().recent.is_empty());
+        let newer = registry.lock().unwrap().slot(id);
+        assert!(!Arc::ptr_eq(&newer, &old));
+
+        // A late refusal through the old handle keeps the newer session.
+        registry.lock().unwrap().retain(id, &newer);
+        assert!(handle.checked(refused(403)).is_err());
+        assert!(Arc::ptr_eq(&registry.lock().unwrap().slot(id), &newer));
+        assert_eq!(registry.lock().unwrap().recent.len(), 1);
     }
 
     #[test]

@@ -93,12 +93,17 @@ pub async fn public_download_file(
 impl NativeSession {
     pub async fn get_bytes(&self, path: String, max_bytes: u64) -> Result<Vec<u8>, PubkyCoreError> {
         let s = self.sdk_session();
-        read(
-            s.storage().get(session_path(s, &path)?).await?,
-            max_bytes,
-            None,
+        self.checked(
+            async {
+                read(
+                    s.storage().get(session_path(s, &path)?).await?,
+                    max_bytes,
+                    None,
+                )
+                .await
+            }
+            .await,
         )
-        .await
     }
     pub async fn download_file(
         &self,
@@ -107,27 +112,37 @@ impl NativeSession {
         max_bytes: u64,
     ) -> Result<(), PubkyCoreError> {
         let s = self.sdk_session();
-        read(
-            s.storage().get(session_path(s, &path)?).await?,
-            max_bytes,
-            Some(Path::new(&destination)),
+        self.checked(
+            async {
+                read(
+                    s.storage().get(session_path(s, &path)?).await?,
+                    max_bytes,
+                    Some(Path::new(&destination)),
+                )
+                .await?;
+                Ok(())
+            }
+            .await,
         )
-        .await?;
-        Ok(())
     }
     /// Stream once. A transport failure may leave the remote outcome unknown.
     pub async fn upload_file(&self, path: String, source: String) -> Result<(), PubkyCoreError> {
         let s = self.sdk_session();
-        let path = session_path(s, &path)?;
-        let file = tokio::fs::File::open(source).await.map_err(file_error)?;
-        if !file.metadata().await.map_err(file_error)?.is_file() {
-            return Err(PubkyCoreError::Validation {
-                details: "Expected a regular file".into(),
-            });
-        }
-        let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(file, 64 * 1024));
-        s.storage().put(path, body).await?;
-        Ok(())
+        self.checked(
+            async {
+                let path = session_path(s, &path)?;
+                let file = tokio::fs::File::open(source).await.map_err(file_error)?;
+                if !file.metadata().await.map_err(file_error)?.is_file() {
+                    return Err(PubkyCoreError::Validation {
+                        details: "Expected a regular file".into(),
+                    });
+                }
+                let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(file, 64 * 1024));
+                s.storage().put(path, body).await?;
+                Ok(())
+            }
+            .await,
+        )
     }
 }
 
