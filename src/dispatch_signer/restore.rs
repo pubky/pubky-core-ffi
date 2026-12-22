@@ -1,5 +1,6 @@
-//! Making this install the identity's signer, for [`dispatch_restore`] (Dispatch account binding 3
-//! and spec 12.8, signer host guide 2.1 and 2.13).
+//! Making this install the identity's signer, for [`dispatch_restore`] and
+//! [`dispatch_take_over_signing`] (Dispatch account binding 3 and spec 12.8, signer host guide 2.1
+//! and 2.13).
 
 use pubky::{GrantInfo, GrantManager};
 use pubky_dispatch_core::records::app_record_path;
@@ -8,6 +9,15 @@ use pubky_dispatch_signer::{
 };
 
 use super::*;
+
+/// Which install's place this one may take, besides its own.
+#[derive(Clone, Debug)]
+pub(super) enum Replaces {
+    /// The one with this ID: this install, before its records got lost.
+    Remembered(Option<String>),
+    /// Any, because the user asked for it.
+    Any,
+}
 
 /// Who signs for the identity after [`restore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,12 +29,12 @@ pub(super) enum Signs {
     This,
 }
 
-/// The whole of [`dispatch_restore`], with its sign-in to the Homeserver.
+/// The whole of both calls, with their sign-in to the Homeserver.
 pub(super) async fn restore_signer(
     secret_key: String,
     store_dir: String,
     store_key: String,
-    remembered: Option<String>,
+    replaces: Replaces,
 ) -> Result<String, PubkyCoreError> {
     let keypair = keypair(&secret_key)?;
     let store = open_store(&store_dir, &store_key)?;
@@ -38,7 +48,7 @@ pub(super) async fn restore_signer(
         let grants = grants.list().await.map_err(sdk_error);
         let grants = grants.map_err(pending_error)?;
         let env = signer_env(&store, &home)?;
-        let signs = restore(&mut signer, &env, &keypair, remembered.as_deref()).await?;
+        let signs = restore(&mut signer, &env, &keypair, &replaces).await?;
         let (state, reconnect) = match (signs, &signer) {
             (Signs::This, Some(signer)) => (
                 "signing",
@@ -59,14 +69,13 @@ pub(super) async fn restore_signer(
     }
 }
 
-/// Make the signer in `here`, or a new one put there, the identity's signer in place of the
-/// install `remembered` names, or of itself. `here` stays empty as long as this store holds no
-/// records.
+/// Make the signer in `here`, or a new one put there, the identity's signer in place of the one
+/// `replaces` allows, or of itself. `here` stays empty as long as this store holds no records.
 pub(super) async fn restore(
     here: &mut Option<Signer>,
     env: &SignerEnv,
     keypair: &Keypair,
-    remembered: Option<&str>,
+    replaces: &Replaces,
 ) -> Result<Signs, PubkyCoreError> {
     *here = match Signer::open(env.clone(), keyring(keypair)?).await {
         Ok(signer) => Some(signer),
@@ -85,12 +94,23 @@ pub(super) async fn restore(
             SignerStatus::ManagedBy { .. }
             | SignerStatus::FirstAccountPresent
             | SignerStatus::RecordsBehind { .. } => {}
-            _ => return Err(stopped(signer, resumed.err())),
+            _ => {
+                if matches!(replaces, Replaces::Any) && first_enrollment_changed(signer) {
+                    return take_over_first_enrollment(signer)
+                        .await
+                        .map(|()| Signs::This);
+                }
+                return Err(stopped(signer, resumed.err()));
+            }
         }
     }
     let own = here.as_ref().map(Signer::install_id);
     let may_replace = |survey: &KeyRecoverySurvey| {
-        own == Some(survey.signer) || remembered.is_some_and(|id| id == hex::encode(survey.signer))
+        let named = match replaces {
+            Replaces::Remembered(id) => *id == Some(hex::encode(survey.signer)),
+            Replaces::Any => true,
+        };
+        named || own == Some(survey.signer)
     };
     match survey(here, env, keypair).await? {
         Ok(survey) if signing && own == Some(survey.signer) => return Ok(Signs::This),
@@ -124,6 +144,35 @@ pub(super) async fn restore(
         let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
         match carry_out(here, env, keypair, confirmed.into()).await? {
             Ok(()) => return Ok(Signs::This),
+            Err(error) if !changed && survey_changed(&error) => changed = true,
+            Err(error) => return Err(restore_error(error)),
+        }
+    }
+}
+
+/// This install's own first enrollment met an account that another one had set up meanwhile.
+fn first_enrollment_changed(signer: &Signer) -> bool {
+    let reason = FirstEnrollmentStop::Changed;
+    signer.status() == SignerStatus::FirstEnrollmentHeld
+        && signer
+            .alerts()
+            .contains(&Alert::FirstEnrollmentHeld { reason })
+}
+
+/// The signer drops such a first enrollment only together with the restore of that account.
+async fn take_over_first_enrollment(signer: &mut Signer) -> Result<(), PubkyCoreError> {
+    let origin = signer.first_enrollment_origin().map_err(signer_error)?;
+    let origin = origin.map(str::to_owned).ok_or_else(no_dispatch)?;
+    let mut changed = false;
+    loop {
+        let shown = signer.survey_first_enrollment_restore(&origin).await;
+        let shown = shown.map_err(restore_error)?;
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        match signer
+            .restore_first_enrollment(&shown, &[], confirmed)
+            .await
+        {
+            Ok(()) => return Ok(()),
             Err(error) if !changed && survey_changed(&error) => changed = true,
             Err(error) => return Err(restore_error(error)),
         }

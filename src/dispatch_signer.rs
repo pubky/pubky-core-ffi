@@ -15,7 +15,9 @@
 //! It never issues another grant if the relay may have received the first one.
 //! [`dispatch_app_enrolled`] and [`dispatch_revoke_app`] find and revoke the enrollment an
 //! approval gave an app, when the user revokes its access.
-//! [`dispatch_restore`] sets the signer up again after its records were lost.
+//! [`dispatch_restore`] sets the signer up again after its records were lost, and
+//! [`dispatch_take_over_signing`] has this device sign for an identity that another app or device
+//! signs for, when the user asks for it.
 //!
 //! A refused request's error details start with `dispatch-refused/<code>: `, and an approval
 //! kept for [`dispatch_resume`] after a failure that may clear up starts with
@@ -71,6 +73,7 @@ use crate::{
 };
 
 mod restore;
+use restore::{restore_signer, Replaces};
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
@@ -124,19 +127,21 @@ pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
 pub const REFUSED_FIRST_ENROLLMENT_EXPIRED: &str = "first-enrollment-expired";
 /// The identity's account at the Dispatch isn't as it was when this device signed its first
 /// enrollment. Another install may have set the identity up, or the Dispatch's accounts were
-/// replaced. Approving again is refused the same way each time.
+/// replaced. Approving again is refused the same way each time, until this device takes over
+/// ([`dispatch_take_over_signing`]).
 pub const REFUSED_FIRST_ENROLLMENT_CHANGED: &str = "first-enrollment-changed";
 /// The identity already has an account at its Dispatch that this device's signer doesn't hold
-/// (a reinstall, a new phone or a second device): this device can't approve for it yet. After a
-/// reinstall, [`dispatch_restore`] is the way on.
+/// (a reinstall, a new phone or a second device): this device can't approve for it before
+/// [`dispatch_restore`] after a reinstall, or else [`dispatch_take_over_signing`].
 pub const REFUSED_FIRST_ACCOUNT_PRESENT: &str = "first-account-present";
-/// Another app or device is the identity's signer now, so this device signs nothing for it.
+/// Another app or device is the identity's signer now, so this device signs nothing for it until
+/// the user has it take over ([`dispatch_take_over_signing`]).
 pub const REFUSED_OTHER_SIGNER: &str = "other-signer";
 /// Another connected app holds the shop label the request asks for. The details are its client ID,
 /// empty when this device doesn't know it: the user disconnects that app first.
 pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
-/// [`dispatch_restore`] can't go on by itself: the signer's records are damaged or wait for a
-/// decision of their own, or the Dispatch needs a newer signer.
+/// [`dispatch_restore`] or [`dispatch_take_over_signing`] can't go on by itself: the signer's
+/// records are damaged or wait for a decision of their own, or the Dispatch needs a newer signer.
 pub const REFUSED_RESTORE: &str = "restore";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
@@ -488,9 +493,25 @@ pub fn dispatch_restore(
     store_key: String,
     remembered: Option<String>,
 ) -> Result<String, PubkyCoreError> {
-    run(restore::restore_signer(
-        secret_key, store_dir, store_key, remembered,
-    ))
+    let replaces = Replaces::Remembered(remembered);
+    run(restore_signer(secret_key, store_dir, store_key, replaces))
+}
+
+/// Take the identity of `secret_key` over from the app or device that signs for it now. That one
+/// stops signing, and the apps the user connected stay connected. Call it only as the user's own
+/// action, which confirms it.
+///
+/// Also the way on after `other-signer`, `first-account-present` and `first-enrollment-changed`.
+/// It goes on, answers and is called again like [`dispatch_restore`], except that `state` is never
+/// `other`.
+#[uniffi::export]
+pub fn dispatch_take_over_signing(
+    secret_key: String,
+    store_dir: String,
+    store_key: String,
+) -> Result<String, PubkyCoreError> {
+    let replaces = Replaces::Any;
+    run(restore_signer(secret_key, store_dir, store_key, replaces))
 }
 
 /// The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
@@ -2831,6 +2852,7 @@ mod tests {
     use super::*;
 
     mod restore;
+    mod take_over;
 
     #[test]
     fn claim_channel_matches_the_companion_claims_rule() {

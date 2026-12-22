@@ -4,7 +4,7 @@ use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH, SIGNER_BACKUP
 use pubky_dispatch_signer::KeyRecoveryStop;
 
 use super::*;
-use crate::dispatch_signer::restore::{note_restored, restore, restore_error, Signs};
+use crate::dispatch_signer::restore::{note_restored, restore, restore_error, Replaces, Signs};
 
 type Read = Result<Option<Vec<u8>>, TransportError>;
 /// A fault of the Dispatch at a path, after that many requests.
@@ -56,7 +56,9 @@ fn offline() -> TransportError {
     TransportError::Other("offline".into())
 }
 
-/// An identity that the install `first` enrolled at its Dispatch, with one app connected.
+/// An identity that the install `first` enrolled at its Dispatch, with one app connected. Another
+/// install becomes its signer, because it remembers the ID of `first` or because the user has it
+/// take over.
 pub(super) struct Enrolled {
     pub(super) scripted: Scripted,
     pub(super) keypair: Keypair,
@@ -64,16 +66,17 @@ pub(super) struct Enrolled {
     pub(super) first: Signer,
     app_id: [u8; 16],
     grants: Vec<GrantInfo>,
+    take_over: bool,
 }
 
 impl Enrolled {
-    pub(super) async fn new() -> Self {
+    pub(super) async fn new(take_over: bool) -> Self {
         let keypair = Keypair::random();
         let scripted = Scripted::new(&keypair);
-        Self::on(scripted, keypair).await
+        Self::on(scripted, keypair, take_over).await
     }
 
-    pub(super) async fn on(scripted: Scripted, keypair: Keypair) -> Self {
+    pub(super) async fn on(scripted: Scripted, keypair: Keypair, take_over: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
         let store = open_store(dir.join("first").to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let mut first = scripted.create(&store, &keypair).await;
@@ -104,6 +107,7 @@ impl Enrolled {
             first,
             app_id,
             grants,
+            take_over,
         }
     }
 
@@ -118,8 +122,7 @@ impl Enrolled {
         survey.unwrap().signer
     }
 
-    /// Restore on `store`, which remembers the ID of `first`, with some answers of the Homeserver
-    /// replaced.
+    /// Restore on `store`, with some answers of the Homeserver replaced.
     async fn restore(
         &self,
         store: &Arc<SqliteStore>,
@@ -133,8 +136,11 @@ impl Enrolled {
             write,
         });
         let mut here = None;
-        let first = hex::encode(self.first.install_id());
-        let signs = restore(&mut here, &env, &self.keypair, Some(&first)).await;
+        let replaces = match self.take_over {
+            true => Replaces::Any,
+            false => Replaces::Remembered(Some(hex::encode(self.first.install_id()))),
+        };
+        let signs = restore(&mut here, &env, &self.keypair, &replaces).await;
         (here, signs)
     }
 
@@ -169,15 +175,14 @@ impl Enrolled {
 
 #[tokio::test]
 async fn only_the_remembered_install_is_restored_and_its_app_stays_connected() {
-    let enrolled = Enrolled::new().await;
+    let enrolled = Enrolled::new(false).await;
     let store = enrolled.store("after");
     let env = enrolled.scripted.env(&store);
     let first = enrolled.first.install_id();
     let applied = enrolled.scripted.dispatch.applied().len();
-    let other = "00".repeat(16);
-    for remembered in [None, Some(other.as_str())] {
-        let mut here = None;
-        let signs = restore(&mut here, &env, &enrolled.keypair, remembered).await;
+    for remembered in [None, Some("00".repeat(16))] {
+        let (mut here, replaces) = (None, Replaces::Remembered(remembered));
+        let signs = restore(&mut here, &env, &enrolled.keypair, &replaces).await;
         assert_eq!(signs.unwrap(), Signs::Other);
         assert!(here.is_none());
         assert_eq!(enrolled.scripted.dispatch.applied().len(), applied);
@@ -201,8 +206,8 @@ async fn only_the_remembered_install_is_restored_and_its_app_stays_connected() {
     let store = enrolled.store("first");
     enrolled.first.close().await.unwrap();
     let env = enrolled.scripted.env(&store);
-    let (mut here, first) = (None, hex::encode(first));
-    let signs = restore(&mut here, &env, &enrolled.keypair, Some(&first)).await;
+    let (mut here, replaces) = (None, Replaces::Remembered(Some(hex::encode(first))));
+    let signs = restore(&mut here, &env, &enrolled.keypair, &replaces).await;
     assert_eq!(signs.unwrap(), Signs::Other);
     here.unwrap().close().await.unwrap();
     let _ = std::fs::remove_dir_all(enrolled.dir);
@@ -215,16 +220,22 @@ async fn an_identity_without_a_dispatch_account_has_nothing_to_restore() {
     let keypair = Keypair::random();
     let env = Scripted::new(&keypair).env(&store);
     let mut here = None;
-    let signs = restore(&mut here, &env, &keypair, None).await;
-    assert_eq!(signs.unwrap(), Signs::None);
-    assert!(here.is_none());
+    for replaces in [Replaces::Remembered(None), Replaces::Any] {
+        let signs = restore(&mut here, &env, &keypair, &replaces).await;
+        assert_eq!(signs.unwrap(), Signs::None);
+        assert!(here.is_none());
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn without_a_usable_backup_the_key_alone_restores_and_names_the_apps_to_connect_again() {
+    without_a_usable_backup(false).await;
+}
+
+pub(super) async fn without_a_usable_backup(take_over: bool) {
     for backup in [None, Some(b"damaged".to_vec())] {
-        let enrolled = Enrolled::new().await;
+        let enrolled = Enrolled::new(take_over).await;
         let store = enrolled.store("after");
         let read = move |path: &str| (path == SIGNER_BACKUP_PATH).then(|| Ok(backup.clone()));
         let (signer, signs) = enrolled.restore(&store, read, |_| None).await;
@@ -259,13 +270,17 @@ fn only_a_failure_that_may_clear_up_is_worth_another_try() {
 
 #[tokio::test]
 async fn a_homeserver_that_fails_for_a_moment_costs_no_app_its_connection() {
+    homeserver_fails_for_a_moment(false).await;
+}
+
+pub(super) async fn homeserver_fails_for_a_moment(take_over: bool) {
     // With or without a backup that could be used.
     for (failing, backup) in [
         (SIGNER_BACKUP_PATH, true),
         (IDENTITY_PATH, true),
         (IDENTITY_PATH, false),
     ] {
-        let enrolled = Enrolled::new().await;
+        let enrolled = Enrolled::new(take_over).await;
         let store = enrolled.store("after");
         let read = move |path: &str| match path {
             _ if path == failing => Some(Err(offline())),
@@ -285,9 +300,13 @@ async fn a_homeserver_that_fails_for_a_moment_costs_no_app_its_connection() {
 
 #[tokio::test]
 async fn a_backup_that_keeps_changing_stops_the_restore() {
+    backup_keeps_changing(false).await;
+}
+
+pub(super) async fn backup_keeps_changing(take_over: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-    let enrolled = Enrolled::new().await;
+    let enrolled = Enrolled::new(take_over).await;
     let reads = AtomicUsize::new(0);
     // Never a usable one, and another one at each read.
     let read = move |path: &str| {
@@ -329,6 +348,10 @@ async fn assert_settles(enrolled: Enrolled, store: Arc<SqliteStore>, label: &str
 
 #[tokio::test]
 async fn a_restore_that_lost_the_dispatch_is_finished_or_undone_at_the_next_start() {
+    dispatch_lost(false).await;
+}
+
+pub(super) async fn dispatch_lost(take_over: bool) {
     let unreachable = |path, after| Fault::Unreachable { path, after };
     let answer_lost = |path, after| Fault::LoseAnswerAfter { path, after };
     let faults: [(&str, MakeFault); 2] =
@@ -337,7 +360,7 @@ async fn a_restore_that_lost_the_dispatch_is_finished_or_undone_at_the_next_star
         let mut stopped = 0;
         // At each of its requests in turn.
         for after in 0.. {
-            let enrolled = Enrolled::new().await;
+            let enrolled = Enrolled::new(take_over).await;
             let store = enrolled.store("after");
             let fault = fault(String::new(), after);
             enrolled.scripted.dispatch.fail_next(fault);
@@ -358,12 +381,16 @@ async fn a_restore_that_lost_the_dispatch_is_finished_or_undone_at_the_next_star
 
 #[tokio::test]
 async fn a_restore_that_could_not_publish_is_finished_at_the_next_start() {
+    not_published(false).await;
+}
+
+pub(super) async fn not_published(take_over: bool) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
         for failed in [Failed::Unsent, Failed::AnswerLost] {
             let label = format!("{path} {failed:?}");
-            let enrolled = Enrolled::new().await;
+            let enrolled = Enrolled::new(take_over).await;
             let store = enrolled.store("after");
             let done = Arc::new(AtomicBool::new(false));
             let fails = done.clone();

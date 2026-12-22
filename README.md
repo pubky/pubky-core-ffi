@@ -209,9 +209,9 @@ new enrollment too. A revoked App ID cannot be reused.
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
 `dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app`,
-`dispatch_install_id` and `dispatch_restore` let a signer app approve an app's Pubky
-Dispatch enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
-`src/dispatch_signer.rs` say what each does.
+`dispatch_install_id`, `dispatch_restore` and `dispatch_take_over_signing` let a
+signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth link
+(Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
@@ -237,9 +237,10 @@ Dispatch enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   approval without counting it as delivered, and keeps it past its hour: only
   revoking the app removes it.
 - After `first-enrollment-held`, approving again tries the first enrollment once
-  more. `first-enrollment-expired`, `first-enrollment-changed`,
-  `first-account-present` and `other-signer` don't clear up on this device yet:
-  tell the user instead of offering the approval again.
+  more. `first-enrollment-expired` doesn't clear up on this device yet: tell the
+  user instead of offering the approval again. After `first-enrollment-changed`,
+  `first-account-present` and `other-signer`, this device can only approve once the
+  user has it take over, or once `dispatch_restore` brought its own signer back.
 - `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
   by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
   `identity.json` names that ID, and returns `other` for a pubky that another app or
@@ -248,6 +249,11 @@ Dispatch enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   again. After an error or an interruption, call it again; it finishes what it started.
   `restore` means that it can't go on by itself, because the signer's records are
   damaged or the Dispatch needs a newer signer.
+- `dispatch_take_over_signing` has this device sign for a pubky that another app or
+  device signs for, and is otherwise like `dispatch_restore`. Call it only when the
+  user asks for it: the other one stops, and learns it with `other-signer`. Two
+  installs that take over by themselves would take the pubky from each other again and
+  again.
 - `other-signer` means that another app or device signs for the pubky. After
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.
