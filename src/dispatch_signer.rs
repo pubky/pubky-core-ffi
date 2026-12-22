@@ -822,9 +822,12 @@ async fn resume_open(
     }
     if let Err(error) = resumed {
         if let Some(code) = stopped_for_user(signer, &error) {
-            // Nothing kept can finish while the signer waits for the user.
-            for (hash, _) in pending(store, identity)? {
-                drop_pending(store, identity, &hash)?;
+            // Nothing kept can finish while the signer waits for the user. The records of
+            // grants that went out, or may have, still keep their requests from a second one.
+            for (hash, kept) in pending(store, identity)? {
+                if kept.is_none_or(|kept| kept.grant == GrantDelivery::Unsent) {
+                    drop_pending(store, identity, &hash)?;
+                }
             }
             return Err(refused(code, &format!("signer: {error}")));
         }
@@ -5055,6 +5058,56 @@ mod tests {
             assert!(error.to_string().contains(OTHER), "{error}");
         }
         assert!(revoking(&here, &identity, "shop.example").unwrap());
+        signer.close().await.unwrap();
+        other.close().await.unwrap();
+        drop((here, there));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_takeover_found_on_resume_leaves_the_records_of_grants() {
+        let dir = std::env::temp_dir().join(format!("dispatch-taken-test-{}", unix_now_nanos()));
+        let open =
+            |name: &str| open_store(dir.join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (here, there) = (open("here"), open("there"));
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let scripted = Scripted::new(&keypair);
+        let mut signer = scripted.create(&here, &keypair).await;
+        let (relay, _) = loopback_relay().await;
+        let link = || {
+            let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            (link, hash)
+        };
+        let ((sent, sent_hash), (lost, lost_hash), (unsent, _)) = (link(), link(), link());
+        for link in [&sent, &lost] {
+            confirm_and_approve(&mut signer, &keypair, &here, link)
+                .await
+                .unwrap();
+        }
+        // The relay's reply to one grant got lost, over an hour ago.
+        let mut kept = kept_approval(&here, &identity, &lost_hash)
+            .unwrap()
+            .unwrap();
+        kept.grant = GrantDelivery::Unconfirmed;
+        kept.saved_at -= PENDING_TTL_SECS;
+        save_pending(&here, &identity, &lost_hash, &kept).unwrap();
+        // Another approval is signed, and another install takes over before it is published.
+        scripted.lose_next_version();
+        confirm_and_approve(&mut signer, &keypair, &here, &unsent)
+            .await
+            .unwrap_err();
+        let other = scripted.take_over(&there, &keypair).await;
+
+        let error = resume_open(&mut signer, &keypair, &here, &identity, &mut Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+        let left = pending(&here, &identity).unwrap();
+        let left: std::collections::BTreeSet<_> = left.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(left, [sent_hash, lost_hash].into());
         signer.close().await.unwrap();
         other.close().await.unwrap();
         drop((here, there));
