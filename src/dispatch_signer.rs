@@ -15,6 +15,7 @@
 //! It never issues another grant if the relay may have received the first one.
 //! [`dispatch_app_enrolled`] and [`dispatch_revoke_app`] find and revoke the enrollment an
 //! approval gave an app, when the user revokes its access.
+//! [`dispatch_restore`] sets the signer up again after its records were lost.
 //!
 //! A refused request's error details start with `dispatch-refused/<code>: `, and an approval
 //! kept for [`dispatch_resume`] after a failure that may clear up starts with
@@ -68,6 +69,8 @@ use crate::dispatch_companion::{
 use crate::{
     get_pubky_client, keypair::get_keypair_from_secret_key, PubkyCoreError, TOKIO_RUNTIME,
 };
+
+mod restore;
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
@@ -124,13 +127,17 @@ pub const REFUSED_FIRST_ENROLLMENT_EXPIRED: &str = "first-enrollment-expired";
 /// replaced. Approving again is refused the same way each time.
 pub const REFUSED_FIRST_ENROLLMENT_CHANGED: &str = "first-enrollment-changed";
 /// The identity already has an account at its Dispatch that this device's signer doesn't hold
-/// (a reinstall, a new phone or a second device): this device can't approve for it yet.
+/// (a reinstall, a new phone or a second device): this device can't approve for it yet. After a
+/// reinstall, [`dispatch_restore`] is the way on.
 pub const REFUSED_FIRST_ACCOUNT_PRESENT: &str = "first-account-present";
 /// Another app or device is the identity's signer now, so this device signs nothing for it.
 pub const REFUSED_OTHER_SIGNER: &str = "other-signer";
 /// Another connected app holds the shop label the request asks for. The details are its client ID,
 /// empty when this device doesn't know it: the user disconnects that app first.
 pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
+/// [`dispatch_restore`] can't go on by itself: the signer's records are damaged or wait for a
+/// decision of their own, or the Dispatch needs a newer signer.
+pub const REFUSED_RESTORE: &str = "restore";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
 pub const PENDING_RETRY: &str = "retry";
@@ -456,6 +463,34 @@ pub fn dispatch_resume(
         let outcome = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
         close(signer, home, &store, &identity, outcome).await
     }))
+}
+
+/// Have this install sign for the identity of `secret_key` again after its records got lost, for
+/// example by a reinstall. Call it as part of the user's own action, which confirms it: restoring
+/// the identity in this app, or signing in with it.
+///
+/// It restores only when the newest `identity.json` names `remembered`, the ID that
+/// [`dispatch_install_id`] gave before, or this install. The signer's backup is used. Only when that
+/// is missing, unreadable or still stale at a second try does it go on with the identity key alone.
+///
+/// Returns JSON:
+/// - `state`: `signing`, `other` when another install signs for the identity and nothing was done,
+///   or `none` when the identity has no Dispatch account;
+/// - `reconnect`: the client IDs of the apps that still have a Homeserver grant and no Dispatch
+///   enrollment any more, so the user connects them again.
+///
+/// After an error or an interruption, call it again: it finishes what it started. A version it
+/// signed before that, [`dispatch_resume`] delivers too.
+#[uniffi::export]
+pub fn dispatch_restore(
+    secret_key: String,
+    store_dir: String,
+    store_key: String,
+    remembered: Option<String>,
+) -> Result<String, PubkyCoreError> {
+    run(restore::restore_signer(
+        secret_key, store_dir, store_key, remembered,
+    ))
 }
 
 /// The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
@@ -1626,13 +1661,17 @@ async fn close<T>(
     // approval that refuses it notes the current one.
     let _ = note_listed(store, identity, &signer);
     let closed = signer.close().await.map_err(signer_error);
+    sign_out(home).await;
+    let value = outcome?;
+    closed.map(|()| value)
+}
+
+async fn sign_out(home: Arc<RootHomeserver>) {
     if let Ok(home) = Arc::try_unwrap(home) {
         if let Some(session) = home.session.into_inner() {
             let _ = session.signout().await;
         }
     }
-    let value = outcome?;
-    closed.map(|()| value)
 }
 
 fn stored_origin(signer: &Signer) -> Option<String> {
@@ -2790,6 +2829,8 @@ fn sdk_error(error: SdkError) -> PubkyCoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod restore;
 
     #[test]
     fn claim_channel_matches_the_companion_claims_rule() {

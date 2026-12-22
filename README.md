@@ -208,9 +208,9 @@ new enrollment too. A revoked App ID cannot be reused.
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app` and
-`dispatch_install_id` let a signer app approve an app's Pubky Dispatch enrollment
-carried by a Pubky Auth link (Paykit). Their doc comments in
+`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app`,
+`dispatch_install_id` and `dispatch_restore` let a signer app approve an app's Pubky
+Dispatch enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
 `src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
@@ -223,8 +223,8 @@ carried by a Pubky Auth link (Paykit). Their doc comments in
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
   `first-enrollment-expired`, `first-enrollment-changed`,
-  `first-account-present`, `other-signer` or `label-taken`. Show the user why;
-  no approval is kept.
+  `first-account-present`, `other-signer`, `label-taken` or `restore`. Show the user
+  why; no approval is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -240,6 +240,14 @@ carried by a Pubky Auth link (Paykit). Their doc comments in
   more. `first-enrollment-expired`, `first-enrollment-changed`,
   `first-account-present` and `other-signer` don't clear up on this device yet:
   tell the user instead of offering the approval again.
+- `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
+  by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
+  `identity.json` names that ID, and returns `other` for a pubky that another app or
+  device signs for. The connected apps stay connected, except those whose client IDs
+  are in `reconnect`: the signer's backup couldn't be used, and the user connects them
+  again. After an error or an interruption, call it again; it finishes what it started.
+  `restore` means that it can't go on by itself, because the signer's records are
+  damaged or the Dispatch needs a newer signer.
 - `other-signer` means that another app or device signs for the pubky. After
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.
