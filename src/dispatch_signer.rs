@@ -187,6 +187,10 @@ pub struct DispatchEnrollmentReview {
     /// refuses once another certificate replaced it, an automatic renewal included.
     #[serde(default)]
     pub renews_certificate: Option<String>,
+    /// Whether this request was approved already and its answer sent, so there is nothing to
+    /// confirm: the user goes back to the app.
+    #[serde(default)]
+    pub approval_sent: bool,
 }
 
 /// Check an enrollment request carried by a Pubky Auth URL for the identity `public_key`
@@ -207,8 +211,9 @@ pub fn dispatch_review_request(
             .z32();
         request.check_signer(&identity)?;
         let body = request.app_request.body();
-        let (origin, enrolled, renews, renews_certificate) = if store_key.is_empty() {
-            (None, false, false, None)
+        let (origin, enrolled, renews, renews_certificate, approval_sent) = if store_key.is_empty()
+        {
+            (None, false, false, None, false)
         } else {
             let store = open_store(&store_dir, &store_key)?;
             stop_revoked(&store, &identity, &request)?;
@@ -218,11 +223,17 @@ pub fn dispatch_review_request(
                 || enrolled_apps(&store, &identity, &request.auth.client_id)?
                     .contains(&body.app_id);
             let certificate = certificate.map(hex::encode);
+            let kept = kept_approval(&store, &identity, &request.hash)?;
             (
                 load_origin(&store, &identity)?,
                 is_enrolled(&store, &identity)?,
                 renews,
                 certificate,
+                kept.is_some_and(|kept| {
+                    kept.grant == GrantDelivery::Sent
+                        && kept.stands(unix_now())
+                        && kept.has_relay_of(&request)
+                }),
             )
         };
         let dispatch_origin = origin
@@ -256,6 +267,7 @@ pub fn dispatch_review_request(
             enrolled,
             renews,
             renews_certificate,
+            approval_sent,
         };
         serde_json::to_string(&review).map_err(|error| PubkyCoreError::DecodeJson {
             details: error.to_string(),
@@ -736,11 +748,11 @@ async fn approve_open(
     kept.renews_certificate_shown = earlier.renews_certificate_shown.clone();
     kept.origin_shown = earlier.origin_shown.clone();
     let sent = earlier.grant == GrantDelivery::Sent;
-    // Keep the saved body and grant on the exact link that was approved.
-    if (sent || earlier.sealed_claim.is_some()) && earlier.url != request.url {
+    // Keep the saved body and grant on the relay they were approved for.
+    if (sent || earlier.sealed_claim.is_some()) && !earlier.has_relay_of(request) {
         return Err(refused(
             REFUSED_REQUEST,
-            "this request was answered through another link: ask the app again",
+            "this request was answered through another relay: ask the app again",
         ));
     }
     // Before the signer finishes another app's approval: this app has its grant.
@@ -1920,6 +1932,12 @@ impl Pending {
             renews_certificate_shown: None,
             replaces_sent: false,
         }
+    }
+
+    /// Whether its link reaches the app where `request`, the same request, does: by the same
+    /// relay. The rest that counts is signed in the request. A return address may differ.
+    fn has_relay_of(&self, request: &EnrollmentRequest) -> bool {
+        EnrollmentRequest::parse(&self.url).is_ok_and(|kept| kept.relay == request.relay)
     }
 
     fn has_approval(&self) -> bool {
@@ -3606,6 +3624,7 @@ mod tests {
             enrolled: false,
             renews,
             renews_certificate: None,
+            approval_sent: false,
         })
         .unwrap()
     }
@@ -5616,8 +5635,10 @@ mod tests {
     }
 
     #[test]
-    fn a_request_granted_through_one_link_is_refused_through_another() {
+    fn a_granted_request_is_answered_through_any_link_with_the_same_relay() {
         let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        // The app opens the signer again, with another address to return to.
+        let again = format!("{link}&x-success=bitkit%3A%2F%2Fapproved%3Ftry%3D2");
         let other = link.replace("httprelay.pubky.app", "relay.example.com");
         assert_ne!(other, link);
         let keypair = Keypair::random();
@@ -5641,23 +5662,46 @@ mod tests {
         let mut granted = Pending::confirmed(&link);
         granted.grant = GrantDelivery::Sent;
         granted.origin_shown = Some(origin.into());
-        save_pending(
-            &open_store(&path, &key).unwrap(),
-            &identity,
-            &request.hash,
-            &granted,
-        )
-        .unwrap();
-        let error = dispatch_approve_request(
-            other.clone(),
-            hex::encode(keypair.secret_key()),
-            path.clone(),
-            key.clone(),
-            review_json(&other, &identity, false, origin),
-        )
-        .unwrap_err()
-        .to_string();
+        let save = |kept: &Pending| {
+            let store = open_store(&path, &key).unwrap();
+            save_pending(&store, &identity, &request.hash, kept).unwrap();
+        };
+        save(&granted);
+        let approval_sent = |link: &str| {
+            let review =
+                dispatch_review_request(link.into(), identity.clone(), path.clone(), key.clone());
+            let review: serde_json::Value = serde_json::from_str(&review.unwrap()).unwrap();
+            review["approvalSent"].clone()
+        };
+        let approve = |link: &str| {
+            dispatch_approve_request(
+                link.into(),
+                hex::encode(keypair.secret_key()),
+                path.clone(),
+                key.clone(),
+                review_json(link, &identity, false, origin),
+            )
+        };
+        for link in [&link, &again] {
+            assert_eq!(approval_sent(link), true);
+            approve(link).unwrap();
+        }
+        assert_eq!(approval_sent(&other), false);
+        let error = approve(&other).unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/request: "), "{error}");
+        // Nothing else reads as sent: past its hour the user approves afresh.
+        for (grant, age) in [
+            (GrantDelivery::Sent, PENDING_TTL_SECS),
+            (GrantDelivery::Unconfirmed, 0),
+            (GrantDelivery::Unsent, 0),
+        ] {
+            let mut kept = granted.clone();
+            kept.grant = grant;
+            kept.saved_at -= age;
+            save(&kept);
+            assert_eq!(approval_sent(&link), false);
+        }
+        save(&granted);
         // The first link's approval stays, for the resume that clears its claim.
         let store = open_store(&path, &key).unwrap();
         let kept = kept_approval(&store, &identity, &request.hash)
@@ -5666,6 +5710,48 @@ mod tests {
         assert!(kept.grant == GrantDelivery::Sent && kept.url == link);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_upload_goes_on_through_a_link_with_another_return_address() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = delivery_test_dir();
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, _) = scripted_signer(&store, &keypair).await;
+        signer.resume().await.unwrap();
+        let (relay, posts) = loopback_relay().await;
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        // Signed, its claim saved for the upload, then the app was closed.
+        let request = confirm(&signer, &store, &identity, &link).unwrap();
+        let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+        let review = signer.review(&request.signed, &request.auth).unwrap();
+        kept.consent = Some(review.consent());
+        let approved = signer.approve(review).await.unwrap();
+        let upload = kept
+            .prepare_claim(&store, &identity, &request, &approved.claim, &approved.caps)
+            .unwrap()
+            .unwrap();
+        assert_eq!(posts.load(SeqCst), 0);
+
+        let again = format!("{link}&x-success=bitkit%3A%2F%2Fapproved%3Ftry%3D2");
+        confirm_and_approve(&mut signer, &keypair, &store, &again)
+            .await
+            .unwrap();
+        // The saved claim, in its pieces and their index, then one grant.
+        let pieces = request.piece_channels(&upload).count();
+        assert_eq!(posts.load(SeqCst), pieces + 2);
+        let sent = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+        assert_eq!(sent.grant, GrantDelivery::Sent);
+        let body = URL_SAFE_NO_PAD.encode(upload);
+        assert_eq!(sent.sealed_claim.unwrap().body, body);
+        assert_eq!(signer.apps().unwrap().len(), 1);
+        signer.close().await.unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

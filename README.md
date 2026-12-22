@@ -244,8 +244,10 @@ carried by a Pubky Auth link (Paykit). Their doc comments in
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.
 - Approving the same request again within its hour succeeds without sending
-  anything. The app reads the first answer while the relay has it. After that hour,
-  approving it again signs and sends a new answer.
+  anything. The app reads the first answer while the relay has it. The review says
+  so with `approvalSent`: send the user back to the app without asking again. After
+  that hour, approving it again signs and sends a new answer. The same request in a
+  link with another relay is refused with `request`.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
   the app's Homeserver grants by the exact grant IDs the user chose. A grant sent
   just before the revocation can appear in `list_grants` later, once the app uses
