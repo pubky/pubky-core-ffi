@@ -147,6 +147,15 @@ An app asks through its shared-secret `signin_grant` link and reads the
 approval with Paykit. This library is the signer's side. The link's relay
 must be a retained HTTP(S) inbox ending in `/inbox` or `/inbox/`.
 
+A shop's label (`paykit_request:<label>`) belongs to one connected app. A
+request of another app for the same label is refused with
+`dispatch-refused/label-taken: <client ID of the connected app>`. The user
+revokes that app first, with `dispatch_revoke_app`. It may never have used
+its approval, and the Homeserver doesn't list it then:
+`dispatch_enrolled_apps` does. After a recovery with the identity key alone,
+the signer may not know the labels of the apps connected before, and such a
+request isn't refused.
+
 The signer sends one encrypted approval up to 2,048 bytes. For larger
 approvals it posts the pieces first, then the encrypted index. It saves the
 encrypted body before sending so an interrupted upload can refresh the
@@ -199,9 +208,10 @@ new enrollment too. A revoked App ID cannot be reused.
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled`, `dispatch_revoke_app` and `dispatch_install_id` let a
-signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth
-link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
+`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app` and
+`dispatch_install_id` let a signer app approve an app's Pubky Dispatch enrollment
+carried by a Pubky Auth link (Paykit). Their doc comments in
+`src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
@@ -209,7 +219,8 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
-  `first-account-present` or `other-signer`. Show the user why; nothing is kept.
+  `first-account-present`, `other-signer` or `label-taken`. Show the user why;
+  nothing is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery

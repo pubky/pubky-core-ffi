@@ -45,15 +45,17 @@ use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, TransportError};
 use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::net::{check_url, UrlUse};
-use pubky_dispatch_core::records::{check_caps, is_origin, AppRequest, AuthRequest};
+use pubky_dispatch_core::records::{
+    check_caps, is_origin, AppRequest, AppRequestBody, AuthRequest,
+};
 pub(super) use pubky_dispatch_core::records::{
     APPROVAL_CLAIM_TYPE as CLAIM_TYPE, CLAIM_PARAMETER as CLAIM_PARAM,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AddOutcome, Alert, AppReview, ApprovalConsent, ApprovedRequest, FirstEnrollmentStop,
-    Homeserver, IdentityKeyring, IdentitySecret, Protocols, Refusal, SecretVault, Signer,
-    SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
+    AddOutcome, Alert, AppReview, AppStanding, ApprovalConsent, ApprovedRequest,
+    FirstEnrollmentStop, Homeserver, IdentityKeyring, IdentitySecret, Protocols, Refusal,
+    SecretVault, Signer, SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
 use url::Url;
@@ -120,6 +122,9 @@ pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
 pub const REFUSED_FIRST_ACCOUNT_PRESENT: &str = "first-account-present";
 /// Another app or device is the identity's signer now, so this device signs nothing for it.
 pub const REFUSED_OTHER_SIGNER: &str = "other-signer";
+/// Another connected app holds the shop label the request asks for. The details are its client ID,
+/// empty when this device doesn't know it: the user disconnects that app first.
+pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
 pub const PENDING_RETRY: &str = "retry";
@@ -129,6 +134,8 @@ pub const PENDING_CLOCK: &str = "clock";
 pub const PENDING_UNCONFIRMED: &str = "unconfirmed";
 /// The client ID of the root session the signer writes its Homeserver files with.
 const SIGNER_CLIENT_ID: &str = "pubky.ring.dispatch-signer";
+/// The right to send payment requests under one label, a shop's own.
+const LABELLED_REQUEST: &str = "paykit_request:";
 
 /// A path a protocol adds to the app's grant, with what it is for.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -480,6 +487,34 @@ pub fn dispatch_app_enrolled(
     Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty()
         || !kept_for_app(&store, &identity, &client_id)?.is_empty()
         || revoking(&store, &identity, &client_id)?)
+}
+
+/// The client IDs of the apps that approvals on this device enrolled for the identity
+/// `public_key` (z-base-32). They include an app that never used its approval, which the
+/// Homeserver doesn't list: [`dispatch_revoke_app`] disconnects it too. One whose revocation is
+/// under way isn't listed. Needs no secret key. An empty `store_key` means no store yet.
+#[uniffi::export]
+pub fn dispatch_enrolled_apps(
+    public_key: String,
+    store_dir: String,
+    store_key: String,
+) -> Result<Vec<String>, PubkyCoreError> {
+    if store_key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let identity = pubky::PublicKey::try_from(public_key.as_str())
+        .map_err(|_| validation("not a Pubky public key"))?
+        .z32();
+    let store = open_store(&store_dir, &store_key)?;
+    let mut enrolled = Vec::new();
+    for (client_id, _) in scan_all(&store, &apps_ns(&identity))? {
+        let client_id = String::from_utf8(client_id)
+            .map_err(|_| validation("an enrolled app's client ID isn't text"))?;
+        if !revoking(&store, &identity, &client_id)? {
+            enrolled.push(client_id);
+        }
+    }
+    Ok(enrolled)
 }
 
 /// Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
@@ -1001,6 +1036,11 @@ async fn approve(
     kept: &Pending,
     review: AppReview,
 ) -> Result<ApprovedRequest, PubkyCoreError> {
+    if let Some(holder) = label_holder(signer, store, identity, request.app_request.body())? {
+        drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+        forget_unlisted(signer, store, identity, request)?;
+        return Err(refused(REFUSED_LABEL_TAKEN, &holder));
+    }
     kept.consent_left(unix_time()).map_err(pending_error)?;
     let renews = review.renews;
     match signer.approve(review).await {
@@ -1012,6 +1052,36 @@ async fn approve(
         }
         Err(error) => Err(signer_error(error)),
     }
+}
+
+/// The client ID of another connected app that holds a label `request` asks for. Payers tell
+/// shops apart by the label, so only one app may hold it. An app the user revoked holds nothing,
+/// even while its revocation still waits for the Dispatch.
+fn label_holder(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &AppRequestBody,
+) -> Result<Option<String>, PubkyCoreError> {
+    let apps = signer.apps().map_err(signer_error)?;
+    for app in apps {
+        let holds = app.app_id != request.app_id
+            && app.standing == AppStanding::Listed
+            && app.cert.is_some_and(|cert| {
+                let mut held = cert.body().scopes.iter();
+                held.any(|scope| {
+                    scope.starts_with(LABELLED_REQUEST) && request.scopes.contains(scope)
+                })
+            });
+        if holds && !revoked(store, identity, &app.app_id)? {
+            let known = scan_all(store, &apps_ns(identity))?
+                .into_iter()
+                .find(|(_, app_ids)| app_ids.as_chunks::<16>().0.contains(&app.app_id))
+                .and_then(|(client_id, _)| String::from_utf8(client_id).ok());
+            return Ok(Some(known.unwrap_or_default()));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a refusal from signing won't clear up by retrying: the app asks again (or can't, at
@@ -4548,10 +4618,7 @@ mod tests {
         assert_eq!(posts.load(SeqCst), sent);
         let apps = signer.apps().unwrap();
         assert_eq!(apps.len(), 1);
-        assert_eq!(
-            apps[0].standing,
-            pubky_dispatch_signer::AppStanding::Removed
-        );
+        assert_eq!(apps[0].standing, AppStanding::Removed);
         assert!(kept_approval(&store, &identity, &hash).unwrap().is_none());
         signer.close().await.unwrap();
         drop(store);
@@ -4703,6 +4770,90 @@ mod tests {
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_shop_label_is_free_once_the_app_that_holds_it_is_disconnected() {
+        use pubky_dispatch_core::keys::AppKeys;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        const TAKEN: &str = "dispatch-refused/label-taken: shop.example";
+        let (relay, posts) = loopback_relay().await;
+        let link = |keys: &AppKeys, client: &str, scopes: &[&str]| {
+            let (link, _) = app_link(keys, client, scopes);
+            link.replace("https://httprelay.pubky.app/inbox/", &relay)
+        };
+        // The shop's app used its approval, or never did.
+        for joined in [true, false] {
+            let dir = std::env::temp_dir().join(format!("dispatch-label-{}", unix_now_nanos()));
+            let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+            let store = open_store(&path, &key).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let enrolled =
+                || dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
+            let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+            let [shop, back, other] = [(); 3].map(|()| AppKeys::generate().unwrap());
+            let first = link(&shop, "shop.example", &SHOP);
+            confirm_and_approve(&mut signer, &keypair, &store, &first)
+                .await
+                .unwrap();
+            if joined {
+                join(&dispatch, &shop, &signer);
+                let renewal = link(&shop, "shop.example", &SHOP);
+                confirm_and_approve(&mut signer, &keypair, &store, &renewal)
+                    .await
+                    .unwrap();
+            }
+            // Another shop's label is free.
+            let free = ["paykit_request:n4d8qk2r7xwbz3tc", SHOP[1], SHOP[2]];
+            let free = link(&other, "other.example", &free);
+            confirm_and_approve(&mut signer, &keypair, &store, &free)
+                .await
+                .unwrap();
+            assert_eq!(enrolled(), ["other.example", "shop.example"]);
+
+            // The shop with new keys, or another app under its label.
+            let sent = posts.load(SeqCst);
+            let back = link(&back, "shop.example", &SHOP);
+            let fake = AppKeys::generate().unwrap();
+            for link in [&back, &link(&fake, "fake.example", &SHOP)] {
+                let refused = confirm_and_approve(&mut signer, &keypair, &store, link).await;
+                let error = refused.unwrap_err().to_string();
+                assert!(error.contains(TAKEN), "{error}");
+            }
+            assert_eq!(posts.load(SeqCst), sent);
+            assert_eq!(enrolled(), ["other.example", "shop.example"]);
+            assert_eq!(signer.apps().unwrap().len(), 2);
+
+            // Disconnected, its label is free at once: the same link connects.
+            put_revoking(&store, &identity, "shop.example", true).unwrap();
+            mark_revoked(&store, &identity, &[shop.app_id_bytes()]).unwrap();
+            assert_eq!(enrolled(), ["other.example"]);
+            let request = EnrollmentRequest::parse(&back).unwrap();
+            let body = request.app_request.body();
+            assert_eq!(
+                label_holder(&signer, &store, &identity, body).unwrap(),
+                None
+            );
+            revoke_open(
+                &mut signer,
+                &store,
+                &identity,
+                "shop.example",
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(enrolled(), ["other.example"]);
+            confirm_and_approve(&mut signer, &keypair, &store, &back)
+                .await
+                .unwrap();
+            assert_eq!(enrolled(), ["other.example", "shop.example"]);
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
