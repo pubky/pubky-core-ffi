@@ -70,17 +70,13 @@ rm -rf "bindings/ios/Headers"
 rm -rf "bindings/ios/ios-arm64"
 rm -rf "bindings/ios/ios-arm64-sim"
 
-# Create temporary directories for each architecture
-echo "Creating architecture-specific directories..."
-mkdir -p "bindings/ios/ios-arm64/Headers"
-mkdir -p "bindings/ios/ios-arm64-sim/Headers"
-
-# Copy headers to architecture-specific directories
-echo "Copying headers to architecture directories..."
-cp bindings/ios/pubkycoreFFI.h "bindings/ios/ios-arm64/Headers/"
-cp bindings/ios/module.modulemap "bindings/ios/ios-arm64/Headers/"
-cp bindings/ios/pubkycoreFFI.h "bindings/ios/ios-arm64-sim/Headers/"
-cp bindings/ios/module.modulemap "bindings/ios/ios-arm64-sim/Headers/"
+# Xcode copies static library headers into one include directory. Keep
+# this module map alongside its header under a unique subdirectory.
+for slice in ios-arm64 ios-arm64-sim; do
+    headers="bindings/ios/$slice/Headers/pubkycoreFFI"
+    mkdir -p "$headers"
+    cp bindings/ios/pubkycoreFFI.h bindings/ios/module.modulemap "$headers/"
+done
 
 # Create XCFramework
 echo "Creating XCFramework..."

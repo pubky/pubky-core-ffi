@@ -18,12 +18,18 @@ Some HTTPS connections made by the native library, such as `get_signup_token`,
 verify certificates with Android's own verifier through
 [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier).
 That crate calls `org.rustls.platformverifier.CertificateVerifier` through JNI and
-needs the application `Context` before the first handshake. Without
-`RustlsInit.ensure(context)` the first such handshake panics with
-`Expect rustls-platform-verifier to be initialized`. Without the AAR, or when R8
-removes its classes, it fails with
-`ClassNotFoundException: org.rustls.platformverifier.CertificateVerifier`. Both
-reach callers as transport errors that look like connectivity problems.
+needs the application `Context` before the first handshake.
+
+The two setup mistakes fail differently:
+
+- Without `RustlsInit.ensure(context)`, the first such handshake panics with
+  `Expect rustls-platform-verifier to be initialized`. The call does not return
+  an error result; the generated bindings throw `InternalException` instead. An
+  app that only checks the first element of the returned list crashes.
+- Without the AAR, or when R8 removes its classes, the handshake fails with
+  `ClassNotFoundException: org.rustls.platformverifier.CertificateVerifier`.
+  This reaches callers as a transport error that looks like a connectivity
+  problem.
 
 ## Certificate checks for pkarr relays
 
@@ -115,6 +121,20 @@ and Python libraries keep their certificate checks.
            RustlsInit.ensure(this)
        }
    }
+   ```
+
+   Register the `Application` class in your manifest, or Android never creates it
+   and `ensure` never runs. The library also needs network access:
+
+   ```xml
+   <!-- app/src/main/AndroidManifest.xml -->
+   <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+       <uses-permission android:name="android.permission.INTERNET" />
+
+       <application android:name=".App">
+           <!-- activities and other components -->
+       </application>
+   </manifest>
    ```
 
    `ensure` loads `libpubkycore.so` and keeps only the application context. Later

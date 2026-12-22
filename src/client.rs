@@ -122,6 +122,11 @@ impl TryFrom<PubkyClientConfig> for ClientSettings {
 
     fn try_from(config: PubkyClientConfig) -> Result<Self, Self::Error> {
         let network = match config.testnet_host {
+            Some(host) if host.trim().is_empty() => {
+                return Err(PubkyCoreError::Validation {
+                    details: "testnet_host must not be empty".to_string(),
+                })
+            }
             Some(host) => ClientNetwork::Testnet { host: Some(host) },
             None if config.use_testnet => ClientNetwork::Testnet { host: None },
             None => ClientNetwork::Mainnet,
@@ -175,7 +180,21 @@ impl ClientSettings {
     }
 
     /// The only place the bindings build a `PubkyHttpClient`.
+    ///
+    /// The SDK panics on some inputs, for example a testnet host that makes an
+    /// invalid relay URL. Such a panic is returned as a `Build` error, so the
+    /// caller gets an error result instead of an unwinding panic, and keeps its
+    /// current client.
     pub(crate) fn build(&self) -> Result<PubkyHttpClient, PubkyCoreError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_client()))
+            .unwrap_or_else(|_| {
+                Err(PubkyCoreError::Build {
+                    details: "The Pubky client could not be built from these settings".to_string(),
+                })
+            })
+    }
+
+    fn build_client(&self) -> Result<PubkyHttpClient, PubkyCoreError> {
         #[allow(unused_mut)]
         let mut builder = self.builder();
         if self.network == ClientNetwork::Mainnet {
@@ -198,8 +217,10 @@ impl ClientSettings {
 pub struct NetworkClient {
     /// `None` until the first client is needed. Configuring before then builds
     /// only the requested client, so a relay-only app never starts the default
-    /// DHT node.
+    /// DHT node. Held only to read the client or to swap in a built one.
     state: Mutex<Option<NetworkState>>,
+    /// Held while a client is built, so builds apply in order.
+    rebuild_lock: Mutex<()>,
 }
 
 struct NetworkState {
@@ -238,27 +259,51 @@ impl NetworkClient {
     fn new() -> Self {
         Self {
             state: Mutex::new(None),
+            rebuild_lock: Mutex::new(()),
         }
     }
 
-    fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
-        let mut state = self.state.lock().unwrap();
-        read(state.get_or_insert_with(NetworkState::initial))
+    /// Hold while building a client. Guards no data, so a panic in an earlier
+    /// build leaves nothing to repair.
+    fn lock_rebuild(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.rebuild_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Build a client from settings derived from the current ones. The lock is
-    /// held throughout, so concurrent changes apply in order and none is lost.
-    /// A failed build keeps the current client.
+    fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
+        if let Some(current) = self.state.lock().unwrap().as_ref() {
+            return read(current);
+        }
+        // The first client is built like a rebuild, so a `configure` already
+        // running is waited for and its client is used instead of the default.
+        let _rebuilding = self.lock_rebuild();
+        if self.state.lock().unwrap().is_none() {
+            let initial = NetworkState::initial();
+            self.state.lock().unwrap().get_or_insert(initial);
+        }
+        read(self.state.lock().unwrap().as_ref().unwrap())
+    }
+
+    /// Build a client from settings derived from the current ones, or from the
+    /// defaults before the first client. Rebuilds run one at a time, so
+    /// concurrent changes apply in order and none is lost. Readers keep the
+    /// current client while a rebuild runs and see the new one once it is
+    /// swapped in. A failed build keeps the current client.
     fn rebuild(
         &self,
         update: impl FnOnce(&ClientSettings) -> Result<ClientSettings, PubkyCoreError>,
     ) -> Result<(), PubkyCoreError> {
-        let mut state = self.state.lock().unwrap();
-        let settings = match state.as_ref() {
-            Some(current) => update(&current.settings)?,
-            None => update(&ClientSettings::default())?,
-        };
-        *state = Some(NetworkState::build(settings)?);
+        let _rebuilding = self.lock_rebuild();
+        let current = self
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.settings.clone())
+            .unwrap_or_default();
+        let next = NetworkState::build(update(&current)?)?;
+        *self.state.lock().unwrap() = Some(next);
         Ok(())
     }
 
@@ -533,10 +578,186 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_empty_testnet_host_is_rejected() {
+        let error = ClientSettings::try_from(PubkyClientConfig {
+            testnet_host: Some(" ".to_string()),
+            ..PubkyClientConfig::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, PubkyCoreError::Validation { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// The SDK panics while building a client for an empty testnet host. The
+    /// rebuild returns a `Build` error instead of unwinding, the current client
+    /// stays in use and later configuration still works.
+    #[test]
+    fn a_panicking_build_keeps_the_current_client_usable() {
+        let client = NetworkClient::new();
+        client.configure(configured()).unwrap();
+        let before = client.get_client();
+
+        let error = client
+            .rebuild(|current| {
+                Ok(ClientSettings {
+                    network: ClientNetwork::Testnet {
+                        host: Some(String::new()),
+                    },
+                    ..current.clone()
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(error, PubkyCoreError::Build { .. }), "{error:?}");
+        assert!(!client.state.is_poisoned());
+        assert!(Arc::ptr_eq(&before, &client.get_client()));
+        assert_eq!(
+            client.settings(),
+            expected_settings(ClientNetwork::Testnet {
+                host: Some("10.0.2.2".to_string())
+            })
+        );
+        client.switch_network(false).unwrap();
+        assert_eq!(client.settings().network, ClientNetwork::Mainnet);
+    }
+
+    /// Reading the client does not wait for a rebuild, and a second rebuild
+    /// waits for the first and starts from its settings.
+    #[test]
+    fn reads_do_not_wait_for_a_rebuild() {
+        use std::sync::mpsc;
+
+        let client = Arc::new(NetworkClient::new());
+        let before = client.get_client();
+        let (entered, rebuild_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                client.rebuild(|current| {
+                    entered.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(ClientSettings {
+                        user_agent_extra: Some("first/1".to_string()),
+                        ..current.clone()
+                    })
+                })
+            }
+        });
+        rebuild_entered.recv().unwrap();
+
+        // The first rebuild is blocked. Reads return the current client.
+        let (read, reads_done) = mpsc::channel();
+        let reader = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                read.send((client.get_client(), client.settings())).unwrap();
+            }
+        });
+        let (during, settings) = reads_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reading the client waited for a rebuild");
+        reader.join().unwrap();
+        assert!(Arc::ptr_eq(&before, &during));
+        assert_eq!(settings, ClientSettings::default());
+
+        // A second rebuild waits for the first instead of starting from the
+        // settings the first is replacing.
+        let (second_seen, seen) = mpsc::channel();
+        let second = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                client.rebuild(|current| {
+                    second_seen.send(current.clone()).unwrap();
+                    Ok(ClientSettings {
+                        network: ClientNetwork::Testnet { host: None },
+                        ..current.clone()
+                    })
+                })
+            }
+        });
+        assert!(
+            seen.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second rebuild ran during the first"
+        );
+
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        let started_from = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        second.join().unwrap().unwrap();
+        assert_eq!(started_from.user_agent_extra.as_deref(), Some("first/1"));
+        assert_eq!(
+            client.settings(),
+            ClientSettings {
+                network: ClientNetwork::Testnet { host: None },
+                user_agent_extra: Some("first/1".to_string()),
+                ..ClientSettings::default()
+            }
+        );
+        assert!(!Arc::ptr_eq(&before, &client.get_client()));
+    }
+
+    /// Runs `test` again in a child process whose proxy settings exempt
+    /// loopback, and returns `true` inside that child, which then runs the
+    /// test body. The SDK client reads proxy settings from the environment and
+    /// offers no way to turn them off, and changing this process's environment
+    /// would race with other tests. The parent fails the test if the child
+    /// fails, runs no test, or does not finish within its own deadline.
+    fn in_loopback_child(test: &str) -> bool {
+        const CHILD: &str = "PUBKYCORE_LOOPBACK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let existing = ["NO_PROXY", "no_proxy"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .filter(|value| !value.is_empty());
+        let no_proxy = match existing {
+            Some(value) => format!("{value},127.0.0.1,localhost"),
+            None => "127.0.0.1,localhost".to_string(),
+        };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("NO_PROXY", &no_proxy)
+            .env("no_proxy", &no_proxy)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let timed_out = loop {
+            if child.try_wait().unwrap().is_some() {
+                break false;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                break true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // libtest also exits successfully when --exact matches no test, so
+        // require that exactly this one test ran and passed.
+        assert!(
+            !timed_out && out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "child run failed, timed out ({timed_out}) or did not run exactly one test\n\
+             --- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     /// A rebuilt client sends the configured user agent and enforces the
     /// configured deadline after a network switch, not only after `configure`.
     #[test]
     fn switched_client_applies_configured_http_settings() {
+        if !in_loopback_child("client::tests::switched_client_applies_configured_http_settings") {
+            return;
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -552,6 +773,19 @@ mod tests {
         client.switch_network(true).unwrap();
         client.switch_network(false).unwrap();
         let http = client.get_http_client();
+        // Bounds each request independently of the client deadline under
+        // test, so a missing deadline fails the test instead of hanging it.
+        let send = |address: std::net::SocketAddr| {
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    http.request(reqwest::Method::GET, &format!("http://{address}/"))
+                        .send(),
+                )
+                .await
+                .expect("the request outlived the test's own deadline")
+            })
+        };
 
         // Answers once and reports the request head it received.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -570,13 +804,7 @@ mod tests {
                 .unwrap();
             String::from_utf8(head).unwrap().to_ascii_lowercase()
         });
-        let response = runtime
-            .block_on(async {
-                http.request(reqwest::Method::GET, &format!("http://{address}/"))
-                    .send()
-                    .await
-            })
-            .unwrap();
+        let response = send(address).unwrap();
         assert!(response.status().is_success());
         let head = server.join().unwrap();
         assert!(
@@ -590,16 +818,15 @@ mod tests {
         let address = silent.local_addr().unwrap();
         let hold = std::thread::spawn(move || silent.accept().map(|(stream, _)| stream));
         let started = Instant::now();
-        let error = runtime
-            .block_on(async {
-                http.request(reqwest::Method::GET, &format!("http://{address}/"))
-                    .send()
-                    .await
-            })
-            .expect_err("a silent server must time out");
+        let error = send(address).expect_err("a silent server must time out");
         assert!(error.is_timeout(), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
-        drop(hold.join());
+        // The listener thread ends once it accepts, so this also shows that the
+        // timeout came from the silent server rather than a proxy.
+        assert!(
+            hold.is_finished(),
+            "the request never reached the silent server"
+        );
     }
 }
 

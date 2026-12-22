@@ -11,12 +11,19 @@ pip install .
 ## Usage
 
 ```python
-from pubkycore import *
+import json
 
-# Generate a new keypair
-result = generate_secret_key()
-if result[0] == "success":
-    print(f"Generated key: {result[1]}")
+from pubkycore.pubkycore import generate_secret_key
+
+# generate_secret_key returns [error, payload]. error is "false" on success
+# and "true" on failure.
+error, payload = generate_secret_key()
+if error == "false":
+    keypair = json.loads(payload)
+    # The payload holds the secret key. Store it securely; never print or log it.
+    secret_key = keypair["secret_key"]
+    print("Generated a new keypair")
 else:
-    print(f"Error: {result[1]}")
+    # Handle the failure without printing the payload.
+    print("Key generation failed")
 ```
