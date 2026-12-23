@@ -2,6 +2,9 @@
 
 set -e  # Exit immediately if a command exits with a non-zero status.
 
+# Keep the paths of the machine that builds out of the libraries.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build"
+
 echo "Starting Python build process..."
 
 # Define output directories
@@ -37,7 +40,9 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
     # Avoid unloadable Mach-O dylibs from rustc's stripping step.
     # https://github.com/rust-lang/rust/issues/157750
     # The linker leaves debug information out instead: it names folders of this machine.
-    cargo rustc --release --lib -- -C strip=none -C link-arg=-Wl,-S
+    # So would the library's own name, which is the path it is built at unless given.
+    cargo rustc --release --lib -- -C strip=none -C link-arg=-Wl,-S \
+        -C link-arg=-Wl,-install_name,@rpath/libpubkycore.dylib
 else
     cargo build --release
 fi
