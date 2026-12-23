@@ -2221,7 +2221,11 @@ fn finish_unsigned_revocation(
         None => return Ok(()),
     };
     let mut batch = WriteBatch::new();
-    for (hash, app_id, _) in kept_for_app(store, identity, client_id, &[])? {
+    // Also those of the same app under another client ID: its App ID is never approved again.
+    let own = kept_for_app(store, identity, client_id, &[])?;
+    let mut app_ids: Vec<[u8; 16]> = own.iter().map(|(_, app_id, _)| *app_id).collect();
+    app_ids.extend_from_slice(forget.unwrap_or_default());
+    for (hash, app_id, _) in kept_for_app(store, identity, client_id, &app_ids)? {
         batch
             .delete(&pending_ns(identity), hash.to_vec())
             .and_then(|batch| batch.put(&revoked_ns(identity), app_id.to_vec(), vec![1]))
@@ -6483,6 +6487,34 @@ mod tests {
         });
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_revocation_without_a_signer_drops_its_app_under_every_client_id() {
+        // Whether the install has a signer that signed nothing for the app, or none.
+        for signer in [false, true] {
+            let dir = std::env::temp_dir().join(format!("dispatch-every-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+            for client in ["one.example", "two.example"] {
+                let (link, hash) = app_link(&keys, client, &SHOP);
+                save_pending(&store, "me", &hash, &Pending::confirmed(&link)).unwrap();
+            }
+            let Revocation::Kept(apps) =
+                keep_revocation(&store, "me", "one.example", None).unwrap()
+            else {
+                panic!("nothing to revoke")
+            };
+            let forget = (!signer).then_some(&apps[..]);
+            finish_unsigned_revocation(&store, "me", "one.example", forget).unwrap();
+            assert!(
+                pending(&store, "me").unwrap().is_empty(),
+                "signer: {signer}"
+            );
+            assert!(revoking_apps(&store, "me").unwrap().is_empty());
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
