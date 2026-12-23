@@ -5,11 +5,13 @@ mod auth_flow;
 mod binding_error;
 mod client;
 mod dispatch_companion;
+mod dispatch_relay;
 mod dispatch_signer;
 mod events;
 mod grant_features;
 mod keypair;
 mod locks;
+mod relay_tls;
 #[cfg(target_os = "android")]
 mod rustls_init;
 mod storage;

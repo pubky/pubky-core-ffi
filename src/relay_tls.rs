@@ -1,4 +1,5 @@
-//! Android-only TLS policy for pkarr relay requests.
+//! TLS policy for relay requests: on Android those of pkarr, and on every platform those to the
+//! relay a sign-in link names (`dispatch_relay`).
 //!
 //! pkarr sends its relay requests (resolving and publishing signed packets over
 //! HTTPS to `pkarr.pubky.app`, `pkarr.pubky.org` or configured relays) through
@@ -23,7 +24,7 @@
 //! tradeoff: a revoked but unexpired relay certificate would still be accepted,
 //! and roots added to or removed from the device store are not honoured for
 //! relays. Every other client (the homeserver and ICANN clients, the client
-//! `get_signup_token` builds, and all other platforms) keeps its TLS setup.
+//! `get_signup_token` builds, and pkarr's on all other platforms) keeps its TLS setup.
 
 use std::sync::Arc;
 
@@ -54,8 +55,15 @@ fn relay_http_client_builder(roots: rustls::RootCertStore) -> reqwest::ClientBui
 }
 
 /// The client pkarr uses for relay requests on Android.
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn relay_http_client() -> reqwest::Result<reqwest::Client> {
-    relay_http_client_builder(bundled_roots()).build()
+    inbox_client_builder().build()
+}
+
+/// For the client of the relay a sign-in link names, on every platform: the policy the SDK's own
+/// client has there.
+pub(crate) fn inbox_client_builder() -> reqwest::ClientBuilder {
+    relay_http_client_builder(bundled_roots())
 }
 
 #[cfg(test)]

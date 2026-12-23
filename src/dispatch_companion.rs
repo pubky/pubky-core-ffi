@@ -6,8 +6,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{stream, StreamExt};
-use pubky::{HttpRelayInboxChannel, PubkyHttpClient};
+use pubky::HttpRelayInboxChannel;
 
+use crate::dispatch_relay::{relay_error, RelayClient, RELAY};
 use crate::dispatch_signer::{seal_claim, validation, EnrollmentRequest};
 use crate::{PubkyCoreError, TransportErrorKind};
 
@@ -39,11 +40,15 @@ pub(super) async fn discard_pieces(uploads: Abandoned) {
     if uploads.iter().all(Vec::is_empty) {
         return;
     }
-    let client = crate::get_pubky_http_client();
+    // What stays there expires.
+    let Ok(client) = RelayClient::new() else {
+        return;
+    };
     let client = &client;
-    discard_with(uploads, |channel| async move {
-        let _ = channel.ack(client).await;
-    })
+    discard_with(
+        uploads,
+        |channel| async move { client.delete(&channel).await },
+    )
     .await;
 }
 
@@ -70,7 +75,7 @@ pub(super) async fn discard_with<F: Future<Output = ()>>(
 
 fn timed_out() -> PubkyCoreError {
     PubkyCoreError::Transport {
-        details: "Dispatch approval relay".into(),
+        details: RELAY.into(),
         kind: TransportErrorKind::Timeout,
     }
 }
@@ -157,17 +162,6 @@ pub(super) fn check_capacity(size: usize) -> Result<(), PubkyCoreError> {
     Ok(())
 }
 
-// Preserve retry information without passing relay URLs or response bodies to the host.
-pub(super) fn relay_error(error: pubky::Error) -> PubkyCoreError {
-    let mut error = PubkyCoreError::from(error);
-    if let PubkyCoreError::Server { details, .. } | PubkyCoreError::Transport { details, .. } =
-        &mut error
-    {
-        *details = "Dispatch approval relay".into();
-    }
-    error
-}
-
 struct Index {
     size: usize,
     digest: [u8; 32],
@@ -218,7 +212,7 @@ impl Index {
 impl EnrollmentRequest {
     pub(super) async fn post_sealed(
         &self,
-        client: &PubkyHttpClient,
+        client: &RelayClient,
         sealed: &[u8],
         consent_left: impl Fn() -> Result<Duration, PubkyCoreError>,
     ) -> Result<DeliveryWindow, PubkyCoreError> {
@@ -230,7 +224,7 @@ impl EnrollmentRequest {
         Ok(window)
     }
 
-    async fn upload(&self, client: &PubkyHttpClient, sealed: &[u8]) -> Result<(), PubkyCoreError> {
+    async fn upload(&self, client: &RelayClient, sealed: &[u8]) -> Result<(), PubkyCoreError> {
         let encrypted_index;
         let body = if sealed.len() > PART {
             let index = Index::new(sealed)?;
@@ -238,11 +232,8 @@ impl EnrollmentRequest {
                 let index = &index;
                 futures_util::future::try_join_all(group.chunks(PART).enumerate().map(
                     |(i, bytes)| async move {
-                        index
-                            .channel(self, batch * PARALLEL + i)?
-                            .produce(client, bytes)
-                            .await
-                            .map_err(relay_error)
+                        let piece = index.channel(self, batch * PARALLEL + i)?;
+                        client.post(&piece, bytes).await
                     },
                 ))
                 .await?;
@@ -252,10 +243,7 @@ impl EnrollmentRequest {
         } else {
             sealed
         };
-        self.claim_channel()?
-            .produce(client, body)
-            .await
-            .map_err(relay_error)
+        client.post(&self.claim_channel()?, body).await
     }
 
     // Only the piece names bind this particular ciphertext. The original

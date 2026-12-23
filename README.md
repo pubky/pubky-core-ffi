@@ -150,8 +150,11 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 An app asks through its shared-secret `signin_grant` link and reads the
 approval with Paykit: `dispatch_auth_url`, `dispatch_await_approval` and
 `dispatch_ack_approval` in its Kotlin and Swift bindings. This library is the
-signer's side. The link's relay must be a retained HTTP(S) inbox ending in
-`/inbox` or `/inbox/`.
+signer's side. The link's relay must be a retained inbox ending in `/inbox` or
+`/inbox/`, over HTTPS on port 443 of a public address. Any other link is refused
+with `dispatch-refused/link`. A relay whose name leads to a private address gets no
+approval, and neither a redirect nor a proxy is followed there. The Pubky SDK posts
+the grant after the relay took the approval, as for every sign-in link.
 
 A shop's label (`paykit_request:<label>`) belongs to one connected app. A
 request of another app for the same label is refused with

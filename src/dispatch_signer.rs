@@ -71,9 +71,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::dispatch_companion::{
-    check_capacity, discard_pieces, relay_error, within_window, Abandoned, DeliveryWindow,
-    SEAL_OVERHEAD,
+    check_capacity, discard_pieces, within_window, Abandoned, DeliveryWindow, SEAL_OVERHEAD,
 };
+use crate::dispatch_relay::{is_allowed, relay_error, RelayClient};
 use crate::{
     get_pubky_client, keypair::get_keypair_from_secret_key, PubkyCoreError, TOKIO_RUNTIME,
 };
@@ -132,7 +132,8 @@ pub const REFUSED_OUTSIDE_PATHS: &str = "outside-paths";
 /// The app request doesn't verify, or isn't bound to the auth request carrying it.
 pub const REFUSED_SIGNATURE: &str = "signature";
 /// The link isn't a shared-secret sign-in grant request, or carries its app request in a form this
-/// version doesn't read, as one from an app on an earlier version does.
+/// version doesn't read, as one from an app on an earlier version does. Or its relay isn't at a
+/// public HTTPS address on port 443.
 pub const REFUSED_LINK: &str = "link";
 /// The Dispatch origin isn't one this signer can reach (an `https` origin on port 443).
 pub const REFUSED_ORIGIN: &str = "origin";
@@ -1809,10 +1810,8 @@ impl EnrollmentRequest {
                 "a Dispatch enrollment needs a shared-secret grant request",
             ));
         };
-        if unique_query(&url, "relay")?.is_none()
+        if !unique_query(&url, "relay")?.is_some_and(|relay| is_allowed(&relay))
             || unique_query(&url, "secret")?.is_none()
-            || !matches!(relay.scheme(), "http" | "https")
-            || relay.host_str().is_none()
             || !relay
                 .path()
                 .strip_suffix('/')
@@ -1821,7 +1820,7 @@ impl EnrollmentRequest {
         {
             return Err(refused(
                 REFUSED_LINK,
-                "Dispatch approval needs an HTTP(S) inbox relay",
+                "Dispatch approval needs an inbox relay at a public HTTPS address",
             ));
         }
 
@@ -2525,8 +2524,8 @@ impl Pending {
             self.retire_claim(store, identity, request, pieces)?;
             return Err(refused(REFUSED_REQUEST, "the released approval changed"));
         };
-        let client = get_pubky_client();
-        let post = request.post_sealed(client.client(), &sealed, || self.consent_left(unix_time()));
+        let client = RelayClient::new().map_err(pending_error)?;
+        let post = request.post_sealed(&client, &sealed, || self.consent_left(unix_time()));
         match while_approved(store, identity, request, self, post, pieces).await? {
             Ok(window) => Ok(window),
             Err(error @ PubkyCoreError::Server { status: 413, .. }) => {
@@ -3518,6 +3517,7 @@ mod tests {
 
     use super::*;
 
+    mod relay;
     mod restore;
     mod take_over;
 
@@ -5818,12 +5818,21 @@ mod tests {
 
     /// [`loopback_relay`], with `watch` told the path of each post before it is answered.
     async fn watched_relay(
+        watch: impl FnMut(&str) + Send + 'static,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        answering_relay("200 OK", watch).await
+    }
+
+    /// [`watched_relay`] with this answer, a status line and any headers.
+    async fn answering_relay(
+        answer: &str,
         mut watch: impl FnMut(&str) + Send + 'static,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/inbox/", listener.local_addr().unwrap());
+        let answer = format!("HTTP/1.1 {answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let taken = posts.clone();
         tokio::spawn(async move {
@@ -5845,9 +5854,7 @@ mod tests {
                 taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let read = String::from_utf8_lossy(&read);
                 watch(read.split(' ').nth(1).unwrap_or_default());
-                let _ = socket
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                    .await;
+                let _ = socket.write_all(answer.as_bytes()).await;
             }
         });
         (url, posts)
@@ -6047,7 +6054,7 @@ mod tests {
                 (path, body)
             })
         });
-        let client = crate::get_pubky_http_client();
+        let client = RelayClient::new().unwrap();
         let consent_left = || Ok(std::time::Duration::MAX);
         request
             .post_sealed(&client, &sealed, consent_left)

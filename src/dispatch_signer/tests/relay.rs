@@ -1,0 +1,83 @@
+use std::sync::atomic::Ordering::SeqCst;
+
+use super::*;
+
+const DEFAULT: &str = "https://httprelay.pubky.app/inbox/";
+
+#[test]
+fn a_link_is_refused_unless_its_relay_is_at_a_public_https_address() {
+    let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+    let with_relay = |relay: &str| EnrollmentRequest::parse(&link.replace(DEFAULT, relay));
+    for taken in [
+        DEFAULT,
+        "https://httprelay.pubky.app/inbox",
+        "https://Relay.example:443/inbox/",
+        "https://1.1.1.1/inbox/",
+        "https://[2606:4700::1111]/inbox/",
+    ] {
+        assert_eq!(with_relay(taken).unwrap().hash, hash, "{taken}");
+    }
+    for refused in [
+        "http://httprelay.pubky.app/inbox/",
+        "https://httprelay.pubky.app:8443/inbox/",
+        "https://user@httprelay.pubky.app/inbox/",
+        "http://localhost:8080/inbox/",
+        "http://192.168.1.1/inbox/",
+        "https://192.168.1.1/inbox/",
+        "https://127.0.0.1/inbox/",
+        "https://[::1]/inbox/",
+        "https://[fd00::1]/inbox/",
+        // Other spellings of 127.0.0.1.
+        "https://127.1/inbox/",
+        "https://0x7f000001/inbox/",
+    ] {
+        let error = with_relay(refused)
+            .err()
+            .unwrap_or_else(|| panic!("{refused} was taken"))
+            .to_string();
+        assert!(
+            error.contains("dispatch-refused/link: "),
+            "{refused}: {error}"
+        );
+    }
+}
+
+/// Delivers an approval and deletes its pieces at `relay`, whose host the link's check let pass.
+/// Nothing may arrive there.
+async fn deliver_at(relay: &str) {
+    let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+    let mut request = EnrollmentRequest::parse(&link).unwrap();
+    request.relay = relay.parse().unwrap();
+    let dir = delivery_test_dir();
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let mut kept = Pending::confirmed(&link);
+    save_pending(&store, "me", &hash, &kept).unwrap();
+    let mut pieces = Vec::new();
+    let posted = kept
+        .post_claim(&store, "me", &request, &[3; 3000], "caps", &mut pieces)
+        .await;
+    let error = posted.err().expect("the relay took it").to_string();
+    // It stays kept: a name can resolve to another address at the next try.
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    let sealed = seal_claim(&[3; 3000], &request.auth.secret).unwrap();
+    discard_pieces(vec![request.piece_channels(&sealed).collect()]).await;
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn nothing_goes_to_a_relay_whose_name_leads_to_a_private_address() {
+    let (relay, requests) = loopback_relay().await;
+    deliver_at(&relay.replace("127.0.0.1", "localhost")).await;
+    assert_eq!(requests.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_relay_cannot_send_an_approval_on_to_another_address() {
+    let (other, requests) = loopback_relay().await;
+    let answer = format!("307 Temporary Redirect\r\nlocation: {other}");
+    let (relay, asked) = answering_relay(&answer, |_| {}).await;
+    deliver_at(&relay).await;
+    assert!(asked.load(SeqCst) > 0);
+    assert_eq!(requests.load(SeqCst), 0);
+}
