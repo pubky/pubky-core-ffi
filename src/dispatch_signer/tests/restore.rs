@@ -1227,3 +1227,55 @@ async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_rest
     assert!(enrolled.lists("after").is_empty());
     enrolled.end().await;
 }
+
+#[tokio::test]
+async fn a_backup_of_a_former_dispatch_that_is_gone_does_not_stop_a_restore() {
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
+    use pubky_dispatch_core::records::{IdentityDoc, Inbox, Limits, SignerBackup, SignerRecords};
+
+    const FORMER: &str = "https://former.example";
+    let enrolled = Enrolled::new(false).await;
+    let store = enrolled.store("after");
+    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(enrolled.keypair.secret());
+    // The backup is as old as the version that named the former one.
+    let (dispatch, files) = (&enrolled.scripted.dispatch, &enrolled.scripted.files);
+    let backup = files.file(dispatch.identity(), SIGNER_BACKUP_PATH).unwrap();
+    let backup: SignerBackup = serde_json::from_slice(&backup).unwrap();
+    let created = backup.open(&key).unwrap().account_created();
+    let clock = enrolled.scripted.clock.clone();
+    let former = ScriptedDispatch::unenrolled_at(&key, [7; 32], clock, FORMER);
+    let mut body = dispatch.identity_doc().unwrap().body().clone();
+    body.version = 1;
+    body.apps.clear();
+    body.inbox = Inbox::new(FORMER, former.service_key());
+    let doc = IdentityDoc::sign(&key, body).unwrap();
+    let limits = Limits::default();
+    let records = SignerRecords::new(key.clone(), doc, created, &[], &[], limits, &[], None);
+    let backup = SignerBackup::seal(&key, &records.unwrap()).unwrap();
+    let backup = serde_json::to_vec(&backup).unwrap();
+    files.put(dispatch.identity(), SIGNER_BACKUP_PATH, backup);
+
+    let router = Arc::new(Router::new());
+    router.add(DISPATCH_ORIGIN, enrolled.scripted.transport.clone());
+    let mut env = enrolled.scripted.env(&store);
+    env.transport = router;
+    let (keypair, grants) = (&enrolled.keypair, &enrolled.grants);
+    let replaces = Replaces::Remembered(Some(hex::encode(enrolled.first.install_id())));
+    let restore = async |confirmed: Option<&str>| {
+        let mut here = None;
+        let signs = restore(
+            &mut here, &env, &store, keypair, &replaces, grants, confirmed,
+        )
+        .await;
+        (here, signs)
+    };
+    // The key alone goes on, and asks first.
+    let (signer, signs) = restore(None).await;
+    assert!(signer.is_none());
+    let survey = shown(signs, enrolled.app_id);
+    let (signer, signs) = restore(Some(&survey)).await;
+    assert_eq!(signs.unwrap(), Signs::This);
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "key alone").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
+    enrolled.end().await;
+}

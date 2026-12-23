@@ -6,7 +6,8 @@ use pubky::GrantManager;
 use pubky_dispatch_core::enc::zbase32_decode;
 use pubky_dispatch_core::records::{app_record_path, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
-    AppFate, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey, RestoreConfirmed,
+    AppFate, BackupFound, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey,
+    RestoreConfirmed,
 };
 
 use super::*;
@@ -374,15 +375,28 @@ async fn make_signer(
             Ok(()) => return Ok(Signs::This),
             Err(error) if !changed && (other_backup || survey_changed(&error)) => changed = true,
             // Another delivery may have been under way: read both once more.
-            Err(SignerError::Refused(Refusal::StaleBackup)) if !key_alone && !stale => {
-                stale = true;
+            Err(error) if !key_alone && !stale && is_stale(&survey, &error) => stale = true,
+            Err(error) if !key_alone && (is_stale(&survey, &error) || no_backup(&error)) => {
+                key_alone = true;
             }
-            Err(SignerError::Refused(
-                Refusal::NoBackup | Refusal::UnreadableBackup | Refusal::StaleBackup,
-            )) if !key_alone => key_alone = true,
             Err(error) => return Err(restore_error(error)),
         }
     }
+}
+
+/// Whether the backup is of no use because the account went on without it. The Dispatch that a stale
+/// one names may be a former one, which can't tell that any more.
+fn is_stale(survey: &KeyRecoverySurvey, error: &SignerError) -> bool {
+    let former = matches!(survey.backup, BackupFound::Stale { .. });
+    matches!(error, SignerError::Refused(Refusal::StaleBackup))
+        || former && matches!(error, SignerError::Dispatch(_))
+}
+
+fn no_backup(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::Refused(Refusal::NoBackup | Refusal::UnreadableBackup)
+    )
 }
 
 /// The apps that a recovery with the key alone revokes, because nobody has their certificates any
