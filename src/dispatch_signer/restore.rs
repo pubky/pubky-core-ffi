@@ -314,6 +314,11 @@ fn lost_in(survey: &KeyRecoverySurvey) -> Vec<[u8; 16]> {
 }
 
 /// The answer before `lost` are lost, unless the user accepted that for exactly this survey.
+///
+/// The signer host guide (2.13, 3.10) has the host show the whole survey: the service, the install
+/// that stops signing, and what becomes of each app. This contract is simpler on purpose. The user
+/// asked for this device to sign, which already says that the other one stops, so they are asked
+/// only about the apps they would lose, and not at all when there are none.
 fn unconfirmed(
     survey: &KeyRecoverySurvey,
     lost: &[[u8; 16]],

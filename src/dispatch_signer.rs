@@ -146,7 +146,8 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// [`dispatch_restore`] or [`dispatch_take_over_signing`] can't go on, and trying again later
 /// doesn't help by itself: the signer's records are damaged, hold an alarm or are in the middle of
 /// another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
-/// copies say.
+/// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
+/// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
@@ -507,7 +508,9 @@ pub fn dispatch_resume(
 ///   account changed since, the answer is `confirm` again, with what would be lost now.
 ///
 /// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
-/// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty.
+/// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
+/// stays connected without a grant isn't in [`dispatch_enrolled_apps`] yet, and
+/// [`dispatch_revoke_app`] doesn't find it.
 ///
 /// After an error or an interruption, call it again: it finishes what it started. So does the next
 /// [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;

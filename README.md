@@ -255,16 +255,21 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   `identity.json` names that ID, and returns `other` for a pubky that another app or
   device signs for. The connected apps stay connected as long as the signer's backup
   can be used. After an error or an interruption, call it again; it finishes what it
-  started. After `signing`, read `dispatch_install_id` again.
+  started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
+  names the apps to connect again. After `signing`, read `dispatch_install_id` again.
 - `confirm` means that the backup can't be used, that going on revokes connected
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
   accepted that, call again with `survey` as `confirmed`; if the account changed
   meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps that
   the user has to connect again. Apps are found by their active Homeserver grants: one
-  without a grant is revoked too, and neither list can name it.
+  without a grant is revoked too, and neither list can name it. One that stays connected
+  without a grant isn't in `dispatch_enrolled_apps` yet, and `dispatch_revoke_app`
+  doesn't find it.
 - The code `restore` means that trying again later doesn't help by itself: the signer's
   records are damaged, hold an alarm or are in the middle of another step, or the
   Dispatch needs a newer signer or doesn't serve the account as the signed copies say.
+  A Dispatch that is busy or fails for a moment can give the same answer, so let the
+  user try again later all the same.
 - `dispatch_take_over_signing` has this device sign for a pubky that another app or
   device signs for, and is otherwise like `dispatch_restore`. Call it only when the
   user asks for it: the other one stops, and learns it with `other-signer`. Two
