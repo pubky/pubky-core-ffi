@@ -356,11 +356,7 @@ fn unconfirmed(
 
 /// This install's own first enrollment met an account that another one had set up meanwhile.
 fn first_enrollment_changed(signer: &Signer) -> bool {
-    let reason = FirstEnrollmentStop::Changed;
     signer.status() == SignerStatus::FirstEnrollmentHeld
-        && signer
-            .alerts()
-            .contains(&Alert::FirstEnrollmentHeld { reason })
 }
 
 /// The signer drops such a first enrollment only together with the restore of that account.

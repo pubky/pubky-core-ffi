@@ -1,6 +1,6 @@
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH, SIGNER_BACKUP_PATH};
-use pubky_dispatch_signer::{BackupFound, KeyRecoveryStop};
+use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
 use super::*;
 use crate::dispatch_signer::restore::{

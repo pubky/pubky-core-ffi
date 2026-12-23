@@ -47,19 +47,19 @@ use pubky::{
 use pubky_dispatch_client::clock::SystemClock;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, TransportError};
-use pubky_dispatch_core::enc::zbase32_encode;
+use pubky_dispatch_core::enc::{app_id_bytes, unb64_array, zbase32_encode};
 use pubky_dispatch_core::net::{check_url, UrlUse};
 use pubky_dispatch_core::records::{
-    check_caps, is_origin, AppRequest, AppRequestBody, AuthRequest,
+    check_caps, is_origin, AppRequest, AppRequestBody, AuthRequest, PathAccess,
 };
 pub(super) use pubky_dispatch_core::records::{
     APPROVAL_CLAIM_TYPE as CLAIM_TYPE, CLAIM_PARAMETER as CLAIM_PARAM,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AddOutcome, Alert, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest,
-    FirstEnrollmentStop, Homeserver, IdentityKeyring, IdentitySecret, Protocols, Refusal,
-    SecretVault, Signer, SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
+    AddOutcome, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest, Homeserver,
+    IdentityKeyring, IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv,
+    SignerError, SignerStatus, UserConfirmed, VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
 use url::Url;
@@ -120,18 +120,13 @@ pub const REFUSED_OTHER_PUBKY: &str = "other-pubky";
 pub const REFUSED_OUTSIDE_PATHS: &str = "outside-paths";
 /// The app request doesn't verify, or isn't bound to the auth request carrying it.
 pub const REFUSED_SIGNATURE: &str = "signature";
-/// The link isn't a shared-secret sign-in grant request.
+/// The link isn't a shared-secret sign-in grant request, or carries its app request in a form this
+/// version doesn't read, as one from an app on an earlier version does.
 pub const REFUSED_LINK: &str = "link";
 /// The Dispatch origin isn't one this signer can reach (an `https` origin on port 443).
 pub const REFUSED_ORIGIN: &str = "origin";
 /// The signer refused the request itself, or the review changed since the user saw it.
 pub const REFUSED_REQUEST: &str = "request";
-/// The identity's first enrollment is held at its Dispatch (Dispatch account binding 3), which
-/// refused it or gave an answer that can't be trusted. Approving again tries it once more.
-pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
-/// The first enrollment this device signed expired at the Dispatch before it was taken: approving
-/// again is refused the same way each time.
-pub const REFUSED_FIRST_ENROLLMENT_EXPIRED: &str = "first-enrollment-expired";
 /// The identity's account at the Dispatch isn't as it was when this device signed its first
 /// enrollment. Another install may have set the identity up, or the Dispatch's accounts were
 /// replaced. Approving again is refused the same way each time, until this device takes over
@@ -834,38 +829,9 @@ fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str
     {
         return Some(REFUSED_FIRST_ACCOUNT_PRESENT);
     }
-    if !matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld))
-        && !matches!(signer.status(), SignerStatus::FirstEnrollmentHeld)
-    {
-        return None;
-    }
-    let held = |reason| Alert::FirstEnrollmentHeld { reason };
-    let alerts = signer.alerts();
-    Some(if alerts.contains(&held(FirstEnrollmentStop::Expired)) {
-        REFUSED_FIRST_ENROLLMENT_EXPIRED
-    } else if alerts.contains(&held(FirstEnrollmentStop::Changed)) {
-        REFUSED_FIRST_ENROLLMENT_CHANGED
-    } else {
-        REFUSED_FIRST_ENROLLMENT_HELD
-    })
-}
-
-/// The user approves again: a first enrollment the Dispatch refused, or answered in a way that
-/// proves nothing, is sent once more, as it was. One that expired or changed meanwhile would only
-/// be refused again.
-async fn retry_first_enrollment(signer: &mut Signer) -> Result<(), SignerError> {
-    let held = signer.alert_occurrences().into_iter().find(|held| {
-        matches!(
-            held.alert,
-            Alert::FirstEnrollmentHeld {
-                reason: FirstEnrollmentStop::Unconfirmed | FirstEnrollmentStop::Refused(_),
-            }
-        )
-    });
-    match held {
-        Some(held) => signer.clear_alert(&held).await,
-        None => Ok(()),
-    }
+    (matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld))
+        || matches!(signer.status(), SignerStatus::FirstEnrollmentHeld))
+    .then_some(REFUSED_FIRST_ENROLLMENT_CHANGED)
 }
 
 async fn approve_open(
@@ -920,7 +886,6 @@ async fn approve_open(
             "the identity is enrolled at another Dispatch than the review showed",
         ));
     }
-    retry_first_enrollment(signer).await.map_err(signer_error)?;
     let resumed = match (signer.resume().await, signer.status()) {
         // Another install took over earlier: the signer has nothing to resume then.
         (Ok(()), SignerStatus::ManagedBy { install }) => Err(SignerError::NotNamed { install }),
@@ -1650,25 +1615,21 @@ impl EnrollmentRequest {
             ));
         }
 
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded.as_bytes())
-            .map_err(|_| validation("the app request isn't base64url"))?;
-        let signed: SignedDoc = serde_json::from_slice(&bytes)
-            .map_err(|_| validation("the app request isn't a signed document"))?;
-        let app_request = AppRequest::verify(&signed)
-            .map_err(|_| refused(REFUSED_SIGNATURE, "the app request doesn't verify"))?;
         let auth = AuthRequest {
             client_id: client_id.to_string(),
             client_key: client_pk.to_bytes(),
             caps: caps.to_string(),
             secret,
         };
-        if !app_request.binds(&auth) {
-            return Err(refused(
-                REFUSED_SIGNATURE,
-                "the app request isn't bound to this auth request",
-            ));
-        }
+        let signed = read_app_request(&encoded, &auth).ok_or_else(|| {
+            refused(
+                REFUSED_LINK,
+                "the app request isn't in the form this version reads",
+            )
+        })?;
+        // The body names this auth request, so a request made for another one fails here too.
+        let app_request = AppRequest::verify(&signed)
+            .map_err(|_| refused(REFUSED_SIGNATURE, "the app request doesn't verify"))?;
         let body = app_request.body();
         // The scope and grant path rules the signer's review applies, checked before anything
         // is kept or a first enrollment starts.
@@ -1677,13 +1638,17 @@ impl EnrollmentRequest {
         let grant_paths = protocols
             .grant_paths(&body.app_id, &body.scopes)
             .map_err(review_error)?;
-        let extra: Vec<&str> = grant_paths.iter().map(|p| p.path.as_str()).collect();
-        check_caps(&body.caps, &body.app_id, &extra).map_err(|_| {
-            refused(
+        // The Dispatch lets an app ask for more paths. The review doesn't show those yet, so only
+        // the ones its protocols add are approved.
+        let known = |(path, access): &(&str, PathAccess)| {
+            *access == PathAccess::ReadWrite && grant_paths.iter().any(|p| p.path == *path)
+        };
+        if !check_caps(&body.caps, &body.app_id).is_ok_and(|further| further.iter().all(known)) {
+            return Err(refused(
                 REFUSED_OUTSIDE_PATHS,
                 "the request asks for paths outside the app's own",
-            )
-        })?;
+            ));
+        }
         let asked: Vec<&str> = asked_paths(&body.caps).collect();
         protocols
             .check_grant_paths(&body.app_id, &body.scopes, &asked)
@@ -1700,6 +1665,27 @@ impl EnrollmentRequest {
             expected_signer,
         })
     }
+}
+
+/// The signed app request of a link, which carries only what the auth request lacks: the app's two
+/// keys, the signature and the scopes, joined by `.`. The body is built again from both (Dispatch
+/// wire 3.10.1). `None` for any other form, such as the longer one of earlier versions.
+fn read_app_request(text: &str, auth: &AuthRequest) -> Option<SignedDoc> {
+    let mut parts = text.split('.');
+    let signing_key = unb64_array(parts.next()?).ok()?;
+    let bundle_key = unb64_array(parts.next()?).ok()?;
+    let signature = unb64_array(parts.next()?).ok()?;
+    let body = AppRequestBody {
+        app_id: app_id_bytes(&signing_key),
+        signing_key,
+        bundle_key,
+        scopes: parts.map(str::to_owned).collect(),
+        client_id: auth.client_id.clone(),
+        client_key: auth.client_key,
+        caps: auth.caps.clone(),
+        secret_hash: auth.secret_hash(),
+    };
+    Some(SignedDoc::from_parts(&body.to_json().ok()?, &signature))
 }
 
 /// An origin the signer's transport accepts with its default settings, checked before the
@@ -3061,7 +3047,10 @@ fn signer_error(error: SignerError) -> PubkyCoreError {
             return refused(REFUSED_FIRST_ACCOUNT_PRESENT, &format!("signer: {error}"));
         }
         SignerError::Refused(Refusal::FirstEnrollmentHeld) => {
-            return refused(REFUSED_FIRST_ENROLLMENT_HELD, &format!("signer: {error}"));
+            return refused(
+                REFUSED_FIRST_ENROLLMENT_CHANGED,
+                &format!("signer: {error}"),
+            );
         }
         SignerError::NotNamed { .. } => {
             return refused(REFUSED_OTHER_SIGNER, &format!("signer: {error}"));
@@ -3312,27 +3301,39 @@ mod tests {
         client_id: &str,
         scopes: &[&str],
     ) -> (String, [u8; 32]) {
-        use pubky_dispatch_core::records::{app_record_path, AppRequestBody};
+        app_link_asking(keys, client_id, scopes, "")
+    }
+
+    /// [`app_link`], with `further` after the capability for the app's own record.
+    fn app_link_asking(
+        keys: &pubky_dispatch_core::keys::AppKeys,
+        client_id: &str,
+        scopes: &[&str],
+        further: &str,
+    ) -> (String, [u8; 32]) {
+        use pubky_dispatch_client::approval::ApprovalLink;
+        use pubky_dispatch_core::records::app_record_path;
 
         let client = Keypair::random().public_key();
         let secret = [5u8; 32];
         let auth = AuthRequest {
             client_id: client_id.into(),
             client_key: client.to_bytes(),
-            caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
+            caps: format!("{}:rw{further}", app_record_path(&keys.app_id_bytes())),
             secret,
         };
         let body = AppRequestBody::new(keys, scopes.iter().map(|s| s.to_string()).collect(), &auth);
         let request = AppRequest::sign(keys, body).unwrap();
-        let signed = URL_SAFE_NO_PAD.encode(serde_json::to_vec(request.signed()).unwrap());
         let link = format!(
-            "pubkyauth://signin_grant?caps={}&relay=https://httprelay.pubky.app/inbox/&secret={}&cid={client_id}&cpk={}\
-             &{CLAIM_PARAM}={CLAIM_TYPE}&{REQUEST_PARAM}={signed}&{ORIGIN_PARAM}=https://dispatch.staging.pubky.app",
+            "pubkyauth://signin_grant?caps={}&relay=https://httprelay.pubky.app/inbox/&secret={}&cid={client_id}&cpk={}",
             auth.caps,
             URL_SAFE_NO_PAD.encode(secret),
             client.z32(),
         );
-        (link, request.hash())
+        let signed = serde_json::to_vec(request.signed()).unwrap();
+        let link = ApprovalLink::attach(&link, &signed, None).unwrap();
+        let origin = "https://dispatch.staging.pubky.app";
+        (format!("{link}&{ORIGIN_PARAM}={origin}"), request.hash())
     }
 
     #[test]
@@ -3355,6 +3356,37 @@ mod tests {
             request.origin.as_deref(),
             Some("https://dispatch.staging.pubky.app")
         );
+    }
+
+    #[test]
+    fn a_link_in_the_form_of_earlier_versions_is_refused_as_one_that_cant_be_read() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let signed = EnrollmentRequest::parse(&link).unwrap().signed;
+        // The whole signed document, as they wrote it.
+        let whole = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&signed).unwrap());
+        let url = Url::parse(&link).unwrap();
+        let short = unique_query(&url, REQUEST_PARAM).unwrap().unwrap();
+        for unread in [whole.as_str(), "e30", "a.b.c", &short[1..]] {
+            let error = EnrollmentRequest::parse(&link.replace(&short, unread))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("dispatch-refused/link: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_request_for_further_paths_is_refused() {
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let scopes = ["paykit_pay", "paykit_contacts"];
+        for further in ["/pub/x/:r", "/pub/x/:rw", "/pub/x/profile.json:rw"] {
+            let (link, _) = app_link_asking(&keys, "to.bitkit", &scopes, &format!(",{further}"));
+            let error = EnrollmentRequest::parse(&link).err().unwrap().to_string();
+            assert!(
+                error.contains("dispatch-refused/outside-paths: "),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -3767,7 +3799,7 @@ mod tests {
         );
         let held = signer_error(SignerError::Refused(Refusal::FirstEnrollmentHeld)).to_string();
         assert!(
-            held.contains("dispatch-refused/first-enrollment-held: "),
+            held.contains("dispatch-refused/first-enrollment-changed: "),
             "{held}"
         );
     }
@@ -6055,12 +6087,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_approval_tries_a_held_first_enrollment_once_more() {
+    async fn an_approval_goes_on_with_a_first_enrollment_the_dispatch_did_not_take() {
         use pubky_dispatch_client::testing::Fault;
         use pubky_dispatch_core::http::ErrorCode;
 
-        const HELD: Option<&str> = Some("dispatch-refused/first-enrollment-held: ");
-        const EXPIRED: Option<&str> = Some("dispatch-refused/first-enrollment-expired: ");
+        const LATER: Option<&str> = Some("dispatch-pending/retry: ");
         const CHANGED: Option<&str> = Some("dispatch-refused/first-enrollment-changed: ");
         let refused = |code, current| Fault::Error {
             path: "/v1/enroll".into(),
@@ -6077,15 +6108,19 @@ mod tests {
             refused(ErrorCode::Conflict, current)
         };
         let (relay, _) = loopback_relay().await;
-        for (faults, outcomes, enrolls) in [
-            (vec![too_large()], [HELD, None], 2),
-            (vec![unsigned()], [HELD, None], 2),
+        const HOUR_MS: u64 = 60 * 60 * 1000;
+        for (faults, outcomes, passing, enrolls) in [
+            (vec![too_large()], [LATER, None], None, 2),
+            (vec![unsigned()], [LATER, None], None, 2),
             // Once per approval, not until it works.
-            (vec![too_large(), unsigned()], [HELD, HELD], 2),
-            // Not sent again: it would only be refused the same way.
-            (vec![binding("expired")], [EXPIRED, EXPIRED], 1),
-            // The Dispatch says so also when nobody signs for the pubky yet.
-            (vec![binding("changed")], [CHANGED, CHANGED], 1),
+            (vec![too_large(), unsigned()], [LATER, LATER], None, 2),
+            // The Dispatch's time doesn't show that it expired, so it may still be taken.
+            (vec![binding("expired")], [LATER, None], None, 2),
+            // It did expire meanwhile: the second approval sends it, then a new one.
+            (vec![too_large()], [LATER, None], Some(HOUR_MS), 3),
+            // Not sent again: it would only be refused the same way. The Dispatch says so also
+            // when nobody signs for the pubky yet.
+            (vec![binding("changed")], [CHANGED, CHANGED], None, 1),
         ] {
             let dir = std::env::temp_dir().join(format!("dispatch-held-test-{}", unix_now_nanos()));
             let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
@@ -6106,8 +6141,12 @@ mod tests {
                 };
                 let error = approved.unwrap_err().to_string();
                 assert!(error.contains(code), "{error}");
-                // A refusal keeps nothing.
-                assert!(pending(&store, &identity).unwrap().is_empty());
+                // Only a refusal keeps nothing.
+                let kept = !pending(&store, &identity).unwrap().is_empty();
+                assert_eq!(kept, outcome == LATER);
+                if let Some(passing) = passing {
+                    scripted.clock.advance_ms(passing);
+                }
             }
             let sent = scripted.transport.requests();
             let sent = sent
