@@ -695,16 +695,16 @@ fn keep_revocation(
     brought: Option<&[[u8; 16]]>,
 ) -> Result<Revocation, PubkyCoreError> {
     let _kept = kept_lock();
-    // With the revocation: a restore that ends after only asking looks for one.
+    let mut apps = enrolled_apps(store, identity, client_id)?;
+    // The App IDs to record for the client.
+    let mut found = Vec::new();
     if unfinished(store, identity)? {
         let Some(brought) = brought else {
             return Ok(Revocation::AppsUnknown);
         };
-        for app_id in brought {
-            record_app(store, identity, client_id, *app_id, true)?;
-        }
+        found.extend_from_slice(brought);
+        apps.extend_from_slice(brought);
     }
-    let mut apps = enrolled_apps(store, identity, client_id)?;
     let confirmed = kept_for_app(store, identity, client_id, &[])?;
     if apps.is_empty() && confirmed.is_empty() && !revoking(store, identity, client_id)? {
         return Ok(Revocation::Nothing);
@@ -715,14 +715,25 @@ fn keep_revocation(
         if noted_listed(store, identity, app_id)?.is_some()
             || !clients_of(store, identity, app_id)?.is_empty()
         {
-            record_app(store, identity, client_id, *app_id, true)?;
+            found.push(*app_id);
         }
     }
-    put_revoking(store, identity, client_id, true)?;
     // The App IDs kept now are never approved again, whatever drops their records before the
     // caller gets to them (an expiry, a resume).
     apps.extend(confirmed.into_iter().map(|(_, app_id, _)| app_id));
-    mark_revoked(store, identity, &apps)?;
+    // In one write: without the revocation, the record of a renewal that was never signed would
+    // read as an app that is connected.
+    let mut batch = WriteBatch::new();
+    add_apps(&mut batch, store, identity, client_id, &found)?;
+    batch
+        .put(
+            &revoking_ns(identity),
+            client_id.as_bytes().to_vec(),
+            vec![1],
+        )
+        .map_err(|error| validation(format!("revocation: {error}")))?;
+    add_revoked(&mut batch, identity, &apps)?;
+    store.commit(batch).map_err(store_error)?;
     Ok(Revocation::Kept(apps))
 }
 
@@ -2789,12 +2800,21 @@ fn mark_revoked(
         return Ok(());
     }
     let mut batch = WriteBatch::new();
+    add_revoked(&mut batch, identity, app_ids)?;
+    store.commit(batch).map_err(store_error)
+}
+
+fn add_revoked(
+    batch: &mut WriteBatch,
+    identity: &str,
+    app_ids: &[[u8; 16]],
+) -> Result<(), PubkyCoreError> {
     for app_id in app_ids {
         batch
             .put(&revoked_ns(identity), app_id.to_vec(), vec![1])
             .map_err(|error| validation(format!("revoked app: {error}")))?;
     }
-    store.commit(batch).map_err(store_error)
+    Ok(())
 }
 
 fn revoked_ns(identity: &str) -> String {
@@ -2981,13 +3001,41 @@ fn put_app(
     client_id: &str,
     app_id: [u8; 16],
 ) -> Result<(), PubkyCoreError> {
-    record_app(store, identity, client_id, app_id, true)?;
+    let mut batch = WriteBatch::new();
+    add_apps(&mut batch, store, identity, client_id, &[app_id])?;
+    store.commit(batch).map_err(store_error)?;
     // Its client is known now. Only a queued revocation still finds the app by its App ID.
     let unnamed = unnamed_app(&app_id);
     if client_id == unnamed || revoking(store, identity, &unnamed)? {
         return Ok(());
     }
     drop_app(store, identity, &unnamed, app_id)
+}
+
+/// Add to `batch` that `app_ids` are enrolled for `client_id`, by an approval that was signed.
+fn add_apps(
+    batch: &mut WriteBatch,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_ids: &[[u8; 16]],
+) -> Result<(), PubkyCoreError> {
+    let failed = |error| validation(format!("enrolled app: {error}"));
+    let mut apps = enrolled_apps(store, identity, client_id)?;
+    for app_id in app_ids {
+        if !apps.contains(app_id) {
+            apps.push(*app_id);
+        }
+        let key = unsigned_key(client_id, app_id);
+        batch.delete(&unsigned_ns(identity), key).map_err(failed)?;
+    }
+    if !app_ids.is_empty() {
+        let client = client_id.as_bytes().to_vec();
+        batch
+            .put(&apps_ns(identity), client, apps.concat())
+            .map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// Record the App ID an approval is about to sign, unless the user is revoking the app or
@@ -3006,40 +3054,17 @@ fn remember_app_to_sign(
             "the user revoked this app while it was being approved",
         ));
     }
-    record_app(store, identity, client_id, app_id, false)
-}
-
-fn record_app(
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    client_id: &str,
-    app_id: [u8; 16],
-    signed: bool,
-) -> Result<(), PubkyCoreError> {
     let mut apps = enrolled_apps(store, identity, client_id)?;
-    let known = apps.contains(&app_id);
-    if known && !signed {
+    if apps.contains(&app_id) {
         return Ok(());
     }
+    apps.push(app_id);
+    let (key, client) = (unsigned_key(client_id, &app_id), client_id.as_bytes());
     let mut batch = WriteBatch::new();
-    let (ns, key) = (unsigned_ns(identity), unsigned_key(client_id, &app_id));
-    if signed {
-        batch.delete(&ns, key)
-    } else {
-        batch.put(&ns, key, vec![1])
-    }
-    .and_then(|batch| {
-        if known {
-            return Ok(batch);
-        }
-        apps.push(app_id);
-        batch.put(
-            &apps_ns(identity),
-            client_id.as_bytes().to_vec(),
-            apps.concat(),
-        )
-    })
-    .map_err(|error| validation(format!("enrolled app: {error}")))?;
+    batch
+        .put(&unsigned_ns(identity), key, vec![1])
+        .and_then(|batch| batch.put(&apps_ns(identity), client.to_vec(), apps.concat()))
+        .map_err(|error| validation(format!("enrolled app: {error}")))?;
     store.commit(batch).map_err(store_error)
 }
 
@@ -6389,6 +6414,31 @@ mod tests {
             assert!(!shop.revocable("new.example") && !shop.revocable("shop.example"));
             shop.close().await;
         }
+    }
+
+    #[test]
+    fn a_revocation_and_the_client_id_it_needs_are_saved_together() {
+        let dir = std::env::temp_dir().join(format!("dispatch-atomic-{}", unix_now_nanos()));
+        let open = || open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let store = open();
+        // What another connection reads is what a call that stops there leaves.
+        let seen = open();
+        for n in 0..10 {
+            let client = &format!("{n}.example");
+            let (link, hash) = client_link(client, &SHOP);
+            let request = EnrollmentRequest::parse(&link).unwrap();
+            let app_id = request.app_request.body().app_id;
+            save_pending(&store, "me", &hash, &Pending::confirmed(&link)).unwrap();
+            remember_app_to_sign(&store, "me", client, app_id).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| keep_revocation(&store, "me", client, None).unwrap());
+                while !was_signed(&seen, "me", client, &app_id).unwrap() {}
+                assert!(revoking(&seen, "me", client).unwrap(), "{client}");
+                assert!(revoked(&seen, "me", &app_id).unwrap(), "{client}");
+            });
+        }
+        drop((store, seen));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
