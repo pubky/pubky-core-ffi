@@ -310,7 +310,6 @@ pub fn dispatch_approve_request(
     run(with_cleanup(discard_pieces, async move |pieces| {
         let request = EnrollmentRequest::parse(&auth_url)?;
         let keypair = keypair(&secret_key)?;
-        let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
         request.check_signer(&identity)?;
         let review: DispatchEnrollmentReview =
@@ -323,6 +322,7 @@ pub fn dispatch_approve_request(
                 "review must be the one of this request, for this identity",
             ));
         }
+        let store = open_store(&store_dir, &store_key)?;
         let (renews, renews_certificate, dispatch_origin) = (
             review.renews,
             review.renews_certificate,
@@ -3894,6 +3894,25 @@ mod tests {
         let signup = link.replace("signin_grant", "signup_grant");
         let error = EnrollmentRequest::parse(&signup).err().unwrap().to_string();
         assert!(error.contains("dispatch-refused/link: "), "{error}");
+    }
+
+    #[test]
+    fn a_request_for_another_pubky_is_refused_before_a_store_is_made() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let [reviewed, unlocked] = [(); 2].map(|()| Keypair::random());
+        let reviewed = reviewed.public_key().z32();
+        let link = format!("{link}&spk={reviewed}");
+        let dir = std::env::temp_dir().join(format!("dispatch-pubky-test-{}", unix_now_nanos()));
+        let approved = dispatch_approve_request(
+            link.clone(),
+            hex::encode(unlocked.secret_key()),
+            dir.to_str().unwrap().into(),
+            "cd".repeat(32),
+            review_json(&link, &reviewed, false, "https://dispatch.example"),
+        );
+        let error = approved.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/other-pubky: "), "{error}");
+        assert!(!dir.exists());
     }
 
     #[test]
