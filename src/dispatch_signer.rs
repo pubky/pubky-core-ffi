@@ -471,7 +471,8 @@ pub fn dispatch_app_enrolled(
 /// The client IDs of the apps that approvals on this device enrolled for the identity
 /// `public_key` (z-base-32). They include an app that never used its approval, which the
 /// Homeserver doesn't list: [`dispatch_revoke_app`] disconnects it too. One whose revocation is
-/// under way isn't listed. Needs no secret key. An empty `store_key` means no store yet.
+/// under way isn't listed, nor is one whose approval isn't signed yet. Needs no secret key. An
+/// empty `store_key` means no store yet.
 #[uniffi::export]
 pub fn dispatch_enrolled_apps(
     public_key: String,
@@ -486,10 +487,14 @@ pub fn dispatch_enrolled_apps(
         .z32();
     let store = open_store(&store_dir, &store_key)?;
     let mut enrolled = Vec::new();
-    for (client_id, _) in scan_all(&store, &apps_ns(&identity))? {
+    for (client_id, app_ids) in scan_all(&store, &apps_ns(&identity))? {
         let client_id = String::from_utf8(client_id)
             .map_err(|_| validation("an enrolled app's client ID isn't text"))?;
-        if !revoking(&store, &identity, &client_id)? {
+        let mut connected = false;
+        for app_id in app_ids.as_chunks::<16>().0 {
+            connected |= was_signed(&store, &identity, &client_id, app_id)?;
+        }
+        if connected && !revoking(&store, &identity, &client_id)? {
             enrolled.push(client_id);
         }
     }
@@ -1243,6 +1248,12 @@ fn label_holder(
         match clients.iter().position(|id| revoking.contains(id)) {
             Some(at) => leaving = Some(LabelHolder::Leaving(clients.swap_remove(at))),
             None => {
+                // The one the user knows it by, not one of a renewal that isn't signed.
+                for client_id in &clients {
+                    if was_signed(store, identity, client_id, &app.app_id)? {
+                        return Ok(Some(LabelHolder::Connected(client_id.clone())));
+                    }
+                }
                 let known = clients.into_iter().next().unwrap_or_default();
                 return Ok(Some(LabelHolder::Connected(known)));
             }
@@ -2805,9 +2816,21 @@ fn record_app(
     store.commit(batch).map_err(store_error)
 }
 
+/// Whether the App ID `app_id` recorded for `client_id` is one that an approval was signed for,
+/// not only noted before signing.
+fn was_signed(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: &[u8; 16],
+) -> Result<bool, PubkyCoreError> {
+    let noted = store.get(&unsigned_ns(identity), &unsigned_key(client_id, app_id));
+    Ok(noted.map_err(store_error)?.is_none())
+}
+
 /// After an approval of `request` was dropped unsigned: forget the App ID recorded for its client
 /// ID, so neither a review nor a revocation reads it as enrolled. It stays once an approval of
-/// that client ID was signed, and as the only record of an app the signer lists.
+/// that client ID was signed, and as the only record of an app the signer lists: that one was.
 fn forget_unsigned(
     signer: &Signer,
     store: &Arc<SqliteStore>,
@@ -2822,14 +2845,11 @@ fn forget_unsigned(
         .iter()
         .any(|app| app.app_id == app_id && app.listed_cert.is_some());
     if listed {
-        let signed = store
-            .get(&unsigned_ns(identity), &unsigned_key(client_id, &app_id))
-            .map_err(store_error)?
-            .is_none();
-        let mut others = clients_of(store, identity, &app_id)?;
-        others.retain(|other| other != client_id);
-        if signed || others.is_empty() {
+        if was_signed(store, identity, client_id, &app_id)? {
             return Ok(());
+        }
+        if clients_of(store, identity, &app_id)? == [client_id.as_str()] {
+            return remember_app(store, identity, client_id, app_id);
         }
     }
     forget_app(store, identity, client_id, app_id)
@@ -5658,7 +5678,15 @@ mod tests {
             assert!(error.contains("dispatch-pending/retry: "), "{error}");
         }
         assert_eq!(signer.apps().unwrap()[0].listed_cert, listed);
-        assert_eq!(enrolled(), ["late.example", "new.example", "shop.example"]);
+        // Neither was signed: only a revocation still finds them.
+        let revocable = || {
+            ["late.example", "new.example"].map(|client| {
+                let (path, key) = (path.clone(), key.clone());
+                dispatch_app_enrolled(client.into(), identity.clone(), path, key).unwrap()
+            })
+        };
+        assert_eq!(enrolled(), ["shop.example"]);
+        assert_eq!(revocable(), [true, true]);
         // The hour of one is over, and another app gets the label the other one asks for.
         let late = EnrollmentRequest::parse(&renewals[0]).unwrap();
         let mut kept = kept_approval(&store, &identity, &late.hash)
@@ -5680,16 +5708,11 @@ mod tests {
             error.contains("dispatch-refused/label-taken: other.example"),
             "{error}"
         );
-        let after_refusal = enrolled();
+        let after_refusal = revocable();
         let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
         assert_eq!(resumed.unwrap(), 0);
-        assert_eq!(
-            [after_refusal, enrolled()],
-            [
-                vec!["late.example", "other.example", "shop.example"],
-                vec!["other.example", "shop.example"],
-            ]
-        );
+        assert_eq!([after_refusal, revocable()], [[true, false], [false; 2]]);
+        assert_eq!(enrolled(), ["other.example", "shop.example"]);
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -5767,6 +5790,9 @@ mod tests {
                 "{error}"
             );
             left.push([after_resume, enrolled()]);
+            let (client, signed) = ("new.example", renews_with == "new.example");
+            let revocable = dispatch_app_enrolled(client.into(), identity, path, key);
+            assert_eq!(revocable.unwrap(), signed);
             signer.close().await.unwrap();
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
@@ -5774,6 +5800,113 @@ mod tests {
         let without = vec!["other.example", "shop.example"];
         let with = vec!["new.example", "other.example", "shop.example"];
         assert_eq!(left, [[without.clone(), without], [with.clone(), with]]);
+    }
+
+    /// A shop's app connected as `shop.example`, on an install that another one can take over
+    /// from, and its links under other client IDs.
+    struct ConnectedShop {
+        dir: std::path::PathBuf,
+        store: Arc<SqliteStore>,
+        keypair: Keypair,
+        identity: String,
+        scripted: Scripted,
+        signer: Signer,
+        keys: pubky_dispatch_core::keys::AppKeys,
+        relay: String,
+    }
+
+    impl ConnectedShop {
+        async fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("dispatch-shop-{}", unix_now_nanos()));
+            let path = dir.join("here");
+            let store = open_store(path.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let scripted = Scripted::new(&keypair);
+            let signer = scripted.create(&store, &keypair).await;
+            let mut shop = Self {
+                dir,
+                store,
+                identity: keypair.public_key().z32(),
+                keypair,
+                scripted,
+                signer,
+                keys: pubky_dispatch_core::keys::AppKeys::generate().unwrap(),
+                relay: loopback_relay().await.0,
+            };
+            let link = shop.link("shop.example");
+            shop.approve(&link).await.unwrap();
+            join(&shop.scripted.dispatch, &shop.keys, &shop.signer);
+            shop
+        }
+
+        fn link(&self, client: &str) -> String {
+            self.link_of(&self.keys, client)
+        }
+
+        fn link_of(&self, keys: &pubky_dispatch_core::keys::AppKeys, client: &str) -> String {
+            let (link, _) = app_link(keys, client, &SHOP);
+            link.replace("https://httprelay.pubky.app/inbox/", &self.relay)
+        }
+
+        async fn approve(&mut self, link: &str) -> Result<(), String> {
+            let approved = confirm_and_approve(&mut self.signer, &self.keypair, &self.store, link);
+            approved.await.map_err(|error| error.to_string())
+        }
+
+        async fn resume(&mut self) -> Result<u32, String> {
+            let (store, identity) = (&self.store, &self.identity);
+            let pieces = &mut Vec::new();
+            let resumed = resume_open(&mut self.signer, &self.keypair, store, identity, pieces);
+            resumed.await.map_err(|error| error.to_string())
+        }
+
+        /// The approval of `link` fails, before the signer signs it or once it did.
+        async fn fail_to_approve(&mut self, link: &str, signed: bool) {
+            match signed {
+                true => self.scripted.lose_next_version(),
+                false => self.scripted.dispatch.fail_next(
+                    pubky_dispatch_client::testing::Fault::Unreachable {
+                        path: "/apps".into(),
+                        after: 0,
+                    },
+                ),
+            }
+            let error = self.approve(link).await.unwrap_err();
+            assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        }
+
+        fn enrolled(&self) -> Vec<String> {
+            let path = self.dir.join("here").to_str().unwrap().to_owned();
+            dispatch_enrolled_apps(self.identity.clone(), path, "ab".repeat(32)).unwrap()
+        }
+
+        fn revocable(&self, client: &str) -> bool {
+            let path = self.dir.join("here").to_str().unwrap().to_owned();
+            let (identity, key) = (self.identity.clone(), "ab".repeat(32));
+            dispatch_app_enrolled(client.into(), identity, path, key).unwrap()
+        }
+
+        async fn close(self) {
+            self.signer.close().await.unwrap();
+            drop(self.store);
+            let _ = std::fs::remove_dir_all(self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_taken_label_names_the_client_id_its_app_is_connected_with() {
+        let mut shop = ConnectedShop::new().await;
+        let renewal = shop.link("a.example");
+        shop.fail_to_approve(&renewal, false).await;
+        let other = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let taken = shop.link_of(&other, "other.example");
+        let error = shop.approve(&taken).await.unwrap_err();
+        assert!(
+            error.contains("dispatch-refused/label-taken: shop.example"),
+            "{error}"
+        );
+        assert_eq!(shop.enrolled(), ["shop.example"]);
+        shop.close().await;
     }
 
     #[tokio::test]
@@ -6741,7 +6874,10 @@ mod tests {
         let review: serde_json::Value = serde_json::from_str(&review.unwrap()).unwrap();
         assert_eq!(review["renews"], false);
         assert_eq!(review["renewsCertificate"], serde_json::Value::Null);
-        // Revoking it still finds what may have been signed.
+        // Revoking it still finds what may have been signed, and it isn't shown as connected.
+        let (public_key, dir_of_store) = (identity.clone(), path.clone());
+        let enrolled = dispatch_enrolled_apps(public_key, dir_of_store, key.clone());
+        assert!(enrolled.unwrap().is_empty());
         assert!(dispatch_app_enrolled(client_id, identity, path, key).unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
