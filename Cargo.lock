@@ -2249,6 +2249,7 @@ dependencies = [
  "pubky-dispatch-signer",
  "pubky-dispatch-store-sqlite",
  "reqwest 0.13.4",
+ "rustls",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -2258,6 +2259,7 @@ dependencies = [
  "tokio-rustls",
  "uniffi",
  "url",
+ "webpki-roots 1.0.8",
  "zeroize",
 ]
 

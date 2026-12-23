@@ -78,6 +78,10 @@ Kotlin, and Python bindings:
 
 - Client configuration: request/read timeouts, connection pooling, bounded
   error bodies, user-agent suffixes, mainnet, and custom-host testnet.
+  `configure_client` replaces every setting. `switch_network` changes only the
+  network, between mainnet and the `localhost` testnet, and keeps the other
+  settings from `configure_client`. If the new client cannot be built, both
+  return an error and the current client stays in use.
 - Storage: public and authenticated reads, public and private paths, raw bytes,
   existence checks, metadata, paginated listings, writes, and deletes.
 - Authentication: Grant signin and signup flows, relay and callback
@@ -152,9 +156,13 @@ request of another app for the same label is refused with
 `dispatch-refused/label-taken: <client ID of the connected app>`. The user
 revokes that app first, with `dispatch_revoke_app`. It may never have used
 its approval, and the Homeserver doesn't list it then:
-`dispatch_enrolled_apps` does. After a recovery with the identity key alone,
-the signer may not know the labels of the apps connected before, and such a
-request isn't refused.
+`dispatch_enrolled_apps` does. An app that already has the label can always
+renew with it. After a recovery with the identity key alone, the signer may not
+know the labels of the apps connected before, and such a request isn't refused.
+
+The label protects against another shop, not against a wallet: an app with plain
+`paykit_request` can ask for payments under every label, a shop's included. The
+user's own wallet needs that, so such a request is allowed.
 
 The signer sends one encrypted approval up to 2,048 bytes. For larger
 approvals it posts the pieces first, then the encrypted index. It saves the
@@ -260,8 +268,10 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
 - Approving the same request again within its hour succeeds without sending
   anything. The app reads the first answer while the relay has it. The review says
   so with `approvalSent`: send the user back to the app without asking again. After
-  that hour, approving it again signs and sends a new answer. The same request in a
-  link with another relay is refused with `request`.
+  that hour, approving it again signs and sends a new answer. An app that never
+  registered with the first one can't get another: it is refused with `request`.
+  Revoke the app and let it ask again with a new App ID, as described above. The same
+  request in a link with another relay is refused with `request` too.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
   the app's Homeserver grants by the exact grant IDs the user chose. A grant sent
   just before the revocation can appear in `list_grants` later, once the app uses
@@ -484,6 +494,9 @@ class ViewController: UIViewController {
 ## Android Integration
 
 ### Installation
+See [bindings/android/README.md](bindings/android/README.md) for the Gradle and
+R8 snippets.
+
 1. Add the JNI libraries to your project:
 
    - Copy the contents of bindings/android/jniLibs to your project's app/src/main/jniLibs directory
@@ -491,18 +504,37 @@ class ViewController: UIViewController {
 
 2. Add the Kotlin bindings:
 
-   - Copy bindings/android/pubkycore.kt to your project's source directory
+   - Copy bindings/android/pubkycore.kt and bindings/android/RustlsInit.kt to your project's source directory
 
 3. Add JNA 5.18.1 or a compatible newer release:
 
    - `implementation("net.java.dev.jna:jna:5.18.1@aar")`
 
+4. Add the certificate verifier's JVM component, the
+   `rustls:rustls-platform-verifier` AAR. It is not on Maven Central; it ships
+   inside the `rustls-platform-verifier-android` crate. The version must match
+   `Cargo.lock` (currently 0.1.1).
+
+5. Add bindings/android/consumer-rules.pro to your R8 / ProGuard rules
+   (`proguardFiles` in an app, `consumerProguardFiles` in a library).
+
+6. Call `RustlsInit.ensure(context)` once, before any other call into
+   `uniffi.pubkycore`, for example in `Application.onCreate`. Without it, or
+   without the AAR, HTTPS connections that use Android's certificate verifier
+   fail.
+
+On Android, pkarr relay requests check certificates against roots bundled in the
+library, without revocation checks, because Android rejects the relays'
+certificates. See
+[Certificate checks for pkarr relays](bindings/android/README.md#certificate-checks-for-pkarr-relays)
+for the policy and its tradeoff.
+
 ### Basic Usage
 ```kotlin
-class PubkyManager {
+class PubkyManager(context: Context) {
     init {
-        // Initialize the library
-        System.loadLibrary("pubkycore")
+        // Load the library and initialize certificate verification
+        RustlsInit.ensure(context)
     }
     
     fun generateNewAccount(): String {
@@ -559,11 +591,12 @@ class PubkyManager {
 ### Example Implementation
 ```kotlin   
 class MainActivity : AppCompatActivity() {
-    private val pubkyManager = PubkyManager()
+    private lateinit var pubkyManager: PubkyManager
     
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        pubkyManager = PubkyManager(this)
         
         lifecycleScope.launch {
             try {
@@ -752,15 +785,25 @@ on failure. Typed methods such as `grant_delegation_support` throw a
 
 ## Network Configuration
 
-You can switch between default and testnet:
+You can switch between default and testnet. Pass `true` for testnet and `false`
+for the default network. A failed switch keeps the current client and returns
+the reason:
 ```swift
 // iOS
-try switchNetwork(useTestnet: true) // For testnet
-try switchNetwork(useTestnet: false) // For default
+func useTestnet(_ enabled: Bool) throws {
+    let result = switchNetwork(useTestnet: enabled)
+    if result[0] == "true" {
+        throw NSError(domain: "PubkyError", code: -1, userInfo: [NSLocalizedDescriptionKey: result[1]])
+    }
+}
 ```
 
 ```kotlin
 // Android
-switchNetwork(true) // For testnet
-switchNetwork(false) // For default
+fun useTestnet(enabled: Boolean) {
+    val result = switchNetwork(enabled)
+    if (result[0] == "true") {
+        throw Exception(result[1])
+    }
+}
 ```
