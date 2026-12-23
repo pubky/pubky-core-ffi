@@ -774,6 +774,9 @@ async fn revoke_open(
     // version must not keep an app enrolled); if it fails too, the revocation stays kept for
     // `dispatch_resume`.
     let resumed = signer.resume().await;
+    if resumed.is_ok() {
+        note_signed(signer, store, identity).map_err(pending_error)?;
+    }
     revoke_kept(signer, store, identity, client_id, resumed.is_ok(), pieces).await
 }
 
@@ -6451,6 +6454,24 @@ mod tests {
         }
         drop((store, seen));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_a_revocation_publishes_is_listed() {
+        let mut shop = ConnectedShop::new().await;
+        let (other, _) = client_link("other.example", &["paykit_pay", "paykit_contacts"]);
+        let other = other.replace("https://httprelay.pubky.app/inbox/", &shop.relay);
+        shop.approve(&other).await.unwrap();
+        let renewal = shop.link("new.example");
+        shop.fail_to_approve(&renewal, true).await;
+
+        let (signer, store, identity) = (&mut shop.signer, &shop.store, &shop.identity);
+        keep_revocation(store, identity, "other.example", None).unwrap();
+        let pieces = &mut Vec::new();
+        let revoked = revoke_open(signer, store, identity, "other.example", pieces).await;
+        assert!(revoked.unwrap());
+        assert_eq!(shop.enrolled(), ["new.example", "shop.example"]);
+        shop.close().await;
     }
 
     #[tokio::test]
