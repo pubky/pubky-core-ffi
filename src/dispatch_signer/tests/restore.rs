@@ -466,6 +466,45 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
 }
 
 #[tokio::test]
+async fn records_that_cannot_be_read_are_left_as_they_are() {
+    for take_over in [false, true] {
+        let enrolled = Enrolled::new(take_over).await;
+        let store = enrolled.store("after");
+        enrolled.restored(&store, "before").await;
+        // As records of an earlier layout, which lack what a later one added.
+        let (records, key) = (format!("signer/{}", enrolled.identity()), b"state".to_vec());
+        let state = store.get(&records, &key).unwrap().unwrap();
+        let mut state: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&state).unwrap();
+        state.remove("backed_up").unwrap();
+        let mut batch = WriteBatch::new();
+        batch
+            .put(&records, key, serde_json::to_vec(&state).unwrap())
+            .unwrap();
+        store.commit(batch).unwrap();
+        let saved = || {
+            let apps = apps_ns(&enrolled.identity());
+            [&records, &apps].map(|ns| scan_all(&store, ns).unwrap())
+        };
+        let (before, sent) = (saved(), enrolled.scripted.transport.requests().len());
+
+        let env = enrolled.scripted.env(&store);
+        let opened = open_signer(env, &enrolled.keypair).await;
+        let error = opened.err().unwrap().to_string();
+        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        let (signer, signs) = enrolled.restore(&store, |_| None, |_| None).await;
+        let error = signs.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/restore: "), "{error}");
+        assert!(signer.is_none());
+
+        assert_eq!(saved(), before);
+        assert_eq!(enrolled.scripted.transport.requests().len(), sent);
+        enrolled.assert_connected(&store, "unread");
+        enrolled.end().await;
+    }
+}
+
+#[tokio::test]
 async fn an_app_revoked_before_a_restore_is_not_to_connect_again() {
     let mut enrolled = Enrolled::new(false).await;
     let (app_id, confirmed) = (enrolled.app_id, UserConfirmed::shown_and_confirmed());
