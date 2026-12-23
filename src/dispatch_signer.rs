@@ -2964,6 +2964,16 @@ fn remember_app(
 ) -> Result<(), PubkyCoreError> {
     // Under the lock, so a revocation that found no signer never writes over it.
     let _kept = kept_lock();
+    put_app(store, identity, client_id, app_id)
+}
+
+/// [`remember_app`] for a caller holding [`kept_lock`].
+fn put_app(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: [u8; 16],
+) -> Result<(), PubkyCoreError> {
     record_app(store, identity, client_id, app_id, true)?;
     // Its client is known now. Only a queued revocation still finds the app by its App ID.
     let unnamed = unnamed_app(&app_id);
@@ -3083,7 +3093,8 @@ fn forget_dropped(
 
 /// After an approval of `request` was dropped unsigned: forget the App ID recorded for its client
 /// ID, so neither a review nor a revocation reads it as enrolled. It stays once an approval of
-/// that client ID was signed, and as the only record of an app the signer lists: that one was.
+/// that client ID was signed, and as the only record of an app the signer lists: that one was. A
+/// revocation of the client ID finds its app by it, and forgets it then.
 fn forget_unsigned(
     signer: &Signer,
     store: &Arc<SqliteStore>,
@@ -3097,15 +3108,20 @@ fn forget_unsigned(
         .map_err(signer_error)?
         .iter()
         .any(|app| app.app_id == app_id && app.listed_cert.is_some());
+    // From the reads to the write, so that no revocation is saved in between.
+    let _kept = kept_lock();
+    if revoking(store, identity, client_id)? {
+        return Ok(());
+    }
     if listed {
         if was_signed(store, identity, client_id, &app_id)? {
             return Ok(());
         }
         if clients_of(store, identity, &app_id)? == [client_id.as_str()] {
-            return remember_app(store, identity, client_id, app_id);
+            return put_app(store, identity, client_id, app_id);
         }
     }
-    forget_app(store, identity, client_id, app_id)
+    drop_app(store, identity, client_id, app_id)
 }
 
 /// Forget the app `client_id`, and the App IDs revoked with it under every other client of the
@@ -6312,6 +6328,41 @@ mod tests {
                 drop(there);
                 shop.close().await;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revocation_saved_while_an_unsigned_renewal_is_dropped_is_carried_out() {
+        // Saved before the renewal's client ID is forgotten, or while that waits for its turn.
+        for waits in [false, true] {
+            let mut shop = ConnectedShop::new().await;
+            let renewal = shop.link("new.example");
+            shop.fail_to_approve(&renewal, false).await;
+            let request = &EnrollmentRequest::parse(&renewal).unwrap();
+            let (signer, store, identity) = (&shop.signer, &shop.store, &shop.identity);
+            drop_pending(store, identity, &request.hash).unwrap();
+            if waits {
+                std::thread::scope(|scope| {
+                    let kept = kept_lock();
+                    let forgets = scope.spawn(|| forget_unsigned(signer, store, identity, request));
+                    std::thread::sleep(Duration::from_millis(500));
+                    put_revoking(store, identity, "new.example", true).unwrap();
+                    mark_revoked(store, identity, &[shop.keys.app_id_bytes()]).unwrap();
+                    drop(kept);
+                    forgets.join().unwrap().unwrap();
+                });
+            } else {
+                let kept = keep_revocation(store, identity, "new.example", None).unwrap();
+                assert!(matches!(kept, Revocation::Kept(_)));
+                forget_unsigned(signer, store, identity, request).unwrap();
+            }
+
+            assert_eq!(shop.resume().await, Ok(0), "waits: {waits}");
+            let apps = shop.signer.apps().unwrap();
+            let connected = apps.iter().any(|app| app.standing == AppStanding::Listed);
+            assert!(!connected, "waits: {waits}");
+            assert!(!shop.revocable("new.example") && !shop.revocable("shop.example"));
+            shop.close().await;
         }
     }
 
