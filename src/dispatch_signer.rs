@@ -528,13 +528,14 @@ pub fn dispatch_take_over_signing(
 }
 
 /// The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
-/// first approval. Keep it in device-only secure storage beside `store_key`: if the records in
+/// first approval, and after one that answered [`REFUSED_FIRST_ACCOUNT_PRESENT`]: then an ID kept
+/// from before stays. Keep it in device-only secure storage beside `store_key`: if the records in
 /// `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
 /// The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-/// padding: decode both and compare the bytes. Read it again after each approval, after
-/// [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`, and after a
-/// [`dispatch_resume`] that succeeded, which may have finished one of them: a new install has a new
-/// ID. Sends nothing.
+/// padding: decode both and compare the bytes. A restore or take-over can give this install a new
+/// ID, also when it was interrupted, and any other call may finish it. So read it at each start and
+/// after every approval, [`dispatch_resume`], [`dispatch_restore`], [`dispatch_take_over_signing`]
+/// and [`dispatch_revoke_app`], also after one that failed, and keep the ID. Sends nothing.
 #[uniffi::export]
 pub fn dispatch_install_id(
     secret_key: String,
@@ -551,9 +552,11 @@ pub fn dispatch_install_id(
         let Some(signer) = open_signer(signer_env(&store, &home)?, &keypair).await? else {
             return Ok(None);
         };
-        let install = hex::encode(signer.install_id());
+        // One that met another install's account signed nothing: a restore by its ID finds nothing.
+        let signs = signer.status() != SignerStatus::FirstAccountPresent;
+        let install = signs.then(|| hex::encode(signer.install_id()));
         let identity = keypair.public_key().z32();
-        close(signer, home, &store, &identity, Ok(Some(install))).await
+        close(signer, home, &store, &identity, Ok(install)).await
     })
 }
 
@@ -5733,6 +5736,14 @@ mod tests {
         assert!(matches!(bitkit.status(), SignerStatus::Signing));
         bitkit.close().await.unwrap();
         drop(store);
+        // The ID this install would sign with isn't one to restore by.
+        let here = dir.join("here").to_str().unwrap().to_owned();
+        let secret = hex::encode(keypair.secret());
+        let id = move || dispatch_install_id(secret, here, "ab".repeat(32));
+        assert_eq!(
+            tokio::task::spawn_blocking(id).await.unwrap().unwrap(),
+            None
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
