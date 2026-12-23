@@ -3,7 +3,9 @@
 //!
 //! The app (for example Bitkit) starts a shared-secret `signin_grant` auth request whose capabilities are its own Dispatch paths, and adds:
 //!
-//! - `x-pubky-dispatch-request`: its signed app request (wire 3.9), base64url without padding;
+//! - `x-pubky-dispatch-request`: what its app request (wire 3.9) has besides the auth request: its
+//!   signing key, its bundle key and the signature, each in base64url without padding, then its
+//!   scopes, all joined by `.` (wire 3.10.1);
 //! - `x-pubky-dispatch-claim=pubky-dispatch.v1.approval` (wire 3.10);
 //! - `x-pubky-dispatch-origin`: the Dispatch to enroll the identity at when it has none yet.
 //!
