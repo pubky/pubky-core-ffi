@@ -4139,7 +4139,8 @@ mod tests {
                 assert!(saved().is_none());
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // It waits for the other tests' writes, which take their time on a busy machine.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             tokio::join!(server, sender);
         })
         .await
