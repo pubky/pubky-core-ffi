@@ -792,6 +792,13 @@ async fn approve_open(
     }
     mark_enrolled(store, identity).map_err(pending_error)?;
     save_origin(store, identity, signer, None).map_err(pending_error)?;
+    // An app the user disconnected keeps its label until the Dispatch took the revocation: try
+    // that again first, before the review, which it changes.
+    let body = request.app_request.body();
+    while let Some(LabelHolder::Leaving(client_id)) = label_holder(signer, store, identity, body)? {
+        revoke_kept(signer, store, identity, &client_id, true, pieces).await?;
+        signer.resume().await.map_err(signer_error)?;
+    }
     if earlier.has_approval() {
         return match resume_one(signer, keypair, store, identity, request, earlier, pieces).await? {
             true => Ok(()),
@@ -897,7 +904,12 @@ async fn resume_open(
             return Err(failure.unwrap_or_else(|| signer_error(error)));
         }
     }
-    for (hash, _) in pending(store, identity)? {
+    // No approval goes ahead of a revocation that failed.
+    let waiting = match failure {
+        Some(_) => Vec::new(),
+        None => pending(store, identity)?,
+    };
+    for (hash, _) in waiting {
         // The rows before may have taken a while: the user can have confirmed this one again.
         let kept = kept_approval(store, identity, &hash)?;
         match kept.as_ref().map(|kept| kept.grant) {
@@ -1085,10 +1097,18 @@ async fn approve(
     review: AppReview,
     pieces: &mut Abandoned,
 ) -> Result<ApprovedRequest, PubkyCoreError> {
-    if let Some(holder) = label_holder(signer, store, identity, request.app_request.body())? {
-        drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-        forget_unlisted(signer, store, identity, request)?;
-        return Err(refused(REFUSED_LABEL_TAKEN, &holder));
+    match label_holder(signer, store, identity, request.app_request.body())? {
+        Some(LabelHolder::Connected(client_id)) => {
+            drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+            forget_unlisted(signer, store, identity, request)?;
+            return Err(refused(REFUSED_LABEL_TAKEN, &client_id));
+        }
+        Some(LabelHolder::Leaving(_)) => {
+            return Err(pending_error(validation(
+                "the Dispatch still serves the disconnected app that holds this label",
+            )));
+        }
+        None => {}
     }
     let (client_id, app_id) = (&request.auth.client_id, review.app_id);
     let known = enrolled_apps(store, identity, client_id).map_err(pending_error)?;
@@ -1128,19 +1148,31 @@ async fn approve(
     }
 }
 
-/// The client ID of another connected app that holds a label `request` asks for and its own app
-/// doesn't hold yet. Payers tell shops apart by the label, so only one app may get it. An app the
-/// user revoked holds nothing, even while its revocation still waits for the Dispatch. Plain
-/// `paykit_request` counts as no label, though its app may ask for payments under each: the
-/// user's own wallet needs it.
+/// Another app that holds a label an app asks for.
+enum LabelHolder {
+    /// The client ID it is connected with.
+    Connected(String),
+    /// The client ID the user disconnected it by, though the Dispatch hasn't taken that yet.
+    Leaving(String),
+}
+
+/// The other app that holds a label `request` asks for and its own app doesn't hold yet. Payers
+/// tell shops apart by the label, so only one app may get it, and it keeps the label for as long
+/// as the Dispatch serves it. Plain `paykit_request` counts as no label, though its app may ask
+/// for payments under each: the user's own wallet needs it.
 fn label_holder(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &AppRequestBody,
-) -> Result<Option<String>, PubkyCoreError> {
+) -> Result<Option<LabelHolder>, PubkyCoreError> {
     let mut apps = signer.apps().map_err(signer_error)?;
-    apps.retain(|app| app.standing == AppStanding::Listed);
+    apps.retain(|app| {
+        matches!(
+            app.standing,
+            AppStanding::Listed | AppStanding::Revoking { at_dispatch: false }
+        )
+    });
     let holds = |app: &AppSummary, label: &String| {
         let cert = app.cert.as_ref();
         cert.is_some_and(|cert| cert.body().scopes.contains(label))
@@ -1149,16 +1181,26 @@ fn label_holder(
     let mut asked = request.scopes.clone();
     asked.retain(|scope| scope.starts_with(LABELLED_REQUEST));
     asked.retain(|label| !own.is_some_and(|own| holds(own, label)));
+    let revoking = revoking_apps(store, identity)?;
+    let mut leaving = None;
     for app in &apps {
-        if asked.iter().any(|label| holds(app, label)) && !revoked(store, identity, &app.app_id)? {
-            let known = scan_all(store, &apps_ns(identity))?
-                .into_iter()
-                .find(|(_, app_ids)| app_ids.as_chunks::<16>().0.contains(&app.app_id))
-                .and_then(|(client_id, _)| String::from_utf8(client_id).ok());
-            return Ok(Some(known.unwrap_or_default()));
+        if !asked.iter().any(|label| holds(app, label)) {
+            continue;
+        }
+        let mut clients: Vec<String> = scan_all(store, &apps_ns(identity))?
+            .into_iter()
+            .filter(|(_, app_ids)| app_ids.as_chunks::<16>().0.contains(&app.app_id))
+            .filter_map(|(client_id, _)| String::from_utf8(client_id).ok())
+            .collect();
+        match clients.iter().position(|id| revoking.contains(id)) {
+            Some(at) => leaving = Some(LabelHolder::Leaving(clients.swap_remove(at))),
+            None => {
+                let known = clients.into_iter().next().unwrap_or_default();
+                return Ok(Some(LabelHolder::Connected(known)));
+            }
         }
     }
-    Ok(None)
+    Ok(leaving)
 }
 
 /// Go on with `work` only while the approval holds: within its hour, and with its app not
@@ -5308,16 +5350,9 @@ mod tests {
             assert_eq!(enrolled(), ["other.example", "shop.example"]);
             assert_eq!(signer.apps().unwrap().len(), 2);
 
-            // Disconnected, its label is free at once: the same link connects.
+            // Disconnected, its label is free: the same link connects.
             put_revoking(&store, &identity, "shop.example", true).unwrap();
-            mark_revoked(&store, &identity, &[shop.app_id_bytes()]).unwrap();
             assert_eq!(enrolled(), ["other.example"]);
-            let request = EnrollmentRequest::parse(&back).unwrap();
-            let body = request.app_request.body();
-            assert_eq!(
-                label_holder(&signer, &store, &identity, body).unwrap(),
-                None
-            );
             revoke_open(
                 &mut signer,
                 &store,
@@ -5336,6 +5371,106 @@ mod tests {
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn a_label_stays_with_its_app_until_the_dispatch_took_the_revocation() {
+        use pubky_dispatch_core::keys::AppKeys;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-held-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let (relay, _) = loopback_relay().await;
+        let [shop, other] = [(); 2].map(|()| AppKeys::generate().unwrap());
+        let link = |keys: &AppKeys, client: &str| {
+            let (link, _) = app_link(keys, client, &SHOP);
+            link.replace("https://httprelay.pubky.app/inbox/", &relay)
+        };
+        confirm_and_approve(&mut signer, &keypair, &store, &link(&shop, "shop.example"))
+            .await
+            .unwrap();
+        join(&dispatch, &shop, &signer);
+        let lose_revocation = || {
+            dispatch.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/revoke".into(),
+                after: 0,
+            });
+        };
+        let served = |signer: &Signer| -> Vec<[u8; 16]> {
+            let apps = signer.apps().unwrap();
+            let served = apps.iter().filter(|app| app.listed_cert.is_some());
+            served.map(|app| app.app_id).collect()
+        };
+
+        // The user disconnects the shop, but the Dispatch can't be reached.
+        put_revoking(&store, &identity, "shop.example", true).unwrap();
+        lose_revocation();
+        let pieces = &mut Vec::new();
+        revoke_open(&mut signer, &store, &identity, "shop.example", pieces)
+            .await
+            .unwrap_err();
+        // Another app asks for its label: the revocation is tried again, in vain.
+        lose_revocation();
+        let link = link(&other, "other.example");
+        let waits = confirm_and_approve(&mut signer, &keypair, &store, &link).await;
+        assert_eq!(served(&signer), [shop.app_id_bytes()]);
+        let error = waits.unwrap_err().to_string();
+        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        // The user tries once more: the shop is cut off first.
+        confirm_and_approve(&mut signer, &keypair, &store, &link)
+            .await
+            .unwrap();
+        assert_eq!(served(&signer), [other.app_id_bytes()]);
+        assert!(!revoking(&store, &identity, "shop.example").unwrap());
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_resume_signs_no_approval_while_a_revocation_fails() {
+        use pubky_dispatch_core::keys::AppKeys;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-first-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let (relay, _) = loopback_relay().await;
+        let [shop, other] = [(); 2].map(|()| AppKeys::generate().unwrap());
+        let link = |keys: &AppKeys, client: &str| {
+            let (link, _) = app_link(keys, client, &["paykit_pay", "paykit_contacts"]);
+            link.replace("https://httprelay.pubky.app/inbox/", &relay)
+        };
+        confirm_and_approve(&mut signer, &keypair, &store, &link(&shop, "shop.example"))
+            .await
+            .unwrap();
+        join(&dispatch, &shop, &signer);
+        confirm(&signer, &store, &identity, &link(&other, "other.example")).unwrap();
+        put_revoking(&store, &identity, "shop.example", true).unwrap();
+        dispatch.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+
+        let pieces = &mut Vec::new();
+        let failed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+        let error = failed.unwrap_err().to_string();
+        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        let signed = |signer: &Signer| {
+            let apps = signer.apps().unwrap();
+            apps.iter().any(|app| app.app_id == other.app_id_bytes())
+        };
+        assert!(!signed(&signer));
+        // It is still kept, for the resume that gets the revocation through.
+        let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+        assert_eq!(resumed.unwrap(), 1);
+        assert!(signed(&signer));
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

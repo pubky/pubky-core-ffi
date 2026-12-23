@@ -156,8 +156,9 @@ request of another app for the same label is refused with
 `dispatch-refused/label-taken: <client ID of the connected app>`. The user
 revokes that app first, with `dispatch_revoke_app`. It may never have used
 its approval, and the Homeserver doesn't list it then:
-`dispatch_enrolled_apps` does. An app that already has the label can always
-renew with it. After a recovery with the identity key alone, the signer may not
+`dispatch_enrolled_apps` does. Until the Dispatch took that revocation, the
+label isn't free: a request for it is kept and answers `dispatch-pending/retry`.
+An app that already has the label can always renew with it. After a recovery with the identity key alone, the signer may not
 know the labels of the apps connected before, and such a request isn't refused.
 
 The label protects against another shop, not against a wallet: an app with plain
