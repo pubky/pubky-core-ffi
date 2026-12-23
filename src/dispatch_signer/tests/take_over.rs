@@ -217,6 +217,31 @@ async fn a_kept_revocation_reaches_every_app_that_a_take_over_inherits() {
 }
 
 #[tokio::test]
+async fn an_app_that_the_install_before_revoked_is_not_enrolled_after_a_take_over() {
+    let mut enrolled = Enrolled::new(true).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let gone = enrolled.connect("gone.example").await;
+    enrolled.restored(&store, "first").await;
+    let known = enrolled_apps(&store, &identity, "gone.example").unwrap();
+    assert_eq!(known, [gone]);
+    // The other one takes it back and revokes both apps. One connects again.
+    enrolled = take_back(enrolled).await;
+    for app_id in [enrolled.app_id, gone] {
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        let revoked = enrolled.first.revoke(app_id, None, confirmed).await;
+        revoked.unwrap();
+    }
+    let again = enrolled.connect("to.bitkit").await;
+
+    assert!(enrolled.restored(&store, "again").await.is_empty());
+    let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
+    assert_eq!(known, [again]);
+    let known = enrolled_apps(&store, &identity, "gone.example").unwrap();
+    assert!(known.is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn a_take_over_by_an_install_that_signed_before_is_finished_or_undone_at_the_next_start() {
     restore::dispatch_lost(true, true).await;
 }

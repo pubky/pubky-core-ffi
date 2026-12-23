@@ -433,9 +433,9 @@ async fn carry_out(
     Ok(restored.map(|signer| *here = Some(signer)))
 }
 
-/// Note what approvals on this device would have noted: the enrollment, and the App IDs of each
-/// client. Returns the clients whose app a recovery with the key alone revoked, until the user
-/// connects them again.
+/// Note what approvals and revocations on this device would have noted: the enrollment, and the App
+/// IDs of each client. Returns the clients whose app a recovery with the key alone revoked, until
+/// the user connects them again.
 pub(super) fn note_restored(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -452,6 +452,14 @@ pub(super) fn note_restored(
     for app_id in &listed {
         if let Some(client_id) = owner(grants, app_id) {
             remember_app(store, identity, client_id, *app_id)?;
+        }
+    }
+    for app in apps
+        .iter()
+        .filter(|app| app.standing == AppStanding::Removed)
+    {
+        for client_id in clients_of(store, identity, &app.app_id)? {
+            forget_app(store, identity, &client_id, app.app_id)?;
         }
     }
     let mut lost = apps_in(LOST_NS, store, identity)?.unwrap_or_default();
