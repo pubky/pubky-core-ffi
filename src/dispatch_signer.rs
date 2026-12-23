@@ -57,6 +57,7 @@ use pubky_dispatch_core::records::{
 pub(super) use pubky_dispatch_core::records::{
     APPROVAL_CLAIM_TYPE as CLAIM_TYPE, CLAIM_PARAMETER as CLAIM_PARAM,
 };
+use pubky_dispatch_core::scopes::{MAX_SCOPES, MAX_SCOPE_PART};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     AddOutcome, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest, Homeserver,
@@ -82,6 +83,10 @@ use restore::{
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
+/// The longest app request in a link: two keys, a signature and the most scopes of the longest form,
+/// `name:<sub>`, each after a `.` (Dispatch wire 3.10.1).
+const MAX_APP_REQUEST: usize =
+    43 + 1 + 43 + 1 + 86 + MAX_SCOPES * (1 + MAX_SCOPE_PART + 1 + MAX_SCOPE_PART);
 /// The store namespace holding approvals the user confirmed and the app has not received yet,
 /// one per identity, keyed by request hash (signer host guide 3.2).
 const PENDING_NS: &str = "pubky-core-ffi/dispatch-pending/";
@@ -1846,6 +1851,10 @@ impl EnrollmentRequest {
 /// keys, the signature and the scopes, joined by `.`. The body is built again from both (Dispatch
 /// wire 3.10.1). `None` for any other form, such as the longer one of earlier versions.
 fn read_app_request(text: &str, auth: &AuthRequest) -> Option<SignedDoc> {
+    // Before anything is built from it. A dot precedes the bundle key, the signature and each scope.
+    if text.len() > MAX_APP_REQUEST || text.matches('.').count() > 2 + MAX_SCOPES {
+        return None;
+    }
     let mut parts = text.split('.');
     let signing_key = unb64_array(parts.next()?).ok()?;
     let bundle_key = unb64_array(parts.next()?).ok()?;
@@ -3679,6 +3688,28 @@ mod tests {
             request.origin.as_deref(),
             Some("https://dispatch.staging.pubky.app")
         );
+    }
+
+    #[test]
+    fn an_app_request_over_the_size_limits_of_the_dispatch_is_refused_as_one_that_cant_be_read() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let url = Url::parse(&link).unwrap();
+        let short = unique_query(&url, REQUEST_PARAM).unwrap().unwrap();
+        let fixed: Vec<&str> = short.split('.').take(3).collect();
+        let answer = |scopes: &str| {
+            let request = format!("{}{scopes}", fixed.join("."));
+            let error = EnrollmentRequest::parse(&link.replace(&short, &request));
+            error.err().unwrap().to_string()
+        };
+        let longest = format!(".{0}:{0}", "s".repeat(32));
+        for (scopes, code) in [
+            (longest.repeat(32), "dispatch-refused/signature: "),
+            (longest.repeat(32) + "s", "dispatch-refused/link: "),
+            (".s".repeat(33), "dispatch-refused/link: "),
+        ] {
+            let error = answer(&scopes);
+            assert!(error.contains(code), "{}: {error}", scopes.len());
+        }
     }
 
     #[test]
