@@ -62,8 +62,8 @@ use pubky_dispatch_core::scopes::{MAX_SCOPES, MAX_SCOPE_PART};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     AddOutcome, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest, Homeserver,
-    IdentityKeyring, IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv,
-    SignerError, SignerStatus, UserConfirmed, VaultError,
+    IdentityKeyring, IdentitySecret, Protocols, RecordsFault, Refusal, SecretVault, Signer,
+    SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreError, StoreKey};
 use url::Url;
@@ -166,6 +166,10 @@ pub const REFUSED_RESTORE: &str = "restore";
 /// damaged. It stays so. With an empty folder and a new key, [`dispatch_restore`] sets the signer up
 /// again.
 pub const REFUSED_STORE: &str = "store";
+/// A newer version of the signer wrote this device's signer records, the signer's backup or
+/// `identity.json`. They are kept as they are: the user updates the app, and the updated one makes
+/// the same call. A revocation stays kept, and can have reached the Dispatch already.
+pub const REFUSED_UPDATE: &str = "update-required";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
 pub const PENDING_RETRY: &str = "retry";
@@ -3408,14 +3412,13 @@ fn refusal_code(error: &SignerError) -> Option<&'static str> {
         SignerError::Refused(Refusal::FirstAccountPresent) => REFUSED_FIRST_ACCOUNT_PRESENT,
         SignerError::Refused(Refusal::FirstEnrollmentHeld) => REFUSED_FIRST_ENROLLMENT_CHANGED,
         SignerError::Store(StoreError::Corrupt) => REFUSED_STORE,
+        SignerError::Records(RecordsFault::InvalidHeader)
+        | SignerError::Refused(Refusal::WrittenByLaterVersion) => REFUSED_UPDATE,
         SignerError::Records(_)
         | SignerError::StoredData(_)
         | SignerError::Alarm(_)
         | SignerError::Refused(
-            Refusal::Erased
-            | Refusal::UnreadableBackup
-            | Refusal::HomeserverCopyUnreadable
-            | Refusal::WrittenByLaterVersion,
+            Refusal::Erased | Refusal::UnreadableBackup | Refusal::HomeserverCopyUnreadable,
         ) => REFUSED_RESTORE,
         _ => return None,
     })

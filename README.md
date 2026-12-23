@@ -234,8 +234,8 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-changed`,
-  `first-account-present`, `other-signer`, `label-taken`, `restore` or `store`. Show the
-  user why; no approval is kept.
+  `first-account-present`, `other-signer`, `label-taken`, `restore`, `store` or
+  `update-required`. Show the user why; no approval is kept.
 - `store` can come from every call: the store in `store_dir` was made with another key or
   is damaged, and stays so. Go on with an empty folder and a new key, and call
   `dispatch_restore`. An error without a code can clear up, as when the folder can't be
@@ -282,6 +282,11 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   enrollment, the Homeserver can hold a signer backup or an `identity.json` that can't be
   read: another install may have written it, so the user goes on there, or removes the file if
   no other install signs for the pubky.
+- The code `update-required` means that a newer version of the signer wrote this device's
+  records, the signer's backup or `identity.json`. Keep `store_dir` and `store_key`, and
+  tell the user to update the app: the updated one makes the same call. A revocation can
+  have reached the Dispatch already. It stays kept here, and `dispatch_resume` finishes it
+  after the update.
 - `dispatch_restore` and `dispatch_take_over_signing` answer `restore` also when the records
   are in the middle of another step, or when the Dispatch needs a newer signer or doesn't
   serve the account as the signed copies say. A Dispatch that is busy or fails for a moment

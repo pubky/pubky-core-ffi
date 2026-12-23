@@ -633,16 +633,23 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
 
 #[tokio::test]
 async fn records_that_cannot_be_read_are_left_as_they_are() {
-    for take_over in [false, true] {
+    for (take_over, later) in [(false, false), (false, true), (true, false), (true, true)] {
         let enrolled = Enrolled::new(take_over).await;
         let store = enrolled.store("after");
         enrolled.restored(&store, "before").await;
-        // As records of an earlier layout, which lack what a later one added.
+        // As records of an earlier layout, which lack what a later one added, or of a later version,
+        // which may have anything else in another form.
         let (records, key) = (format!("signer/{}", enrolled.identity()), b"state".to_vec());
         let state = store.get(&records, &key).unwrap().unwrap();
         let mut state: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&state).unwrap();
-        state.remove("backed_up").unwrap();
+        if later {
+            let version = state["v"].as_u64().unwrap();
+            state.insert("v".into(), (version + 1).into());
+            state.insert("identity".into(), "another form".into());
+        } else {
+            state.remove("backed_up").unwrap();
+        }
         let mut batch = WriteBatch::new();
         batch
             .put(&records, key, serde_json::to_vec(&state).unwrap())
@@ -653,14 +660,18 @@ async fn records_that_cannot_be_read_are_left_as_they_are() {
             [&records, &apps].map(|ns| scan_all(&store, ns).unwrap())
         };
         let (before, sent) = (saved(), enrolled.scripted.transport.requests().len());
+        let refusal = match later {
+            true => "dispatch-refused/update-required: ",
+            false => "dispatch-refused/restore: ",
+        };
 
         let env = enrolled.scripted.env(&store);
         let opened = open_signer(env, &enrolled.keypair).await;
         let error = opened.err().unwrap().to_string();
-        assert!(error.contains("dispatch-refused/restore: "), "{error}");
+        assert!(error.contains(refusal), "{error}");
         let (signer, signs) = enrolled.restore(&store, |_| None, |_| None).await;
         let error = signs.unwrap_err().to_string();
-        assert!(error.contains("dispatch-refused/restore: "), "{error}");
+        assert!(error.contains(refusal), "{error}");
         assert!(signer.is_none());
 
         assert_eq!(saved(), before);
@@ -1290,6 +1301,11 @@ fn only_a_failure_that_may_clear_up_is_worth_another_try() {
     }
     let error = restore_error(SignerError::Homeserver(offline())).to_string();
     assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    let error = restore_error(Refusal::WrittenByLaterVersion.into()).to_string();
+    assert!(
+        error.contains("dispatch-refused/update-required: "),
+        "{error}"
+    );
 }
 
 #[tokio::test]
