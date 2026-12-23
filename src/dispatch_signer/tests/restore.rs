@@ -1485,6 +1485,56 @@ async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_rest
 }
 
 #[tokio::test]
+async fn an_app_revoked_before_the_restore_that_brings_it_is_listed_and_can_be_revoked() {
+    let mut enrolled = Enrolled::new(false).await;
+    let (relay, _) = loopback_relay().await;
+    let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+    let app_id = keys.app_id_bytes();
+    let link = || {
+        let (link, hash) = app_link(&keys, "shop.example", &["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        (link, hash)
+    };
+    let first = enrolled.store("first");
+    confirm_and_approve(&mut enrolled.first, &enrolled.keypair, &first, &link().0)
+        .await
+        .unwrap();
+    join(&enrolled.scripted.dispatch, &keys, &enrolled.first);
+    let mut grant = enrolled.grants[0].clone();
+    grant.client_id = "shop.example".into();
+    grant.capabilities = format!("{}:rw", app_record_path(&app_id));
+    enrolled.grants.push(grant);
+
+    // This install has no signer yet, so revoking the app only drops its new request here.
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let (link, hash) = link();
+    save_pending(&store, &identity, &hash, &Pending::confirmed(&link)).unwrap();
+    assert!(enrolled.revokes(&store, "shop.example").await.unwrap());
+    assert!(enrolled.restored(&store, "revoked before").await.is_empty());
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    let mut listed = enrolled.lists("after");
+    listed.sort();
+    assert_eq!(listed, ["shop.example", "to.bitkit"]);
+
+    // Not while the revocation is under way.
+    enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    let waits = enrolled.revokes(&store, "shop.example").await;
+    waits.unwrap_err();
+    assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    enrolled.assert_removed(&app_id, "after the restore");
+    assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn a_client_that_may_only_read_an_apps_record_is_not_taken_for_the_app() {
     let mut enrolled = Enrolled::new(false).await;
     let apps = enrolled.first.apps().unwrap();

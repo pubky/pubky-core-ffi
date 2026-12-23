@@ -603,15 +603,20 @@ pub fn dispatch_enrolled_apps(
     let store = open_store(&store_dir, &store_key)?;
     // A record that goes meanwhile takes along what says that it was never signed.
     let _kept = kept_lock();
+    // An app that is being revoked under another of its client IDs is on its way out, too. One that
+    // was revoked before isn't hidden: a restore can bring it back.
+    let mut leaving = Vec::new();
+    for client_id in revoking_apps(&store, &identity)? {
+        leaving.extend(enrolled_apps(&store, &identity, &client_id)?);
+    }
     let mut enrolled = Vec::new();
     for (client_id, app_ids) in scan_all(&store, &apps_ns(&identity))? {
         let client_id = String::from_utf8(client_id)
             .map_err(|_| validation("an enrolled app's client ID isn't text"))?;
         let mut connected = false;
         for app_id in app_ids.as_chunks::<16>().0 {
-            // An app that is being revoked under another of its client IDs is on its way out, too.
-            connected |= was_signed(&store, &identity, &client_id, app_id)?
-                && !revoked(&store, &identity, app_id)?;
+            connected |=
+                was_signed(&store, &identity, &client_id, app_id)? && !leaving.contains(app_id);
         }
         if connected && !revoking(&store, &identity, &client_id)? {
             enrolled.push(client_id);
