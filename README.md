@@ -148,8 +148,10 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 ## Approving a Paykit enrollment
 
 An app asks through its shared-secret `signin_grant` link and reads the
-approval with Paykit. This library is the signer's side. The link's relay
-must be a retained HTTP(S) inbox ending in `/inbox` or `/inbox/`.
+approval with Paykit: `dispatch_auth_url`, `dispatch_await_approval` and
+`dispatch_ack_approval` in its Kotlin and Swift bindings. This library is the
+signer's side. The link's relay must be a retained HTTP(S) inbox ending in
+`/inbox` or `/inbox/`.
 
 A shop's label (`paykit_request:<label>`) belongs to one connected app. A
 request of another app for the same label is refused with
