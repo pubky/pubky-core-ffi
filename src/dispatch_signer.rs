@@ -412,6 +412,9 @@ pub fn dispatch_approve_request(
 /// identity with a [`dispatch_install_id`], success also says that this install signs for it: while
 /// another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
 /// the identity ended before that, success only says that nothing is left to do until the next one.
+///
+/// What may clear up answers `dispatch-pending/retry` or `dispatch-pending/clock`, also when no
+/// approval is kept: call it again later.
 #[uniffi::export]
 pub fn dispatch_resume(
     secret_key: String,
@@ -491,8 +494,8 @@ pub fn dispatch_resume(
 ///
 /// After an error or an interruption, call it again: it finishes what it started. So does the next
 /// [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;
-/// `reconnect` then comes with the next call of this one. After `signing`, read
-/// [`dispatch_install_id`] again.
+/// `reconnect` then comes with the next call of this one. Read [`dispatch_install_id`] after each
+/// call, also after one that failed.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_restore(
     secret_key: String,
