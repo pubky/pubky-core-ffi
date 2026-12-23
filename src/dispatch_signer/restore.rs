@@ -173,7 +173,7 @@ pub(super) async fn finish_restored(
         && matches!(signer.status(), SignerStatus::ManagedBy { .. })
     {
         keep_lost(store, identity)?;
-        end_unfinished(store, identity, true)?;
+        end_unfinished(store, identity)?;
     }
     resumed.map_err(signer_error)?;
     if signer.status() == SignerStatus::Signing {
@@ -199,16 +199,18 @@ pub(super) fn restoring(
 }
 
 /// Nothing of an unfinished call goes on, and the user may leave it at that. Only a revocation that
-/// waits for one that was `interrupted` before goes on waiting until a restore is finished: before
-/// that nobody knows whether its app is still enrolled.
-fn end_unfinished(
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    interrupted: bool,
-) -> Result<(), PubkyCoreError> {
+/// came until now goes on waiting until a restore is finished: before that nobody knows whether its
+/// app is still enrolled. One without a signed approval needs no restore.
+fn end_unfinished(store: &Arc<SqliteStore>, identity: &str) -> Result<(), PubkyCoreError> {
     let _kept = kept_lock();
-    let waits =
-        interrupted && unfinished(store, identity)? && !revoking_apps(store, identity)?.is_empty();
+    let mut waits = false;
+    if unfinished(store, identity)? {
+        for client_id in revoking_apps(store, identity)? {
+            for app_id in enrolled_apps(store, identity, &client_id)? {
+                waits |= was_signed(store, identity, &client_id, &app_id)?;
+            }
+        }
+    }
     // It revokes no app any more.
     let lost: Option<&[[u8; 16]]> = waits.then_some(&[]);
     put_apps(RESTORING_NS, store, identity, lost)
@@ -235,7 +237,7 @@ async fn go_on(
             }
         }
         if recovering {
-            end_unfinished(store, identity, true)?;
+            end_unfinished(store, identity)?;
         }
         resumed = signer.resume().await;
     }
@@ -257,11 +259,9 @@ pub(super) async fn restore(
     grants: &[GrantInfo],
     confirmed: Option<&str>,
 ) -> Result<Signs, PubkyCoreError> {
-    let identity = &keypair.public_key().z32();
-    let interrupted = unfinished(store, identity)?;
     let signs = make_signer(here, env, store, keypair, replaces, grants, confirmed).await?;
     if signs != Signs::This {
-        end_unfinished(store, identity, interrupted)?;
+        end_unfinished(store, &keypair.public_key().z32())?;
     }
     Ok(signs)
 }
