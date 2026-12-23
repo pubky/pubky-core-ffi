@@ -448,9 +448,10 @@ pub fn dispatch_resume(
 /// the identity in this app, or signing in with it.
 ///
 /// It restores only when the newest `identity.json` names `remembered`, the ID that
-/// [`dispatch_install_id`] gave before, or this install. The signer's backup is used. Only when that
-/// is missing, unreadable or still stale at a second try does it go on with the identity key alone.
-/// That can revoke connected apps, and then it asks first.
+/// [`dispatch_install_id`] gave before, or this install. One that never got to the Homeserver counts
+/// too, as long as the signer's backup did: it is published then. The signer's backup is used. Only
+/// when that is missing, unreadable or still stale at a second try does it go on with the identity
+/// key alone. That can revoke connected apps, and then it asks first.
 ///
 /// Returns JSON:
 /// - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;

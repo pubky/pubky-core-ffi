@@ -364,6 +364,57 @@ async fn only_the_remembered_install_is_restored_and_its_app_stays_connected() {
 }
 
 #[tokio::test]
+async fn an_account_that_was_never_published_is_restored_and_published() {
+    // The first approval stopped between the signer's backup and `identity.json`, and the records
+    // got lost. Nobody else can finish it, and no approval can: the account is there.
+    for take_over in [false, true] {
+        let keypair = Keypair::random();
+        let (scripted, identity) = (Scripted::new(&keypair), keypair.public_key());
+        let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+        let store = |name| open_store(dir.join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (first, other) = (store("first"), store("other"));
+        scripted
+            .create(&first, &keypair)
+            .await
+            .close()
+            .await
+            .unwrap();
+        let mut env = scripted.env(&first);
+        env.homeserver = Arc::new(Faulty {
+            real: env.homeserver.clone(),
+            read: |_: &str| None,
+            write: |path: &str| (path == IDENTITY_PATH).then_some(Failed::Unsent),
+        });
+        let mut signer = Signer::open(env, keyring(&keypair).unwrap()).await.unwrap();
+        signer.resume().await.unwrap_err();
+        let first = signer.install_id();
+        signer.close().await.unwrap();
+        let published = || scripted.files.file(identity.to_bytes(), IDENTITY_PATH);
+        assert!(published().is_none());
+
+        let mut signer = scripted.create(&other, &keypair).await;
+        let _ = signer.resume().await;
+        assert_eq!(signer.status(), SignerStatus::FirstAccountPresent);
+        signer.close().await.unwrap();
+
+        let store = store("after");
+        let env = scripted.env(&store);
+        let (mut here, unknown) = (None, Replaces::Remembered(None));
+        let signs = restore(&mut here, &env, &store, &keypair, &unknown, &[], None).await;
+        assert_eq!(signs.unwrap(), Signs::Other);
+        let replaces = match take_over {
+            true => Replaces::Any,
+            false => Replaces::Remembered(Some(hex::encode(first))),
+        };
+        let signs = restore(&mut here, &env, &store, &keypair, &replaces, &[], None).await;
+        assert_eq!(signs.unwrap(), Signs::This);
+        assert!(published().is_some());
+        here.unwrap().close().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
 async fn an_identity_without_a_dispatch_account_has_nothing_to_restore() {
     let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
     let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
