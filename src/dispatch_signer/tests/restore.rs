@@ -1,7 +1,7 @@
 use pubky::GrantInfo;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH, SIGNER_BACKUP_PATH};
-use pubky_dispatch_signer::KeyRecoveryStop;
+use pubky_dispatch_signer::{BackupFound, KeyRecoveryStop};
 
 use super::*;
 use crate::dispatch_signer::restore::{
@@ -67,7 +67,7 @@ pub(super) struct Enrolled {
     dir: PathBuf,
     pub(super) first: Signer,
     pub(super) app_id: [u8; 16],
-    grants: Vec<GrantInfo>,
+    pub(super) grants: Vec<GrantInfo>,
     take_over: bool,
 }
 
@@ -83,34 +83,89 @@ impl Enrolled {
         let store = open_store(dir.join("first").to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let mut first = scripted.create(&store, &keypair).await;
         first.resume().await.unwrap();
-        let (relay, _) = loopback_relay().await;
-        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
-        let (link, _) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
-        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
-        confirm_and_approve(&mut first, &keypair, &store, &link)
-            .await
-            .unwrap();
-        join(&scripted.dispatch, &keys, &first);
-        let app_id = keys.app_id_bytes();
-        let grant = |client_id: &str, issued_at| GrantInfo {
-            grant_id: pubky::GrantId::generate(),
-            client_id: client_id.into(),
-            capabilities: format!("/pub/x/:r,{}:rw", app_record_path(&app_id)),
-            issued_at,
-            expires_at: 0,
-            kind: Default::default(),
-            parent_id: None,
-        };
-        let grants = vec![grant("copies.the.path", 20), grant("to.bitkit", 10)];
-        Self {
+        let mut enrolled = Self {
             scripted,
             keypair,
             dir,
             first,
-            app_id,
-            grants,
+            app_id: [0; 16],
+            grants: Vec::new(),
             take_over,
-        }
+        };
+        enrolled.app_id = enrolled.connect("to.bitkit").await;
+        let mut copied = enrolled.grants[0].clone();
+        copied.client_id = "copies.the.path".into();
+        copied.issued_at += 10;
+        enrolled.grants.insert(0, copied);
+        enrolled
+    }
+
+    /// The app `client_id` connects at the install `first`, with a new App ID.
+    pub(super) async fn connect(&mut self, client_id: &str) -> [u8; 16] {
+        let (relay, _) = loopback_relay().await;
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let (link, _) = app_link(&keys, client_id, &["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        let store = self.store("first");
+        confirm_and_approve(&mut self.first, &self.keypair, &store, &link)
+            .await
+            .unwrap();
+        join(&self.scripted.dispatch, &keys, &self.first);
+        let app_id = keys.app_id_bytes();
+        self.grants.push(GrantInfo {
+            grant_id: pubky::GrantId::generate(),
+            client_id: client_id.into(),
+            capabilities: format!("/pub/x/:r,{}:rw", app_record_path(&app_id)),
+            issued_at: 10,
+            expires_at: 0,
+            kind: Default::default(),
+            parent_id: None,
+        });
+        app_id
+    }
+
+    /// The signer that `store` holds.
+    pub(super) async fn open(&self, store: &Arc<SqliteStore>) -> Result<Signer, SignerError> {
+        let env = self.scripted.env(store);
+        Signer::open(env, keyring(&self.keypair).unwrap()).await
+    }
+
+    /// The signer that `store` holds, while there is still no backup, as for
+    /// [`Enrolled::key_alone`]. With one, a recovery with the key alone would be outdated.
+    pub(super) async fn open_key_alone(
+        &self,
+        store: &Arc<SqliteStore>,
+    ) -> Result<Signer, SignerError> {
+        let env = self.env(store, no_backup, |_| None);
+        Signer::open(env, keyring(&self.keypair).unwrap()).await
+    }
+
+    fn env(
+        &self,
+        store: &Arc<SqliteStore>,
+        read: impl Fn(&str) -> Option<Read> + Send + Sync + 'static,
+        write: impl Fn(&str) -> Option<Failed> + Send + Sync + 'static,
+    ) -> SignerEnv {
+        let mut env = self.scripted.env(store);
+        env.homeserver = Arc::new(Faulty {
+            real: env.homeserver.clone(),
+            read,
+            write,
+        });
+        env
+    }
+
+    /// The next start of the app: what [`dispatch_resume`] does with the signer it opened.
+    pub(super) async fn resumed(
+        &self,
+        store: &Arc<SqliteStore>,
+        signer: &mut Signer,
+    ) -> Result<u32, PubkyCoreError> {
+        let (identity, pieces) = (self.identity(), &mut Vec::new());
+        let grants = async || Ok(self.grants.clone());
+        let restored = finish_restored(store, &identity, signer, grants).await;
+        let resumed = resume_open(signer, &self.keypair, store, &identity, pieces).await;
+        resumed.and_then(|delivered| restored.map(|()| delivered))
     }
 
     pub(super) fn store(&self, name: &str) -> Arc<SqliteStore> {
@@ -124,12 +179,12 @@ impl Enrolled {
         survey.unwrap().signer
     }
 
-    fn identity(&self) -> String {
+    pub(super) fn identity(&self) -> String {
         self.keypair.public_key().z32()
     }
 
     /// Restore on `store`, with some answers of the Homeserver replaced.
-    async fn restore(
+    pub(super) async fn restore(
         &self,
         store: &Arc<SqliteStore>,
         read: impl Fn(&str) -> Option<Read> + Send + Sync + 'static,
@@ -155,12 +210,7 @@ impl Enrolled {
         read: impl Fn(&str) -> Option<Read> + Send + Sync + 'static,
         write: impl Fn(&str) -> Option<Failed> + Send + Sync + 'static,
     ) -> (Option<Signer>, Result<Signs, PubkyCoreError>) {
-        let mut env = self.scripted.env(store);
-        env.homeserver = Arc::new(Faulty {
-            real: env.homeserver.clone(),
-            read,
-            write,
-        });
+        let env = self.env(store, read, write);
         let mut here = None;
         let replaces = match self.take_over {
             true => Replaces::Any,
@@ -186,8 +236,24 @@ impl Enrolled {
         assert_eq!(signer.status(), SignerStatus::Signing, "{label}");
         assert_eq!(self.named().await, signer.install_id(), "{label}");
         let reconnect = note_restored(store, &self.identity(), &signer, &self.grants).unwrap();
+        self.assert_backed_up(label).await;
         signer.close().await.unwrap();
         reconnect
+    }
+
+    /// The backup is the one of the signer's newest version, so the next restore can use it.
+    async fn assert_backed_up(&self, label: &str) {
+        let env = self.scripted.env(&self.store("reader"));
+        let survey = Signer::survey_key_recovery_new(env, keyring(&self.keypair).unwrap()).await;
+        assert_eq!(survey.unwrap().backup, BackupFound::Matches, "{label}");
+    }
+
+    /// The Dispatch serves the app no more, and `identity.json` doesn't list it.
+    pub(super) fn assert_removed(&self, app_id: &[u8; 16], label: &str) {
+        let dispatch = &self.scripted.dispatch;
+        assert!(dispatch.app(app_id).revoked_at.is_some(), "{label}");
+        let doc = dispatch.identity_doc().unwrap();
+        assert!(doc.listed_cert(app_id).is_none(), "{label}");
     }
 
     /// The app is as it was: the Dispatch serves it, and the install on `store` can revoke it.
@@ -265,13 +331,19 @@ fn no_backup(path: &str) -> Option<Read> {
 }
 
 /// What the user is shown before the key alone goes on: the app would be lost.
-pub(super) fn shown(signs: Result<Signs, PubkyCoreError>, enrolled: &Enrolled) -> String {
+pub(super) fn shown(signs: Result<Signs, PubkyCoreError>, app_id: [u8; 16]) -> String {
     match signs.unwrap() {
         Signs::Losing { lost, survey } => {
-            assert_eq!(lost, [enrolled.app_id]);
+            assert_eq!(lost, [app_id]);
             survey
         }
         signs => panic!("{signs:?}"),
+    }
+}
+
+pub(super) async fn close_any(signer: Option<Signer>) {
+    if let Some(signer) = signer {
+        signer.close().await.unwrap();
     }
 }
 
@@ -292,7 +364,7 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
             let restored = enrolled.restore_confirmed(&store, confirmed, read.clone(), |_| None);
             let (signer, signs) = restored.await;
             assert!(signer.is_none());
-            let now = shown(signs, &enrolled);
+            let now = shown(signs, enrolled.app_id);
             assert!(survey.is_none_or(|before| before == now));
             survey = Some(now);
         }
@@ -366,46 +438,85 @@ async fn an_app_revoked_before_a_restore_is_not_to_connect_again() {
 
 #[tokio::test]
 async fn an_accepted_loss_that_was_interrupted_is_finished_or_asked_again() {
-    accepted_loss_interrupted(false).await;
+    accepted_loss_interrupted(false, false).await;
 }
 
-pub(super) async fn accepted_loss_interrupted(take_over: bool) {
+/// `signed_before` as for [`dispatch_lost`]: an app that connected since would be lost.
+pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bool) {
     let unreachable = |path, after| Fault::Unreachable { path, after };
     let answer_lost = |path, after| Fault::LoseAnswerAfter { path, after };
     let faults: [(&str, MakeFault); 2] =
         [("unreachable", unreachable), ("answer lost", answer_lost)];
     for (name, fault) in faults {
-        let mut stopped = 0;
+        let (mut stopped, mut pending) = (0, 0);
+        // At each of its requests in turn. The next try fails at its first one, too.
         for after in 0.. {
-            let label = format!("{name} at {after}");
-            let enrolled = Enrolled::new(take_over).await;
+            let mut enrolled = Enrolled::new(take_over).await;
             let store = enrolled.store("after");
-            let survey = shown(enrolled.key_alone(&store, None).await.1, &enrolled);
+            let mut lost = (enrolled.app_id, "to.bitkit");
+            if signed_before {
+                assert!(enrolled.restored(&store, name).await.is_empty());
+                enrolled = super::take_over::take_back(enrolled).await;
+                lost = (enrolled.connect("late.example").await, "late.example");
+                // It knows that it doesn't sign any more.
+                let mut signer = enrolled.open(&store).await.unwrap();
+                signer.run_due().await.unwrap_err();
+                signer.close().await.unwrap();
+            }
+            let (signer, signs) = enrolled.key_alone(&store, None).await;
+            let survey = shown(signs, lost.0);
+            close_any(signer).await;
             let fault = fault(String::new(), after);
             enrolled.scripted.dispatch.fail_next(fault);
             let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
-            if let Some(signer) = signer {
-                signer.close().await.unwrap();
-            }
+            close_any(signer).await;
             if signs.is_ok() {
                 enrolled.end().await;
                 break;
             }
             stopped += 1;
-            let (mut signer, mut signs) = enrolled.key_alone(&store, Some(&survey)).await;
-            if let Ok(Signs::Losing { survey, .. }) = &signs {
-                let survey = survey.clone();
-                if let Some(signer) = signer {
+            let fault = unreachable(String::new(), 0);
+            enrolled.scripted.dispatch.fail_next(fault);
+            let (signer, _) = enrolled.key_alone(&store, Some(&survey)).await;
+            let recovery = signer.as_ref().and_then(Signer::pending_key_recovery);
+            pending += usize::from(recovery.is_some());
+            close_any(signer).await;
+
+            // Whether the app starts again or the user taps again, all of it is finished.
+            for starts in [true, false] {
+                let label = format!("{name} at {after}, starts: {starts}");
+                let signer = match starts {
+                    true => match enrolled.open_key_alone(&store).await {
+                        Ok(mut signer) => {
+                            let _ = enrolled.resumed(&store, &mut signer).await;
+                            signer
+                        }
+                        // Stopped before anything was kept.
+                        Err(SignerError::Refused(Refusal::NotSetUp)) => continue,
+                        Err(error) => panic!("{label}: {error}"),
+                    },
+                    false => {
+                        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+                        assert_eq!(signs.unwrap(), Signs::This, "{label}");
+                        signer.unwrap()
+                    }
+                };
+                // Stopped before anything was kept, too.
+                if starts && matches!(signer.status(), SignerStatus::ManagedBy { .. }) {
                     signer.close().await.unwrap();
+                    continue;
                 }
-                (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+                enrolled.assert_removed(&lost.0, &label);
+                let reconnect = enrolled.signs(&store, signer, &label).await;
+                assert_eq!(reconnect, [lost.1], "{label}");
             }
-            assert_eq!(signs.unwrap(), Signs::This, "{label}");
-            let reconnect = enrolled.signs(&store, signer.unwrap(), &label).await;
-            assert_eq!(reconnect, ["to.bitkit"], "{label}");
             enrolled.end().await;
         }
         assert!(stopped > 2, "{name}: {stopped}");
+        assert!(
+            pending > 0,
+            "{name}: no try failed before the recovery signed"
+        );
     }
 }
 
@@ -453,23 +564,14 @@ async fn a_resume_that_finishes_a_restore_knows_its_apps() {
     if let Some(signer) = signer {
         signer.close().await.unwrap();
     }
-    let env = enrolled.scripted.env(&store);
-    let mut signer = Signer::open(env, keyring(&enrolled.keypair).unwrap())
-        .await
-        .unwrap();
-    let (keypair, pieces) = (&enrolled.keypair, &mut Vec::new());
-    resume_open(&mut signer, keypair, &store, &identity, pieces)
-        .await
-        .unwrap();
+    let mut signer = enrolled.open(&store).await.unwrap();
     // The grants can't be read the first time. After that there is nothing left to finish.
     let failed = async || Err(validation("offline"));
-    let finished = finish_restored(&store, &identity, &signer, failed).await;
+    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
     finished.unwrap_err();
-    let grants = async || Ok(enrolled.grants.clone());
-    let finished = finish_restored(&store, &identity, &signer, grants).await;
-    finished.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
     let again = async || panic!("it reads the grants again");
-    let finished = finish_restored(&store, &identity, &signer, again).await;
+    let finished = finish_restored(&store, &identity, &mut signer, again).await;
     finished.unwrap();
     signer.close().await.unwrap();
     enrolled.assert_connected(&store, "resumed");

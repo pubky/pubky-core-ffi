@@ -143,17 +143,51 @@ pub(super) async fn active_grants(home: &RootHomeserver) -> Result<Vec<GrantInfo
     grants.map_err(pending_error)
 }
 
-/// After a resume: finish a call of [`restore_signer`] that was interrupted once this install was
-/// the signer. Its caller may never repeat it.
+/// Before any other work with the signer: finish a call of [`restore_signer`] that was interrupted.
+/// Its caller may never repeat it.
 pub(super) async fn finish_restored(
     store: &Arc<SqliteStore>,
     identity: &str,
-    signer: &Signer,
+    signer: &mut Signer,
     grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
 ) -> Result<(), PubkyCoreError> {
-    let restored = apps_in(RESTORING_NS, store, identity)?;
-    if restored.is_some() && signer.status() == SignerStatus::Signing {
+    if !restoring(store, identity, signer)? {
+        return Ok(());
+    }
+    go_on(signer, true).await.map_err(signer_error)?;
+    if signer.status() == SignerStatus::Signing {
         note_restored(store, identity, signer, &grants().await?)?;
+    }
+    Ok(())
+}
+
+/// Whether a call of [`restore_signer`] was interrupted once the signer's records had it. Until it
+/// is finished, the clients of the apps it took over aren't known.
+fn restoring(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &Signer,
+) -> Result<bool, PubkyCoreError> {
+    let begun = signer.status() == SignerStatus::Signing || signer.pending_key_recovery().is_some();
+    Ok(begun && apps_in(RESTORING_NS, store, identity)?.is_some())
+}
+
+/// Finish the signer's own work and, when that is `restoring`, what an uninterrupted recovery with
+/// the key alone ends with: the lost apps go from the Dispatch, and only then the signer can write
+/// its backup. A recovery that no longer fits the account hasn't signed anything: it is ended, and
+/// the signer stands where it did before.
+async fn go_on(signer: &mut Signer, restoring: bool) -> Result<(), SignerError> {
+    let mut resumed = signer.resume().await;
+    if resumed.as_ref().is_err_and(outdated) {
+        if signer.pending_key_recovery().is_some() {
+            let confirmed = UserConfirmed::shown_and_confirmed();
+            signer.cancel_key_recovery(confirmed).await?;
+        }
+        resumed = signer.resume().await;
+    }
+    resumed?;
+    if restoring && signer.status() == SignerStatus::Signing {
+        signer.complete_removals().await?;
     }
     Ok(())
 }
@@ -177,45 +211,46 @@ pub(super) async fn restore(
     env.homeserver = backup.clone();
     let env = &env;
     let identity = &keypair.public_key().z32();
-    let mut started_over = false;
-    let signing = loop {
-        *here = match Signer::open(env.clone(), keyring(keypair)?).await {
-            Ok(signer) => Some(signer),
-            Err(SignerError::Refused(Refusal::NotSetUp)) => None,
-            Err(error) => return Err(restore_error(error)),
-        };
-        let Some(signer) = here else { break false };
-        let resumed = signer.resume().await;
-        // A recovery with the key alone was interrupted, and the account changed since. It
-        // hasn't signed anything: end it, and read what there is now.
-        if !started_over && resumed.as_ref().is_err_and(outdated) {
-            started_over = true;
-            if signer.pending_key_recovery().is_some() {
-                let confirmed = UserConfirmed::shown_and_confirmed();
-                let ended = signer.cancel_key_recovery(confirmed).await;
-                ended.map_err(restore_error)?;
-            }
-            if let Some(signer) = here.take() {
-                signer.close().await.map_err(restore_error)?;
-            }
-            continue;
+    *here = match Signer::open(env.clone(), keyring(keypair)?).await {
+        Ok(signer) => Some(signer),
+        Err(SignerError::Refused(Refusal::NotSetUp)) => None,
+        Err(error) => return Err(restore_error(error)),
+    };
+    let mut resumed = Ok(());
+    if let Some(signer) = here {
+        let restoring = restoring(store, identity, signer)?;
+        resumed = go_on(signer, restoring).await;
+    }
+    // The recovery it ended was all that this store held.
+    if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {
+        if let Some(signer) = here.take() {
+            signer.close().await.map_err(restore_error)?;
         }
-        match signer.status() {
+    }
+    let signing = match here {
+        None => false,
+        Some(signer) => match signer.status() {
             // Its own work comes first. Whether it still is the signer, the survey says.
             SignerStatus::Signing => {
                 resumed.map_err(restore_error)?;
-                break true;
+                true
             }
             SignerStatus::ManagedBy { .. }
             | SignerStatus::FirstAccountPresent
-            | SignerStatus::RecordsBehind { .. } => break false,
+            | SignerStatus::RecordsBehind { .. } => {
+                // The interrupted recovery comes before a new one: it knows which apps it revokes.
+                if signer.pending_key_recovery().is_some() {
+                    resumed.map_err(restore_error)?;
+                }
+                false
+            }
             _ => {
                 if matches!(replaces, Replaces::Any) && first_enrollment_changed(signer) {
                     return take_over_first_enrollment(signer, store, identity, confirmed).await;
                 }
                 return Err(stopped(signer, resumed.err()));
             }
-        }
+        },
     };
     let own = here.as_ref().map(Signer::install_id);
     let may_replace = |survey: &KeyRecoverySurvey| {

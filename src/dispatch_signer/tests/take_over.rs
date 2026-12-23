@@ -1,6 +1,6 @@
 use pubky_dispatch_client::testing::Fault;
 
-use super::restore::{self, Enrolled};
+use super::restore::{self, close_any, Enrolled};
 use super::*;
 use crate::dispatch_signer::restore::{restore, Replaces, Signs};
 
@@ -21,12 +21,6 @@ async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_t
     for _ in 0..2 {
         let (signer, keypair) = (&mut enrolled.first, &enrolled.keypair);
         let resumed = resume_open(signer, keypair, &store, &identity, &mut Vec::new()).await;
-        let resumed = resumed.map(|_| ()).and(match signer.status() {
-            SignerStatus::ManagedBy { install } => {
-                Err(signer_error(SignerError::NotNamed { install }))
-            }
-            _ => Ok(()),
-        });
         let error = resumed.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
         assert_eq!(enrolled.named().await, named);
@@ -90,41 +84,67 @@ async fn without_a_usable_backup_the_key_alone_takes_over_only_once_the_user_acc
 
 #[tokio::test]
 async fn an_accepted_loss_that_was_interrupted_is_finished_or_asked_again() {
-    restore::accepted_loss_interrupted(true).await;
+    restore::accepted_loss_interrupted(true, false).await;
+}
+
+#[tokio::test]
+async fn an_accepted_loss_is_named_after_a_take_over_by_an_install_that_signed_before() {
+    restore::accepted_loss_interrupted(true, true).await;
 }
 
 #[tokio::test]
 async fn an_interrupted_take_over_reads_what_changed_since() {
-    let mut enrolled = Enrolled::new(true).await;
-    // This install's own first approval met the account of the other one.
-    let ring = enrolled.store("ring");
-    let mut signer = enrolled.scripted.create(&ring, &enrolled.keypair).await;
-    let _ = signer.resume().await;
-    assert_eq!(signer.status(), SignerStatus::FirstAccountPresent);
-    signer.close().await.unwrap();
-    let (signer, signs) = enrolled.key_alone(&ring, None).await;
-    signer.unwrap().close().await.unwrap();
-    let survey = restore::shown(signs, &enrolled);
-    enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
-        path: "/v1/enroll".into(),
-        after: 0,
-    });
-    let (signer, signs) = enrolled.key_alone(&ring, Some(&survey)).await;
-    signs.unwrap_err();
-    signer.unwrap().close().await.unwrap();
+    // Whether this install's own first approval met the account of the other one, and whether the
+    // app starts again before the user taps again.
+    for (met, starts) in [(true, false), (true, true), (false, false), (false, true)] {
+        let label = format!("met: {met}, starts: {starts}");
+        let mut enrolled = Enrolled::new(true).await;
+        let ring = enrolled.store("ring");
+        if met {
+            let mut signer = enrolled.scripted.create(&ring, &enrolled.keypair).await;
+            let _ = signer.resume().await;
+            assert_eq!(signer.status(), SignerStatus::FirstAccountPresent);
+            signer.close().await.unwrap();
+        }
+        let (signer, signs) = enrolled.key_alone(&ring, None).await;
+        close_any(signer).await;
+        let survey = restore::shown(signs, enrolled.app_id);
+        enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+            path: "/v1/enroll".into(),
+            after: 0,
+        });
+        let (signer, signs) = enrolled.key_alone(&ring, Some(&survey)).await;
+        signs.unwrap_err();
+        close_any(signer).await;
 
-    // The other one revokes its app before the next try.
-    let (app_id, confirmed) = (enrolled.app_id, UserConfirmed::shown_and_confirmed());
-    enrolled
-        .first
-        .revoke(app_id, None, confirmed)
-        .await
-        .unwrap();
-    let (signer, signs) = enrolled.key_alone(&ring, Some(&survey)).await;
-    assert_eq!(signs.unwrap(), Signs::This);
-    let reconnect = enrolled.signs(&ring, signer.unwrap(), "changed").await;
-    assert!(reconnect.is_empty());
-    enrolled.end().await;
+        // The other one revokes its app before the next try.
+        let (app_id, confirmed) = (enrolled.app_id, UserConfirmed::shown_and_confirmed());
+        enrolled
+            .first
+            .revoke(app_id, None, confirmed)
+            .await
+            .unwrap();
+        if starts {
+            let mut signer = enrolled.open_key_alone(&ring).await.unwrap();
+            // Only the user can go on from there, as before the take-over.
+            for _ in 0..2 {
+                let error = enrolled.resumed(&ring, &mut signer).await.unwrap_err();
+                let code = match met {
+                    true => "dispatch-refused/first-account-present: ",
+                    false => "dispatch-pending/retry: ",
+                };
+                assert!(error.to_string().contains(code), "{label}: {error}");
+            }
+            signer.close().await.unwrap();
+            // Or there is nothing left to go on with.
+            assert_eq!(enrolled.open_key_alone(&ring).await.is_ok(), met, "{label}");
+        }
+        let (signer, signs) = enrolled.key_alone(&ring, Some(&survey)).await;
+        assert_eq!(signs.unwrap(), Signs::This, "{label}");
+        let reconnect = enrolled.signs(&ring, signer.unwrap(), &label).await;
+        assert!(reconnect.is_empty(), "{label}");
+        enrolled.end().await;
+    }
 }
 
 #[tokio::test]

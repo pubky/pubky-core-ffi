@@ -367,6 +367,9 @@ pub fn dispatch_approve_request(
                     return Err(error);
                 }
             };
+        // An approval doesn't need the restore finished: what fails here, the next resume does.
+        let grants = async || active_grants(&home).await;
+        let _ = finish_restored(&store, &identity, &mut signer, grants).await;
         let outcome = approve_open(
             &mut signer,
             &keypair,
@@ -385,6 +388,8 @@ pub fn dispatch_approve_request(
 /// signer's periodic work (signer host guide 2.14, 3.1, 3.2). Returns how many approvals it
 /// delivered. Call it at each start and from time to time. An empty `store_key` means no store
 /// yet: nothing to do, and nothing is created.
+///
+/// An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first.
 #[uniffi::export]
 pub fn dispatch_resume(
     secret_key: String,
@@ -473,11 +478,10 @@ pub fn dispatch_resume(
                 }
             }
         };
+        // First, so that a kept revocation finds every app of its client.
+        let grants = async || active_grants(&home).await;
+        let restored = finish_restored(&store, &identity, &mut signer, grants).await;
         let outcome = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
-        let restored = finish_restored(&store, &identity, &signer, async || {
-            active_grants(&home).await
-        })
-        .await;
         let outcome = outcome.and_then(|delivered| restored.map(|()| delivered));
         close(signer, home, &store, &identity, outcome).await
     }))
@@ -505,8 +509,9 @@ pub fn dispatch_resume(
 /// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
 /// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty.
 ///
-/// After an error or an interruption, call it again: it finishes what it started. A version it
-/// signed before that, [`dispatch_resume`] delivers too. After `signing`, read
+/// After an error or an interruption, call it again: it finishes what it started. So does the next
+/// [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;
+/// `reconnect` then comes with the next call of this one. After `signing`, read
 /// [`dispatch_install_id`] again.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_restore(
@@ -675,6 +680,10 @@ pub fn dispatch_revoke_app(
             finish_unsigned_revocation(&store, &identity, &client_id, Some(&revoked))?;
             return Ok(true);
         };
+        // First, so that the revocation finds every app of its client. After a failure here,
+        // `revoke_open` keeps it.
+        let grants = async || active_grants(&home).await;
+        let _ = finish_restored(&store, &identity, &mut signer, grants).await;
         let outcome = revoke_open(&mut signer, &store, &identity, &client_id, pieces).await;
         close(signer, home, &store, &identity, outcome).await
     }))
