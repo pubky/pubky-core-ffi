@@ -2,9 +2,9 @@ use pubky_dispatch_client::testing::Fault;
 
 use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 
-use super::restore::{self, close_any, Enrolled, Failed};
+use super::restore::{self, close_any, restore, Enrolled, Failed};
 use super::*;
-use crate::dispatch_signer::restore::{finish_restored, restore, unfinished, Replaces, Signs};
+use crate::dispatch_signer::restore::{finish_restored, unfinished, Replaces, Signs};
 
 #[tokio::test]
 async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_takes_it_back() {

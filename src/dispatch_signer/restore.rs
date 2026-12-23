@@ -108,18 +108,15 @@ pub(super) async fn restore_signer(
     let home = Arc::new(RootHomeserver::new(keypair.clone()));
     let mut signer = None;
     let outcome = async {
-        // Read first: they say which client each app belongs to, for its later revocation.
-        let grants = active_grants(&home).await?;
         let env = signer_env(&store, &home)?;
-        let confirmed = confirmed.as_deref();
-        let signs = restore(
+        let (signs, grants) = restore(
             &mut signer,
             &env,
             &store,
             &keypair,
             &replaces,
-            &grants,
-            confirmed,
+            async || active_grants(&home).await,
+            confirmed.as_deref(),
         )
         .await?;
         let answer = match (signs, &signer) {
@@ -198,6 +195,18 @@ pub(super) fn restoring(
     Ok(begun && unfinished(store, identity)?)
 }
 
+/// Before anything else, the Homeserver's grants included: a revocation from now on looks up the
+/// apps that this call may bring. Whether the next call goes on with it after an error, as with an
+/// earlier call's.
+fn begin(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCoreError> {
+    let _kept = kept_lock();
+    let earlier = unfinished(store, identity)?;
+    if !earlier {
+        put_apps(RESTORING_NS, store, identity, Some(&[]))?;
+    }
+    Ok(earlier)
+}
+
 /// Nothing of an unfinished call goes on, and the user may leave it at that. Only a revocation that
 /// came until now goes on waiting until a restore is finished: before that nobody knows whether its
 /// app is still enrolled. One without a signed approval needs no restore.
@@ -250,30 +259,38 @@ async fn go_on(
 /// Make the signer in `here`, or a new one put there, the identity's signer in place of the one
 /// `replaces` allows, or of itself. `here` stays empty as long as this store holds no records.
 /// `confirmed` is the survey whose losses the user accepted, with the names that `grants` gave them.
+/// `grants` are read before anything changes and returned too: they say which client each app
+/// belongs to, for its later revocation.
 pub(super) async fn restore(
     here: &mut Option<Signer>,
     env: &SignerEnv,
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
     replaces: &Replaces,
-    grants: &[GrantInfo],
+    grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
     confirmed: Option<&str>,
-) -> Result<Signs, PubkyCoreError> {
-    // What an earlier call left stays when this one doesn't get as far as its survey.
-    let mut begun = true;
-    let signs = make_signer(
-        here, env, store, keypair, replaces, grants, confirmed, &mut begun,
-    )
-    .await;
-    // After an error, the next call goes on with what has begun.
-    if signs.as_ref().map_or(!begun, |signs| *signs != Signs::This) {
-        end_unfinished(store, &keypair.public_key().z32())?;
+) -> Result<(Signs, Vec<GrantInfo>), PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    let mut begun = begin(store, identity)?;
+    let made = async {
+        let grants = grants().await?;
+        let begun = &mut begun;
+        let signs = make_signer(
+            here, env, store, keypair, replaces, &grants, confirmed, begun,
+        )
+        .await?;
+        Ok((signs, grants))
     }
-    signs
+    .await;
+    match &made {
+        Ok((Signs::This, _)) => {}
+        Err(_) if begun => {}
+        _ => end_unfinished(store, identity)?,
+    }
+    made
 }
 
-/// The work of [`restore`]. It notes what an interruption leaves unfinished, and in `begun` whether
-/// that is more than a survey.
+/// The work of [`restore`]. It notes in `begun` what an interruption leaves unfinished.
 #[allow(clippy::too_many_arguments)]
 async fn make_signer(
     here: &mut Option<Signer>,
@@ -308,17 +325,16 @@ async fn make_signer(
         {
             return Ok(Signs::None);
         }
-        let restoring = restoring(store, identity, signer)?;
+        let restoring = *begun && restoring(store, identity, signer)?;
         resumed = go_on(signer, store, identity, restoring).await?;
         // What an ended recovery revoked is still named. The next one notes only its own.
         if signer.pending_key_recovery().is_none() {
             keep_lost(store, identity)?;
         }
     }
-    // Before the survey: a revocation from now on looks up the apps that this call may bring.
-    *begun = unfinished(store, identity)?;
-    if !*begun {
-        put_apps(RESTORING_NS, store, identity, Some(&[]))?;
+    // The recovery it ended, or another call beside this one, took the note away.
+    if !unfinished(store, identity)? {
+        *begun = begin(store, identity)?;
     }
     // The recovery it ended was all that this store held.
     if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {

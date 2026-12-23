@@ -4,7 +4,7 @@ use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
 use super::*;
 use crate::dispatch_signer::restore::{
-    finish_restored, note_restored, put_apps, restore, restore_error, unfinished, Replaces, Signs,
+    finish_restored, note_restored, put_apps, restore_error, unfinished, Replaces, Signs,
     RESTORING_NS,
 };
 
@@ -56,6 +56,36 @@ where
 
 pub(super) fn offline() -> TransportError {
     TransportError::Other("offline".into())
+}
+
+/// What [`dispatch_restore`] and [`dispatch_take_over_signing`] do with the grants listed.
+pub(super) async fn restore(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    replaces: &Replaces,
+    grants: &[GrantInfo],
+    confirmed: Option<&str>,
+) -> Result<Signs, PubkyCoreError> {
+    let listed = async || Ok(grants.to_vec());
+    restore_listing(here, env, store, keypair, replaces, listed, confirmed).await
+}
+
+/// [`restore`], with the grants as the Homeserver lists them then.
+async fn restore_listing(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    replaces: &Replaces,
+    grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
+    confirmed: Option<&str>,
+) -> Result<Signs, PubkyCoreError> {
+    use crate::dispatch_signer::restore::restore;
+
+    let restored = restore(here, env, store, keypair, replaces, grants, confirmed).await;
+    restored.map(|(signs, _)| signs)
 }
 
 /// An identity that the install `first` enrolled at its Dispatch, with one app connected. Another
@@ -1024,6 +1054,64 @@ async fn a_revocation_that_meets_a_running_restore_is_carried_out_or_waits() {
             enrolled.end().await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_revocation_while_a_restore_reads_the_grants_waits_for_it() {
+    for take_over in [false, true] {
+        let label = format!("take_over: {take_over}");
+        let mut enrolled = Enrolled::new(take_over).await;
+        let store = enrolled.store("after");
+        let env = enrolled.scripted.env(&store);
+        let replaces = match take_over {
+            true => Replaces::Any,
+            false => Replaces::Remembered(Some(hex::encode(enrolled.first.install_id()))),
+        };
+        let (mut here, mut revoked) = (None, None);
+        let grants = async || {
+            assert!(enrolled.says_enrolled("after", "to.bitkit"), "{label}");
+            revoked = Some(enrolled.revokes(&store, "to.bitkit").await);
+            Ok(enrolled.grants.clone())
+        };
+        let keypair = &enrolled.keypair;
+        let signs = restore_listing(&mut here, &env, &store, keypair, &replaces, grants, None);
+        assert_eq!(signs.await.unwrap(), Signs::This, "{label}");
+        let error = revoked.unwrap().unwrap_err().to_string();
+        assert!(
+            error.contains("dispatch-pending/retry: "),
+            "{label}: {error}"
+        );
+        // The host goes on with the grants.
+        enrolled.grants.clear();
+        enrolled.signs(&store, here.unwrap(), &label).await;
+        let mut signer = enrolled.open(&store).await.unwrap();
+        enrolled.resumed(&store, &mut signer).await.unwrap();
+        signer.close().await.unwrap();
+        enrolled.assert_removed(&enrolled.app_id, &label);
+        assert!(!enrolled.says_enrolled("after", "to.bitkit"), "{label}");
+        enrolled.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_restore_that_could_not_list_the_grants_leaves_nothing_to_finish() {
+    let enrolled = Enrolled::new(true).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let env = enrolled.scripted.env(&store);
+    // Unless an earlier one did.
+    for earlier in [false, true] {
+        if earlier {
+            put_apps(RESTORING_NS, &store, &identity, Some(&[])).unwrap();
+        }
+        let (mut here, any) = (None, Replaces::Any);
+        let failed = async || Err(validation("offline"));
+        let keypair = &enrolled.keypair;
+        let signs = restore_listing(&mut here, &env, &store, keypair, &any, failed, None);
+        signs.await.unwrap_err();
+        assert!(here.is_none());
+        assert_eq!(unfinished(&store, &identity).unwrap(), earlier);
+    }
+    enrolled.end().await;
 }
 
 #[tokio::test]
