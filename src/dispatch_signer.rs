@@ -883,24 +883,14 @@ async fn resume_open(
         }
     }
     if let Err(error) = resumed {
-        if let Some(code) = stopped_for_user(signer, &error) {
-            // Nothing kept can finish while the signer waits for the user. The records of
-            // grants that went out, or may have, still keep their requests from a second one.
-            for (hash, kept) in pending(store, identity)? {
-                if kept.is_none_or(|kept| kept.grant == GrantDelivery::Unsent) {
-                    drop_pending(store, identity, &hash)?;
-                }
-            }
-            return Err(refused(code, &format!("signer: {error}")));
-        }
-        return Err(signer_error(error));
+        return end_resume(signer, store, identity, error, None);
     }
     let mut delivered = 0;
     // A revocation, done or failed, may leave the signer's newest version unpublished: finish
     // it before anything else is signed, or stop here.
     if !revocations.is_empty() {
         if let Err(error) = signer.resume().await {
-            return Err(failure.unwrap_or_else(|| signer_error(error)));
+            return end_resume(signer, store, identity, error, failure);
         }
     }
     for (hash, _) in pending(store, identity)? {
@@ -958,20 +948,42 @@ async fn resume_open(
             Ok(false) => {}
             Err(error) => {
                 // As above: the next approval is read against a published version, or waits.
-                if signer.resume().await.is_err() {
-                    return Err(failure.unwrap_or(error));
-                }
                 failure.get_or_insert(error);
+                if let Err(error) = signer.resume().await {
+                    return end_resume(signer, store, identity, error, failure);
+                }
             }
         }
     }
+    // This also finds out when another install took over earlier.
     if let Err(error) = signer.run_due().await {
-        return Err(signer_error(error));
+        return end_resume(signer, store, identity, error, None);
     }
     match failure {
         Some(error) => Err(error),
         None => Ok(delivered),
     }
+}
+
+/// End a resume that the signer stopped with `error`, after an earlier `failure`.
+fn end_resume(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    error: SignerError,
+    failure: Option<PubkyCoreError>,
+) -> Result<u32, PubkyCoreError> {
+    let Some(code) = stopped_for_user(signer, &error) else {
+        return Err(failure.unwrap_or_else(|| signer_error(error)));
+    };
+    // Nothing kept can finish while the signer waits for the user. The records of grants that
+    // went out, or may have, still keep their requests from a second one.
+    for (hash, kept) in pending(store, identity)? {
+        if kept.is_none_or(|kept| kept.grant == GrantDelivery::Unsent) {
+            drop_pending(store, identity, &hash)?;
+        }
+    }
+    Err(refused(code, &format!("signer: {error}")))
 }
 
 /// The claim the signer holds for `kept`, when it signed it before. The app already got the claim
@@ -5187,6 +5199,52 @@ mod tests {
             }
             signer.close().await.unwrap();
             drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_takeover_ends_an_approval_that_waits_for_the_relay() {
+        let (relay, _) = loopback_relay().await;
+        // Whether this install knows of the take-over before the resume.
+        for known in [true, false] {
+            let dir = std::env::temp_dir().join(format!("dispatch-busy-{}", unix_now_nanos()));
+            let open = |name: &str| {
+                open_store(dir.join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap()
+            };
+            let (here, there) = (open("here"), open("there"));
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let scripted = Scripted::new(&keypair);
+            let mut signer = scripted.create(&here, &keypair).await;
+            let approve = async |signer: &mut Signer, client: &str| {
+                let (link, _) = client_link(client, &["paykit_pay", "paykit_contacts"]);
+                let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+                confirm_and_approve(signer, &keypair, &here, &link).await
+            };
+            approve(&mut signer, "shop.example").await.unwrap();
+            let (busy, hash) = client_link("busy.example", &["paykit_pay", "paykit_contacts"]);
+            confirm(&signer, &here, &identity, &busy).unwrap();
+            let mut kept = kept_approval(&here, &identity, &hash).unwrap().unwrap();
+            kept.defer(Some(3600));
+            save_pending(&here, &identity, &hash, &kept).unwrap();
+            let other = scripted.take_over(&there, &keypair).await;
+            if known {
+                approve(&mut signer, "next.example").await.unwrap_err();
+            }
+
+            let pieces = &mut Vec::new();
+            let resumed = resume_open(&mut signer, &keypair, &here, &identity, pieces).await;
+            let error = resumed.unwrap_err().to_string();
+            assert!(
+                error.contains("dispatch-refused/other-signer: "),
+                "known: {known}: {error}"
+            );
+            let kept = kept_approval(&here, &identity, &hash).unwrap();
+            assert!(kept.is_none(), "known: {known}");
+            signer.close().await.unwrap();
+            other.close().await.unwrap();
+            drop((here, there));
             let _ = std::fs::remove_dir_all(dir);
         }
     }
