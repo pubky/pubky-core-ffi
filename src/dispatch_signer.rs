@@ -640,19 +640,20 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
     pieces: &mut Abandoned,
 ) -> Result<bool, PubkyCoreError> {
     let identity = &keypair.public_key().z32();
-    // Before the host takes the client's grants away: only they name its apps that an unfinished
-    // restore took over. The error has no code, as nothing is kept.
-    let brought = match unfinished(store, identity)? {
-        true => {
-            let grants = grants().await.map_err(|error| PubkyCoreError::State {
-                details: format!("the client's apps aren't known: {error}"),
-            })?;
-            apps_of(&grants, client_id)
+    let mut brought = None;
+    let revoked = loop {
+        match keep_revocation(store, identity, client_id, brought.as_deref())? {
+            Revocation::Nothing => return Ok(false),
+            Revocation::Kept(apps) => break apps,
+            // Before the host takes the client's grants away: only they name its apps then. The
+            // error has no code, as nothing is kept.
+            Revocation::AppsUnknown => {
+                let grants = grants().await.map_err(|error| PubkyCoreError::State {
+                    details: format!("the client's apps aren't known: {error}"),
+                })?;
+                brought = Some(apps_of(&grants, client_id));
+            }
         }
-        false => Vec::new(),
-    };
-    let Some(revoked) = keep_revocation(store, identity, client_id, &brought)? else {
-        return Ok(false);
     };
     let Some(mut signer) = open_signer(env, keypair).await? else {
         // The restore stopped before it had a signer. Once it is repeated, `dispatch_resume`
@@ -671,19 +672,32 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
     close_signer(signer, store, identity, outcome).await
 }
 
+/// What [`keep_revocation`] did.
+enum Revocation {
+    /// There is nothing to revoke.
+    Nothing,
+    /// Kept, for these App IDs.
+    Kept(Vec<[u8; 16]>),
+    /// Nothing yet: an unfinished restore may bring apps of the client.
+    AppsUnknown,
+}
+
 /// Keep the user's decision to revoke the app `client_id` before anything else: an approval in
 /// flight checks it before it is kept, at each step of signing and posting, and before granting,
 /// and if the call can't finish, `dispatch_resume` does. `brought` are its apps that an unfinished
-/// restore took over. Returns the App IDs it is about, or `None` when there is nothing to revoke.
+/// restore took over, once they were looked up.
 fn keep_revocation(
     store: &Arc<SqliteStore>,
     identity: &str,
     client_id: &str,
-    brought: &[[u8; 16]],
-) -> Result<Option<Vec<[u8; 16]>>, PubkyCoreError> {
+    brought: Option<&[[u8; 16]]>,
+) -> Result<Revocation, PubkyCoreError> {
     let _kept = kept_lock();
     // With the revocation: a restore that ends after only asking looks for one.
     if unfinished(store, identity)? {
+        let Some(brought) = brought else {
+            return Ok(Revocation::AppsUnknown);
+        };
         for app_id in brought {
             record_app(store, identity, client_id, *app_id, true)?;
         }
@@ -691,7 +705,7 @@ fn keep_revocation(
     let mut apps = enrolled_apps(store, identity, client_id)?;
     let confirmed = kept_for_app(store, identity, client_id, &[])?;
     if apps.is_empty() && confirmed.is_empty() && !revoking(store, identity, client_id)? {
-        return Ok(None);
+        return Ok(Revocation::Nothing);
     }
     // An approval may be waiting to renew an app that is connected under another client ID. It is
     // the same app, so the signer has to revoke it: whatever drops that approval, the record stays.
@@ -707,7 +721,7 @@ fn keep_revocation(
     // caller gets to them (an expiry, a resume).
     apps.extend(confirmed.into_iter().map(|(_, app_id, _)| app_id));
     mark_revoked(store, identity, &apps)?;
-    Ok(Some(apps))
+    Ok(Revocation::Kept(apps))
 }
 
 // Retirement is local. Even an early return finishes the live work and
@@ -6506,8 +6520,11 @@ mod tests {
             let again = link(&keys, "shop.renamed", &SHOP);
             let request = confirm(&signer, &store, &identity, &again).unwrap();
 
-            let revoked = keep_revocation(&store, &identity, "shop.renamed", &[]).unwrap();
-            assert!(revoked.unwrap().contains(&keys.app_id_bytes()), "{label}");
+            let revoked = keep_revocation(&store, &identity, "shop.renamed", None).unwrap();
+            let Revocation::Kept(revoked) = revoked else {
+                panic!("{label}: nothing to revoke");
+            };
+            assert!(revoked.contains(&keys.app_id_bytes()), "{label}");
             let pieces = &mut Vec::new();
             if in_flight {
                 stop_if_revoking(&store, &identity, &request, pieces).unwrap_err();

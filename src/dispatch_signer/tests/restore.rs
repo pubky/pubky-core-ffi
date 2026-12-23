@@ -1350,3 +1350,33 @@ async fn a_backup_of_a_former_dispatch_that_is_gone_does_not_stop_a_restore() {
     assert_eq!(reconnect, ["to.bitkit"]);
     enrolled.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revocation_that_meets_the_start_of_a_restore_is_kept() {
+    let enrolled = Enrolled::new(true).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let env = enrolled.scripted.env(&store);
+    let (grants, keypair) = (enrolled.grants.clone(), enrolled.keypair.clone());
+    let revoking_store = store.clone();
+    // It has seen no restore, and waits for its turn to write. The restore begins meanwhile.
+    let kept = kept_lock();
+    let revoked = std::thread::spawn(move || {
+        let grants = || std::future::ready(Ok(grants.clone()));
+        let pieces = &mut Vec::new();
+        let revoked = revoke_app(env, &revoking_store, &keypair, "to.bitkit", grants, pieces);
+        crate::TOKIO_RUNTIME.block_on(revoked)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    put_apps(RESTORING_NS, &store, &identity, Some(&[])).unwrap();
+    drop(kept);
+    let error = revoked.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    assert!(revoking(&store, &identity, "to.bitkit").unwrap());
+
+    assert!(enrolled.restored(&store, "goes on").await.is_empty());
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    enrolled.assert_removed(&enrolled.app_id, "after the restore");
+    enrolled.end().await;
+}
