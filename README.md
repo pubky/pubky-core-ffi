@@ -326,6 +326,9 @@ Android). JNA 5.6.0 cannot compile them.
 ./build.sh ios
 ```
 
+The iOS build needs `rust-objcopy` from the Rust toolchain. If the build says that
+it is missing, install it with `rustup component add llvm-tools-preview`.
+
 ### To build only Android bindings:
 ```
 ./build.sh android
