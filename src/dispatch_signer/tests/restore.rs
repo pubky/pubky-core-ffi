@@ -1485,6 +1485,24 @@ async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_rest
 }
 
 #[tokio::test]
+async fn a_client_that_may_only_read_an_apps_record_is_not_taken_for_the_app() {
+    let mut enrolled = Enrolled::new(false).await;
+    let apps = enrolled.first.apps().unwrap();
+    let app = apps.iter().find(|app| app.app_id == enrolled.app_id);
+    let mut reader = enrolled.grants[0].clone();
+    reader.client_id = "reads.the.record".into();
+    reader.capabilities = format!("{}:r", app_record_path(&enrolled.app_id));
+    // Within the hour in which a renewal's grant would come.
+    let issued_at = app.unwrap().cert.as_ref().unwrap().issued_at();
+    reader.issued_at = issued_at / 1000 + 60;
+    enrolled.grants.push(reader);
+    let store = enrolled.store("after");
+    assert!(enrolled.restored(&store, "reader").await.is_empty());
+    assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn a_backup_of_a_former_dispatch_that_is_gone_does_not_stop_a_restore() {
     use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
     use pubky_dispatch_core::records::{IdentityDoc, Inbox, Limits, SignerBackup, SignerRecords};

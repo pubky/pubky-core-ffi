@@ -629,25 +629,25 @@ pub(super) fn apps_of(grants: &[GrantInfo], client_id: &str) -> Vec<[u8; 16]> {
         .collect()
 }
 
-/// The client that got the first grant naming the app's record. Clients choose the paths they ask
-/// for, and an App ID is known to no other before its app asks.
+/// The client that got the first grant to write the app's record, as an approval gives it. Clients
+/// choose the paths they ask for, and an App ID is known to no other before its app asks.
 fn owner<'a>(grants: &'a [GrantInfo], app_id: &[u8; 16]) -> Option<&'a str> {
     first_granted(grants, app_id, 0..=u64::MAX)
 }
 
-/// The client that got the first grant naming the app's record in the time `issued`.
+/// The client that got the first grant to write the app's record in the time `issued`.
 fn first_granted<'a>(
     grants: &'a [GrantInfo],
     app_id: &[u8; 16],
     issued: std::ops::RangeInclusive<u64>,
 ) -> Option<&'a str> {
-    let named = format!("{}:", app_record_path(app_id));
+    let named = format!("{}:rw", app_record_path(app_id));
     grants
         .iter()
         .filter(|grant| issued.contains(&grant.issued_at))
         .filter(|grant| {
             let mut capabilities = grant.capabilities.split(',');
-            capabilities.any(|capability| capability.starts_with(&named))
+            capabilities.any(|capability| capability == named)
         })
         .min_by_key(|grant| grant.issued_at)
         .map(|grant| grant.client_id.as_str())
