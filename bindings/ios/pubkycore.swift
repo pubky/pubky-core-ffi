@@ -3804,7 +3804,7 @@ public func dispatchInstallId(secretKey: String, storeDir: String, storeKey: Str
  * Returns JSON:
  * - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
  * `other` when another install signs for the identity and nothing was done; or `none` when the
- * identity has no Dispatch account;
+ * identity has no Dispatch account, or one that only the next approval sets up;
  * - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
  * until the user connects them again;
  * - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
@@ -3840,7 +3840,8 @@ public func dispatchRestore(secretKey: String, storeDir: String, storeKey: Strin
  *
  * An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
  * identity with a [`dispatch_install_id`], success also says that this install signs for it: while
- * another one does, the answer is [`REFUSED_OTHER_SIGNER`].
+ * another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
+ * the identity ended before that, success only says that nothing is left to do until the next one.
  */
 public func dispatchResume(secretKey: String, storeDir: String, storeKey: String)throws  -> UInt32  {
     return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
@@ -4436,10 +4437,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 41597) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_restore() != 61540) {
+    if (uniffi_pubkycore_checksum_func_dispatch_restore() != 44749) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_resume() != 18623) {
+    if (uniffi_pubkycore_checksum_func_dispatch_resume() != 24852) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917) {
