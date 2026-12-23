@@ -259,9 +259,9 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   names the apps to connect again. After `signing`, read `dispatch_install_id` again.
 - `confirm` means that the backup can't be used, that going on revokes connected
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
-  accepted that, call again with `survey` as `confirmed`; if the account changed
-  meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps that
-  the user has to connect again. Apps are found by their active Homeserver grants: one
+  accepted that, call again with `survey` as `confirmed`; if the account or `lost`
+  changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
+  that the user has to connect again. Apps are found by their active Homeserver grants: one
   without a grant is revoked too, and neither list can name it. One that stays connected
   without a grant isn't in `dispatch_enrolled_apps` yet, and `dispatch_revoke_app`
   doesn't find it.

@@ -39,7 +39,7 @@ pub(super) async fn take_back(mut enrolled: Enrolled) -> Enrolled {
     let env = enrolled.scripted.env(&store);
     enrolled.first.close().await.unwrap();
     let (mut here, any) = (None, Replaces::Any);
-    let signs = restore(&mut here, &env, &store, &enrolled.keypair, &any, None).await;
+    let signs = restore(&mut here, &env, &store, &enrolled.keypair, &any, &[], None).await;
     assert_eq!(signs.unwrap(), Signs::This);
     enrolled.first = here.unwrap();
     enrolled
@@ -65,7 +65,16 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
     let env = enrolled.scripted.env(&ring);
     for _ in 0..2 {
         let (mut here, replaces) = (None, Replaces::Remembered(None));
-        let signs = restore(&mut here, &env, &ring, &enrolled.keypair, &replaces, None).await;
+        let signs = restore(
+            &mut here,
+            &env,
+            &ring,
+            &enrolled.keypair,
+            &replaces,
+            &[],
+            None,
+        )
+        .await;
         let error = signs.unwrap_err().to_string();
         let changed = "dispatch-refused/first-enrollment-changed: ";
         assert!(error.contains(changed), "{error}");

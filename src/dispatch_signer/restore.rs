@@ -109,7 +109,16 @@ pub(super) async fn restore_signer(
         let grants = active_grants(&home).await?;
         let env = signer_env(&store, &home)?;
         let confirmed = confirmed.as_deref();
-        let signs = restore(&mut signer, &env, &store, &keypair, &replaces, confirmed).await?;
+        let signs = restore(
+            &mut signer,
+            &env,
+            &store,
+            &keypair,
+            &replaces,
+            &grants,
+            confirmed,
+        )
+        .await?;
         let answer = match (signs, &signer) {
             (Signs::This, Some(signer)) => {
                 let reconnect = note_restored(&store, &identity, signer, &grants)?;
@@ -194,13 +203,14 @@ async fn go_on(signer: &mut Signer, restoring: bool) -> Result<(), SignerError> 
 
 /// Make the signer in `here`, or a new one put there, the identity's signer in place of the one
 /// `replaces` allows, or of itself. `here` stays empty as long as this store holds no records.
-/// `confirmed` is the survey whose losses the user accepted.
+/// `confirmed` is the survey whose losses the user accepted, with the names that `grants` gave them.
 pub(super) async fn restore(
     here: &mut Option<Signer>,
     env: &SignerEnv,
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
     replaces: &Replaces,
+    grants: &[GrantInfo],
     confirmed: Option<&str>,
 ) -> Result<Signs, PubkyCoreError> {
     let backup = Arc::new(SurveyedBackup {
@@ -246,7 +256,8 @@ pub(super) async fn restore(
             }
             _ => {
                 if matches!(replaces, Replaces::Any) && first_enrollment_changed(signer) {
-                    return take_over_first_enrollment(signer, store, identity, confirmed).await;
+                    return take_over_first_enrollment(signer, store, identity, grants, confirmed)
+                        .await;
                 }
                 return Err(stopped(signer, resumed.err()));
             }
@@ -274,7 +285,7 @@ pub(super) async fn restore(
         // The backup loses no app. Only when there is none to use, the key alone goes on.
         let (accepted, lost) = if key_alone {
             let lost = lost_in(&survey);
-            if let Some(losing) = unconfirmed(&survey, &lost, confirmed) {
+            if let Some(losing) = unconfirmed(&survey, &lost, grants, confirmed) {
                 return Ok(losing);
             }
             let accepted = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
@@ -313,7 +324,8 @@ fn lost_in(survey: &KeyRecoverySurvey) -> Vec<[u8; 16]> {
     apps.map(|(app_id, _)| *app_id).collect()
 }
 
-/// The answer before `lost` are lost, unless the user accepted that for exactly this survey.
+/// The answer before `lost` are lost, unless the user accepted that for exactly this survey and the
+/// client IDs that `grants` give them.
 ///
 /// The signer host guide (2.13, 3.10) has the host show the whole survey: the service, the install
 /// that stops signing, and what becomes of each app. This contract is simpler on purpose. The user
@@ -322,10 +334,13 @@ fn lost_in(survey: &KeyRecoverySurvey) -> Vec<[u8; 16]> {
 fn unconfirmed(
     survey: &KeyRecoverySurvey,
     lost: &[[u8; 16]],
+    grants: &[GrantInfo],
     confirmed: Option<&str>,
 ) -> Option<Signs> {
-    // Its debug text has every field, the signer's own digest of the survey among them.
-    let survey = blake3::hash(format!("{survey:?}").as_bytes()).to_string();
+    // Its debug text has every field, the signer's own digest of the survey among them. The names
+    // are what the user reads, and a grant can come or go without a change at the Dispatch.
+    let shown = format!("{survey:?}{:?}", owners(grants, lost));
+    let survey = blake3::hash(shown.as_bytes()).to_string();
     let accepted = lost.is_empty() || confirmed == Some(survey.as_str());
     let lost = lost.to_vec();
     (!accepted).then_some(Signs::Losing { lost, survey })
@@ -345,6 +360,7 @@ async fn take_over_first_enrollment(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
+    grants: &[GrantInfo],
     confirmed: Option<&str>,
 ) -> Result<Signs, PubkyCoreError> {
     let origin = signer.first_enrollment_origin().map_err(signer_error)?;
@@ -354,7 +370,7 @@ async fn take_over_first_enrollment(
         let shown = signer.survey_first_enrollment_restore(&origin).await;
         let shown = shown.map_err(restore_error)?;
         let lost = lost_in(&shown.recovery);
-        if let Some(losing) = unconfirmed(&shown.recovery, &lost, confirmed) {
+        if let Some(losing) = unconfirmed(&shown.recovery, &lost, grants, confirmed) {
             return Ok(losing);
         }
         put_apps(RESTORING_NS, store, identity, Some(&lost))?;

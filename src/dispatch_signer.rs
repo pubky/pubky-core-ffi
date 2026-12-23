@@ -507,7 +507,7 @@ pub fn dispatch_resume(
 ///   until the user connects them again;
 /// - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
 ///   as `confirmed` once the user accepted that. It is good for exactly what was shown: if the
-///   account changed since, the answer is `confirm` again, with what would be lost now.
+///   account or `lost` changed since, the answer is `confirm` again, with what would be lost now.
 ///
 /// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
 /// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that

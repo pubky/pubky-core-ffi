@@ -216,7 +216,16 @@ impl Enrolled {
             true => Replaces::Any,
             false => Replaces::Remembered(Some(hex::encode(self.first.install_id()))),
         };
-        let signs = restore(&mut here, &env, store, &self.keypair, &replaces, confirmed).await;
+        let signs = restore(
+            &mut here,
+            &env,
+            store,
+            &self.keypair,
+            &replaces,
+            &self.grants,
+            confirmed,
+        )
+        .await;
         (here, signs)
     }
 
@@ -279,7 +288,16 @@ async fn only_the_remembered_install_is_restored_and_its_app_stays_connected() {
     let applied = enrolled.scripted.dispatch.applied().len();
     for remembered in [None, Some("00".repeat(16))] {
         let (mut here, replaces) = (None, Replaces::Remembered(remembered));
-        let signs = restore(&mut here, &env, &store, &enrolled.keypair, &replaces, None).await;
+        let signs = restore(
+            &mut here,
+            &env,
+            &store,
+            &enrolled.keypair,
+            &replaces,
+            &[],
+            None,
+        )
+        .await;
         assert_eq!(signs.unwrap(), Signs::Other);
         assert!(here.is_none());
         assert_eq!(enrolled.scripted.dispatch.applied().len(), applied);
@@ -305,7 +323,16 @@ async fn only_the_remembered_install_is_restored_and_its_app_stays_connected() {
     enrolled.first.close().await.unwrap();
     let env = enrolled.scripted.env(&store);
     let (mut here, replaces) = (None, Replaces::Remembered(Some(hex::encode(first))));
-    let signs = restore(&mut here, &env, &store, &enrolled.keypair, &replaces, None).await;
+    let signs = restore(
+        &mut here,
+        &env,
+        &store,
+        &enrolled.keypair,
+        &replaces,
+        &[],
+        None,
+    )
+    .await;
     assert_eq!(signs.unwrap(), Signs::Other);
     here.unwrap().close().await.unwrap();
     let _ = std::fs::remove_dir_all(enrolled.dir);
@@ -319,7 +346,7 @@ async fn an_identity_without_a_dispatch_account_has_nothing_to_restore() {
     let env = Scripted::new(&keypair).env(&store);
     let mut here = None;
     for replaces in [Replaces::Remembered(None), Replaces::Any] {
-        let signs = restore(&mut here, &env, &store, &keypair, &replaces, None).await;
+        let signs = restore(&mut here, &env, &store, &keypair, &replaces, &[], None).await;
         assert_eq!(signs.unwrap(), Signs::None);
         assert!(here.is_none());
     }
@@ -520,6 +547,26 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
             pending > 0,
             "{name}: no try failed before the recovery signed"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_loss_that_got_another_name_since_is_shown_again() {
+    for take_over in [false, true] {
+        let mut enrolled = Enrolled::new(take_over).await;
+        let store = enrolled.store("after");
+        // The app's grant isn't there yet, so the user is told of no name.
+        let grants = std::mem::take(&mut enrolled.grants);
+        let survey = shown(enrolled.key_alone(&store, None).await.1, enrolled.app_id);
+        enrolled.grants = grants;
+        let (_, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        let survey = shown(signs, enrolled.app_id);
+        assert_eq!(enrolled.named().await, enrolled.first.install_id());
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        assert_eq!(signs.unwrap(), Signs::This);
+        let reconnect = enrolled.signs(&store, signer.unwrap(), "shown").await;
+        assert_eq!(reconnect, ["to.bitkit"]);
+        enrolled.end().await;
     }
 }
 
