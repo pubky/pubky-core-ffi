@@ -108,18 +108,15 @@ pub(super) async fn restore_signer(
     let home = Arc::new(RootHomeserver::new(keypair.clone()));
     let mut signer = None;
     let outcome = async {
-        // Read first: they say which client each app belongs to, for its later revocation.
-        let grants = active_grants(&home).await?;
         let env = signer_env(&store, &home)?;
-        let confirmed = confirmed.as_deref();
-        let signs = restore(
+        let (signs, grants) = restore(
             &mut signer,
             &env,
             &store,
             &keypair,
             &replaces,
-            &grants,
-            confirmed,
+            async || active_grants(&home).await,
+            confirmed.as_deref(),
         )
         .await?;
         let answer = match (signs, &signer) {
@@ -173,7 +170,7 @@ pub(super) async fn finish_restored(
         && matches!(signer.status(), SignerStatus::ManagedBy { .. })
     {
         keep_lost(store, identity)?;
-        end_unfinished(store, identity, true)?;
+        end_unfinished(store, identity, &[])?;
     }
     resumed.map_err(signer_error)?;
     if signer.status() == SignerStatus::Signing {
@@ -198,17 +195,67 @@ pub(super) fn restoring(
     Ok(begun && unfinished(store, identity)?)
 }
 
+/// A client and the App ID of one of its apps.
+type ClientApp = (String, [u8; 16]);
+
+/// What a call of [`restore_signer`] noted when it began.
+struct Begun {
+    /// Whether the next call goes on with it after an error: it is an earlier call's, or this one
+    /// got further than its survey.
+    goes_on: bool,
+    /// The revocations kept before that, unless an earlier call's note was there: they don't wait
+    /// for this call.
+    known: Vec<ClientApp>,
+}
+
+/// Before anything else, the Homeserver's grants included: a revocation from now on looks up the
+/// apps that this call may bring.
+fn begin(store: &Arc<SqliteStore>, identity: &str) -> Result<Begun, PubkyCoreError> {
+    let _kept = kept_lock();
+    if unfinished(store, identity)? {
+        return Ok(Begun {
+            goes_on: true,
+            known: Vec::new(),
+        });
+    }
+    let known = revoking_signed(store, identity)?;
+    put_apps(RESTORING_NS, store, identity, Some(&[]))?;
+    Ok(Begun {
+        goes_on: false,
+        known,
+    })
+}
+
+/// The kept revocations of apps whose approval was signed. One without a signed approval needs no
+/// restore.
+fn revoking_signed(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+) -> Result<Vec<ClientApp>, PubkyCoreError> {
+    let mut signed = Vec::new();
+    for client_id in revoking_apps(store, identity)? {
+        for app_id in enrolled_apps(store, identity, &client_id)? {
+            if was_signed(store, identity, &client_id, &app_id)? {
+                signed.push((client_id.clone(), app_id));
+            }
+        }
+    }
+    Ok(signed)
+}
+
 /// Nothing of an unfinished call goes on, and the user may leave it at that. Only a revocation that
-/// waits for one that was `interrupted` before goes on waiting until a restore is finished: before
-/// that nobody knows whether its app is still enrolled.
+/// came since, and isn't in `known`, goes on waiting until a restore is finished: before that
+/// nobody knows whether its app is still enrolled.
 fn end_unfinished(
     store: &Arc<SqliteStore>,
     identity: &str,
-    interrupted: bool,
+    known: &[ClientApp],
 ) -> Result<(), PubkyCoreError> {
     let _kept = kept_lock();
-    let waits =
-        interrupted && unfinished(store, identity)? && !revoking_apps(store, identity)?.is_empty();
+    let waits = unfinished(store, identity)?
+        && revoking_signed(store, identity)?
+            .iter()
+            .any(|revoked| !known.contains(revoked));
     // It revokes no app any more.
     let lost: Option<&[[u8; 16]]> = waits.then_some(&[]);
     put_apps(RESTORING_NS, store, identity, lost)
@@ -235,7 +282,7 @@ async fn go_on(
             }
         }
         if recovering {
-            end_unfinished(store, identity, true)?;
+            end_unfinished(store, identity, &[])?;
         }
         resumed = signer.resume().await;
     }
@@ -248,25 +295,41 @@ async fn go_on(
 /// Make the signer in `here`, or a new one put there, the identity's signer in place of the one
 /// `replaces` allows, or of itself. `here` stays empty as long as this store holds no records.
 /// `confirmed` is the survey whose losses the user accepted, with the names that `grants` gave them.
+/// `grants` are read before anything changes and returned too: they say which client each app
+/// belongs to, for its later revocation.
 pub(super) async fn restore(
     here: &mut Option<Signer>,
     env: &SignerEnv,
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
     replaces: &Replaces,
-    grants: &[GrantInfo],
+    grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
     confirmed: Option<&str>,
-) -> Result<Signs, PubkyCoreError> {
+) -> Result<(Signs, Vec<GrantInfo>), PubkyCoreError> {
     let identity = &keypair.public_key().z32();
-    let interrupted = unfinished(store, identity)?;
-    let signs = make_signer(here, env, store, keypair, replaces, grants, confirmed).await?;
-    if signs != Signs::This {
-        end_unfinished(store, identity, interrupted)?;
+    let mut begun = begin(store, identity)?;
+    let made = async {
+        let grants = grants().await?;
+        let begun = &mut begun;
+        let signs = make_signer(
+            here, env, store, keypair, replaces, &grants, confirmed, begun,
+        )
+        .await?;
+        Ok((signs, grants))
     }
-    Ok(signs)
+    .await;
+    match &made {
+        Ok((Signs::This, _)) => {}
+        // Without an account there is no app of one.
+        Ok((Signs::None, _)) => put_apps(RESTORING_NS, store, identity, None)?,
+        Err(_) if begun.goes_on => {}
+        _ => end_unfinished(store, identity, &begun.known)?,
+    }
+    made
 }
 
-/// The work of [`restore`]. It notes what an interruption leaves unfinished.
+/// The work of [`restore`]. It notes in `begun` what an interruption leaves unfinished.
+#[allow(clippy::too_many_arguments)]
 async fn make_signer(
     here: &mut Option<Signer>,
     env: &SignerEnv,
@@ -275,6 +338,7 @@ async fn make_signer(
     replaces: &Replaces,
     grants: &[GrantInfo],
     confirmed: Option<&str>,
+    begun: &mut Begun,
 ) -> Result<Signs, PubkyCoreError> {
     let backup = Arc::new(SurveyedBackup {
         home: env.homeserver.clone(),
@@ -299,12 +363,16 @@ async fn make_signer(
         {
             return Ok(Signs::None);
         }
-        let restoring = restoring(store, identity, signer)?;
+        let restoring = begun.goes_on && restoring(store, identity, signer)?;
         resumed = go_on(signer, store, identity, restoring).await?;
         // What an ended recovery revoked is still named. The next one notes only its own.
         if signer.pending_key_recovery().is_none() {
             keep_lost(store, identity)?;
         }
+    }
+    // The recovery it ended, or another call beside this one, took the note away.
+    if !unfinished(store, identity)? {
+        *begun = begin(store, identity)?;
     }
     // The recovery it ended was all that this store held.
     if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {
@@ -329,13 +397,10 @@ async fn make_signer(
                 }
                 false
             }
-            _ => {
-                if matches!(replaces, Replaces::Any) && first_enrollment_changed(signer) {
-                    return take_over_first_enrollment(signer, store, identity, grants, confirmed)
-                        .await;
-                }
-                return Err(stopped(signer, resumed.err()));
-            }
+            // Its own first enrollment met an account that another install had set up, there or at
+            // another Dispatch: only the user can have it give way.
+            SignerStatus::FirstEnrollmentHeld if matches!(replaces, Replaces::Any) => false,
+            _ => return Err(stopped(signer, resumed.err())),
         },
     };
     let own = here.as_ref().map(Signer::install_id);
@@ -369,6 +434,7 @@ async fn make_signer(
             (UserConfirmed::shown_and_confirmed().into(), Vec::new())
         };
         put_apps(RESTORING_NS, store, identity, Some(&lost))?;
+        begun.goes_on = true;
         backup.seen().restoring = true;
         let restored = carry_out(here, env, keypair, accepted).await?;
         let other_backup = {
@@ -458,39 +524,6 @@ async fn set_up_elsewhere(
     }
 }
 
-/// This install's own first enrollment met an account that another one had set up meanwhile.
-fn first_enrollment_changed(signer: &Signer) -> bool {
-    signer.status() == SignerStatus::FirstEnrollmentHeld
-}
-
-/// The signer drops such a first enrollment only together with the restore of that account.
-async fn take_over_first_enrollment(
-    signer: &mut Signer,
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    grants: &[GrantInfo],
-    confirmed: Option<&str>,
-) -> Result<Signs, PubkyCoreError> {
-    let origin = signer.first_enrollment_origin().map_err(signer_error)?;
-    let origin = origin.map(str::to_owned).ok_or_else(no_dispatch)?;
-    let mut changed = false;
-    loop {
-        let shown = signer.survey_first_enrollment_restore(&origin).await;
-        let shown = shown.map_err(restore_error)?;
-        let lost = lost_in(&shown.recovery);
-        if let Some(losing) = unconfirmed(&shown.recovery, &lost, grants, confirmed) {
-            return Ok(losing);
-        }
-        put_apps(RESTORING_NS, store, identity, Some(&lost))?;
-        let accepted = UserConfirmed::shown_and_confirmed();
-        match signer.restore_first_enrollment(&shown, &[], accepted).await {
-            Ok(()) => return Ok(Signs::This),
-            Err(error) if !changed && survey_changed(&error) => changed = true,
-            Err(error) => return Err(restore_error(error)),
-        }
-    }
-}
-
 /// Why the signer in this store doesn't get as far as a restore, after its resume.
 fn stopped(signer: &Signer, error: Option<SignerError>) -> PubkyCoreError {
     let status = signer.status();
@@ -520,17 +553,13 @@ fn outdated(error: &SignerError) -> bool {
     replaced || survey_changed(error)
 }
 
-/// Some things don't pass by waiting: damaged records, an alarm, an erased account, one that its
-/// Dispatch doesn't serve as the signed copies say, and one that needs a newer signer.
+/// Here some more things don't pass by waiting: an account that its Dispatch doesn't serve as the
+/// signed copies say, and one that needs a newer signer.
 pub(super) fn restore_error(error: SignerError) -> PubkyCoreError {
     use KeyRecoveryStop::{DispatchCopy, NotServing, ServiceBehind, UnknownMembers};
     match &error {
-        SignerError::Records(_)
-        | SignerError::StoredData(_)
-        | SignerError::Alarm(_)
-        | SignerError::Refused(
-            Refusal::Erased
-            | Refusal::FirstEnrollmentUnavailable
+        SignerError::Refused(
+            Refusal::FirstEnrollmentUnavailable
             | Refusal::KeyRecovery(DispatchCopy | NotServing | ServiceBehind { .. } | UnknownMembers),
         ) => refused(REFUSED_RESTORE, &format!("signer: {error}")),
         _ => signer_error(error),
@@ -654,25 +683,25 @@ pub(super) fn apps_of(grants: &[GrantInfo], client_id: &str) -> Vec<[u8; 16]> {
         .collect()
 }
 
-/// The client that got the first grant naming the app's record. Clients choose the paths they ask
-/// for, and an App ID is known to no other before its app asks.
+/// The client that got the first grant to write the app's record, as an approval gives it. Clients
+/// choose the paths they ask for, and an App ID is known to no other before its app asks.
 fn owner<'a>(grants: &'a [GrantInfo], app_id: &[u8; 16]) -> Option<&'a str> {
     first_granted(grants, app_id, 0..=u64::MAX)
 }
 
-/// The client that got the first grant naming the app's record in the time `issued`.
+/// The client that got the first grant to write the app's record in the time `issued`.
 fn first_granted<'a>(
     grants: &'a [GrantInfo],
     app_id: &[u8; 16],
     issued: std::ops::RangeInclusive<u64>,
 ) -> Option<&'a str> {
-    let named = format!("{}:", app_record_path(app_id));
+    let named = format!("{}:rw", app_record_path(app_id));
     grants
         .iter()
         .filter(|grant| issued.contains(&grant.issued_at))
         .filter(|grant| {
             let mut capabilities = grant.capabilities.split(',');
-            capabilities.any(|capability| capability.starts_with(&named))
+            capabilities.any(|capability| capability == named)
         })
         .min_by_key(|grant| grant.issued_at)
         .map(|grant| grant.client_id.as_str())

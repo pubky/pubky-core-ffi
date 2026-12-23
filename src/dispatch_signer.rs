@@ -3,7 +3,9 @@
 //!
 //! The app (for example Bitkit) starts a shared-secret `signin_grant` auth request whose capabilities are its own Dispatch paths, and adds:
 //!
-//! - `x-pubky-dispatch-request`: its signed app request (wire 3.9), base64url without padding;
+//! - `x-pubky-dispatch-request`: what its app request (wire 3.9) has besides the auth request: its
+//!   signing key, its bundle key and the signature, each in base64url without padding, then its
+//!   scopes, all joined by `.` (wire 3.10.1);
 //! - `x-pubky-dispatch-claim=pubky-dispatch.v1.approval` (wire 3.10);
 //! - `x-pubky-dispatch-origin`: the Dispatch to enroll the identity at when it has none yet.
 //!
@@ -45,9 +47,10 @@ use pubky::{
     PubkySession,
 };
 use pubky_dispatch_client::clock::SystemClock;
+use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, TransportError};
-use pubky_dispatch_core::enc::{app_id_bytes, unb64_array, zbase32_encode};
+use pubky_dispatch_core::enc::{app_id_bytes, unb64_array, zbase32_decode, zbase32_encode};
 use pubky_dispatch_core::net::{check_url, UrlUse};
 use pubky_dispatch_core::records::{
     check_caps, is_origin, AppRequest, AppRequestBody, AuthRequest, PathAccess,
@@ -55,13 +58,14 @@ use pubky_dispatch_core::records::{
 pub(super) use pubky_dispatch_core::records::{
     APPROVAL_CLAIM_TYPE as CLAIM_TYPE, CLAIM_PARAMETER as CLAIM_PARAM,
 };
+use pubky_dispatch_core::scopes::{MAX_SCOPES, MAX_SCOPE_PART};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     AddOutcome, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest, Homeserver,
     IdentityKeyring, IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv,
     SignerError, SignerStatus, UserConfirmed, VaultError,
 };
-use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
+use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreError, StoreKey};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -80,6 +84,12 @@ use restore::{
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
+/// Before the App ID of an app that no client ID is known for ([`unnamed_app`]).
+const UNNAMED_APP: &str = "dispatch-app:";
+/// The longest app request in a link: two keys, a signature and the most scopes of the longest form,
+/// `name:<sub>`, each after a `.` (Dispatch wire 3.10.1).
+const MAX_APP_REQUEST: usize =
+    43 + 1 + 43 + 1 + 86 + MAX_SCOPES * (1 + MAX_SCOPE_PART + 1 + MAX_SCOPE_PART);
 /// The store namespace holding approvals the user confirmed and the app has not received yet,
 /// one per identity, keyed by request hash (signer host guide 3.2).
 const PENDING_NS: &str = "pubky-core-ffi/dispatch-pending/";
@@ -142,12 +152,20 @@ pub const REFUSED_OTHER_SIGNER: &str = "other-signer";
 /// Another connected app holds the shop label the request asks for. The details are its client ID,
 /// empty when this device doesn't know it: the user disconnects that app first.
 pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
-/// [`dispatch_restore`] or [`dispatch_take_over_signing`] can't go on, and trying again later
-/// doesn't help by itself: the signer's records are damaged, hold an alarm or are in the middle of
-/// another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
+/// This device can't sign for the identity, and trying again later doesn't help by itself: the
+/// signer's records are damaged or hold an alarm, or the Homeserver holds a signer backup or an
+/// `identity.json` that can't be read before the first enrollment. Another install may have written
+/// that file: the user goes on there, or removes the file if no other install signs.
+///
+/// From [`dispatch_restore`] and [`dispatch_take_over_signing`] also: the records are in the middle
+/// of another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
 /// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
 /// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
+/// The store in `store_dir` can't be read with `store_key`: it was made with another key, or it is
+/// damaged. It stays so. With an empty folder and a new key, [`dispatch_restore`] sets the signer up
+/// again.
+pub const REFUSED_STORE: &str = "store";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
 pub const PENDING_RETRY: &str = "retry";
@@ -509,9 +527,10 @@ pub fn dispatch_take_over_signing(
 /// first approval. Keep it in device-only secure storage beside `store_key`: if the records in
 /// `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
 /// The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-/// padding: decode both and compare the bytes. Read it again after each approval, and after
-/// [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
-/// new ID. Sends nothing.
+/// padding: decode both and compare the bytes. Read it again after each approval, after
+/// [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`, and after a
+/// [`dispatch_resume`] that succeeded, which may have finished one of them: a new install has a new
+/// ID. Sends nothing.
 #[uniffi::export]
 pub fn dispatch_install_id(
     secret_key: String,
@@ -538,8 +557,9 @@ pub fn dispatch_install_id(
 /// `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
 /// [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
 ///
-/// While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
-/// is `true` for every app: [`dispatch_revoke_app`] finds out.
+/// While a restore or take-over is unfinished, or [`dispatch_enrolled_apps`] lists an app by its App
+/// ID, that app can be anyone's, and the answer is `true` for every app: [`dispatch_revoke_app`]
+/// finds out.
 #[uniffi::export]
 pub fn dispatch_app_enrolled(
     client_id: String,
@@ -559,6 +579,8 @@ pub fn dispatch_app_enrolled(
     Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty()
         || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
         || revoking(&store, &identity, &client_id)?
+        || renamed_app(&store, &identity, &client_id)?.is_some()
+        || !unnamed_apps(&store, &identity)?.is_empty()
         || unfinished(&store, &identity)?)
 }
 
@@ -571,7 +593,7 @@ pub fn dispatch_app_enrolled(
 /// A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
 /// as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
 /// as `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client
-/// ID.
+/// ID, also once the client ID is known.
 #[uniffi::export]
 pub fn dispatch_enrolled_apps(
     public_key: String,
@@ -585,15 +607,22 @@ pub fn dispatch_enrolled_apps(
         .map_err(|_| validation("not a Pubky public key"))?
         .z32();
     let store = open_store(&store_dir, &store_key)?;
+    // A record that goes meanwhile takes along what says that it was never signed.
+    let _kept = kept_lock();
+    // An app that is being revoked under another of its client IDs is on its way out, too. One that
+    // was revoked before isn't hidden: a restore can bring it back.
+    let mut leaving = Vec::new();
+    for client_id in revoking_apps(&store, &identity)? {
+        leaving.extend(enrolled_apps(&store, &identity, &client_id)?);
+    }
     let mut enrolled = Vec::new();
     for (client_id, app_ids) in scan_all(&store, &apps_ns(&identity))? {
         let client_id = String::from_utf8(client_id)
             .map_err(|_| validation("an enrolled app's client ID isn't text"))?;
         let mut connected = false;
         for app_id in app_ids.as_chunks::<16>().0 {
-            // An app that is being revoked under another of its client IDs is on its way out, too.
-            connected |= was_signed(&store, &identity, &client_id, app_id)?
-                && !revoked(&store, &identity, app_id)?;
+            connected |=
+                was_signed(&store, &identity, &client_id, app_id)? && !leaving.contains(app_id);
         }
         if connected && !revoking(&store, &identity, &client_id)? {
             enrolled.push(client_id);
@@ -680,14 +709,15 @@ enum Revocation {
     Nothing,
     /// Kept, for these App IDs.
     Kept(Vec<[u8; 16]>),
-    /// Nothing yet: an unfinished restore may bring apps of the client.
+    /// Nothing yet: an app that an unfinished restore brings, or that is known by its App ID alone,
+    /// may be the client's.
     AppsUnknown,
 }
 
 /// Keep the user's decision to revoke the app `client_id` before anything else: an approval in
 /// flight checks it before it is kept, at each step of signing and posting, and before granting,
-/// and if the call can't finish, `dispatch_resume` does. `brought` are its apps that an unfinished
-/// restore took over, once they were looked up.
+/// and if the call can't finish, `dispatch_resume` does. `brought` are its apps by the Homeserver's
+/// grants, once they were looked up.
 fn keep_revocation(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -695,16 +725,20 @@ fn keep_revocation(
     brought: Option<&[[u8; 16]]>,
 ) -> Result<Revocation, PubkyCoreError> {
     let _kept = kept_lock();
-    // With the revocation: a restore that ends after only asking looks for one.
-    if unfinished(store, identity)? {
+    let mut apps = enrolled_apps(store, identity, client_id)?;
+    // The App IDs to record for the client.
+    let mut found = Vec::new();
+    found.extend(renamed_app(store, identity, client_id)?);
+    let (unfinished, unnamed) = (unfinished(store, identity)?, unnamed_apps(store, identity)?);
+    let may_be_unnamed = !unnamed.is_empty() && !client_id.starts_with(UNNAMED_APP);
+    if unfinished || may_be_unnamed {
         let Some(brought) = brought else {
             return Ok(Revocation::AppsUnknown);
         };
-        for app_id in brought {
-            record_app(store, identity, client_id, *app_id, true)?;
-        }
+        let brought = brought.iter();
+        found.extend(brought.filter(|app_id| unfinished || unnamed.contains(app_id)));
     }
-    let mut apps = enrolled_apps(store, identity, client_id)?;
+    apps.extend_from_slice(&found);
     let confirmed = kept_for_app(store, identity, client_id, &[])?;
     if apps.is_empty() && confirmed.is_empty() && !revoking(store, identity, client_id)? {
         return Ok(Revocation::Nothing);
@@ -715,14 +749,25 @@ fn keep_revocation(
         if noted_listed(store, identity, app_id)?.is_some()
             || !clients_of(store, identity, app_id)?.is_empty()
         {
-            record_app(store, identity, client_id, *app_id, true)?;
+            found.push(*app_id);
         }
     }
-    put_revoking(store, identity, client_id, true)?;
     // The App IDs kept now are never approved again, whatever drops their records before the
     // caller gets to them (an expiry, a resume).
     apps.extend(confirmed.into_iter().map(|(_, app_id, _)| app_id));
-    mark_revoked(store, identity, &apps)?;
+    // In one write: without the revocation, the record of a renewal that was never signed would
+    // read as an app that is connected.
+    let mut batch = WriteBatch::new();
+    add_apps(&mut batch, store, identity, client_id, &found)?;
+    batch
+        .put(
+            &revoking_ns(identity),
+            client_id.as_bytes().to_vec(),
+            vec![1],
+        )
+        .map_err(|error| validation(format!("revocation: {error}")))?;
+    add_revoked(&mut batch, identity, &apps)?;
+    store.commit(batch).map_err(store_error)?;
     Ok(Revocation::Kept(apps))
 }
 
@@ -763,6 +808,9 @@ async fn revoke_open(
     // version must not keep an app enrolled); if it fails too, the revocation stays kept for
     // `dispatch_resume`.
     let resumed = signer.resume().await;
+    if resumed.is_ok() {
+        note_signed(signer, store, identity).map_err(pending_error)?;
+    }
     revoke_kept(signer, store, identity, client_id, resumed.is_ok(), pieces).await
 }
 
@@ -822,17 +870,12 @@ async fn revoke_kept(
 
 /// The refusal code when the signer stopped for the user: it won't go on by itself.
 fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str> {
-    if matches!(error, SignerError::NotNamed { .. }) {
-        return Some(REFUSED_OTHER_SIGNER);
+    match (error, signer.status()) {
+        (SignerError::NotNamed { .. }, _) => Some(REFUSED_OTHER_SIGNER),
+        (_, SignerStatus::FirstAccountPresent) => Some(REFUSED_FIRST_ACCOUNT_PRESENT),
+        (_, SignerStatus::FirstEnrollmentHeld) => Some(REFUSED_FIRST_ENROLLMENT_CHANGED),
+        _ => refusal_code(error),
     }
-    if matches!(error, SignerError::Refused(Refusal::FirstAccountPresent))
-        || matches!(signer.status(), SignerStatus::FirstAccountPresent)
-    {
-        return Some(REFUSED_FIRST_ACCOUNT_PRESENT);
-    }
-    (matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld))
-        || matches!(signer.status(), SignerStatus::FirstEnrollmentHeld))
-    .then_some(REFUSED_FIRST_ENROLLMENT_CHANGED)
 }
 
 /// Whether the signer has yet to enroll the identity at its Dispatch. Once that took it, the
@@ -881,11 +924,12 @@ fn first_to_enroll(
             Err(error) => return Err(error),
         }
         // Without a Dispatch its review showed it can never start.
-        if !kept.is_some_and(|kept| match signer {
-            Some(signer) => at_shown_origin(signer, &kept),
+        if !kept.as_ref().is_some_and(|kept| match signer {
+            Some(signer) => at_shown_origin(signer, kept),
             None => kept.origin_shown.is_some(),
         }) {
-            drop_pending(store, identity, &hash)?;
+            // One that the user confirmed since goes on by itself.
+            retire_pending(store, identity, &hash, kept.as_ref(), pieces)?;
         } else if first.is_none() {
             first = Some(request);
         }
@@ -941,6 +985,11 @@ async fn approve_open(
     if sent {
         return finish_delivery(signer, store, identity, &request.hash).await;
     }
+    // Without the kept approval nothing says that the app got the claim of the one it replaced.
+    if earlier.replaces_sent {
+        let delivered = signer.claim_delivered(&request.hash).await;
+        delivered.map_err(signer_error)?;
+    }
     // Before the signer finishes, or an approval it already signed is delivered, at a Dispatch
     // other than the one the user just saw.
     if !at_origin(signer, shown) {
@@ -983,7 +1032,10 @@ async fn approve_open(
         revoke_kept(signer, store, identity, &client_id, true, pieces).await?;
         signer.resume().await.map_err(signer_error)?;
     }
-    if earlier.has_approval() {
+    // A consent that nothing was signed with gives way to what the user confirmed now.
+    if earlier.sealed_claim.is_some()
+        || (earlier.consent.is_some() && signer.holds_claim(&request.hash).map_err(signer_error)?)
+    {
         return match resume_one(signer, keypair, store, identity, request, earlier, pieces).await? {
             true => Ok(()),
             // Dropped: the request changed or was refused since it was kept.
@@ -1000,19 +1052,19 @@ async fn approve_open(
             let review = match signer.review(&request.signed, &request.auth) {
                 Ok(review) => review,
                 Err(error) => {
-                    drop_unsigned(signer, store, identity, request)?;
+                    drop_unsigned(signer, store, identity, request, &earlier)?;
                     return Err(review_error(error));
                 }
             };
             if review.renews && !renewal_shown(signer, &kept, review.app_id)? {
-                drop_unsigned(signer, store, identity, request)?;
+                drop_unsigned(signer, store, identity, request, &earlier)?;
                 return Err(refused(
                     REFUSED_REQUEST,
                     "approving would renew a certificate the review didn't show",
                 ));
             }
             if !at_shown_origin(signer, &kept) {
-                drop_unsigned(signer, store, identity, request)?;
+                drop_unsigned(signer, store, identity, request, &earlier)?;
                 return Err(refused(
                     REFUSED_ORIGIN,
                     "the identity is enrolled at another Dispatch than the review showed",
@@ -1022,7 +1074,12 @@ async fn approve_open(
             // recorded for the app.
             stop_if_revoking(store, identity, request, pieces).map_err(pending_error)?;
             kept.consent = Some(review.consent());
-            save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
+            {
+                let _kept = kept_lock();
+                stop_revoked(store, identity, request).map_err(pending_error)?;
+                put_pending_as_read(store, identity, &request.hash, &earlier, &kept)
+                    .map_err(pending_error)?;
+            }
             approve(signer, store, identity, request, &kept, review, pieces).await?
         }
     };
@@ -1085,14 +1142,14 @@ async fn resume_open(
         }
     }
     if let Err(error) = resumed {
-        return end_resume(signer, store, identity, error, None);
+        return end_resume(signer, store, identity, error, None, pieces);
     }
     let mut delivered = 0;
     // A revocation, done or failed, may leave the signer's newest version unpublished: finish
     // it before anything else is signed, or stop here.
     if !revocations.is_empty() {
         if let Err(error) = signer.resume().await {
-            return end_resume(signer, store, identity, error, failure);
+            return end_resume(signer, store, identity, error, failure, pieces);
         }
     }
     note_signed(signer, store, identity)?;
@@ -1152,14 +1209,14 @@ async fn resume_open(
                 // As above: the next approval is read against a published version, or waits.
                 failure.get_or_insert(error);
                 if let Err(error) = signer.resume().await {
-                    return end_resume(signer, store, identity, error, failure);
+                    return end_resume(signer, store, identity, error, failure, pieces);
                 }
             }
         }
     }
     // This also finds out when another install took over earlier.
     if let Err(error) = signer.run_due().await {
-        return end_resume(signer, store, identity, error, None);
+        return end_resume(signer, store, identity, error, failure, pieces);
     }
     match failure {
         Some(error) => Err(error),
@@ -1174,6 +1231,7 @@ fn end_resume(
     identity: &str,
     error: SignerError,
     failure: Option<PubkyCoreError>,
+    pieces: &mut Abandoned,
 ) -> Result<u32, PubkyCoreError> {
     let Some(code) = stopped_for_user(signer, &error) else {
         return Err(failure.unwrap_or_else(|| signer_error(error)));
@@ -1184,8 +1242,8 @@ fn end_resume(
         if kept
             .as_ref()
             .is_none_or(|kept| kept.grant == GrantDelivery::Unsent)
+            && retire_pending(store, identity, &hash, kept.as_ref(), pieces)?
         {
-            drop_pending(store, identity, &hash)?;
             forget_dropped(signer, store, identity, kept.as_ref())?;
         }
     }
@@ -1244,6 +1302,13 @@ async fn resume_one(
             kept.retire_claim(store, identity, request, pieces)?;
             return Ok(false);
         }
+        // The signer withholds it (recovering, handing over), or its newest version isn't published
+        // yet: wait for it, until the approval expires, instead of dropping it.
+        None if signer.holds_claim(&request.hash).map_err(signer_error)? => {
+            return Err(pending_error(validation(
+                "the signer holds this approval's claim for now",
+            )));
+        }
         None => {
             let review = match signer.review(&request.signed, &request.auth) {
                 Ok(review) => review,
@@ -1255,21 +1320,17 @@ async fn resume_one(
                 }
             };
             // Sign only what the user confirmed (signer host guide 3.2): their saved choice,
-            // or, saved before the review, a first approval with nothing to renew.
-            let renews = review.renews;
-            let review = match &kept.consent {
-                Some(consent) => consent.apply_to(review).ok(),
-                None => (!renews || renewal_shown(signer, &kept, review.app_id)?).then_some(review),
+            // or, saved before the review, a first approval with nothing to renew. A choice to
+            // renew a certificate that was replaced since doesn't apply any more, unless they
+            // confirmed the request again and saw the new one.
+            let saved = kept.consent.as_ref();
+            let review = match saved.and_then(|consent| consent.apply_to(review.clone()).ok()) {
+                Some(review) => Some(review),
+                None if review.renews => {
+                    renewal_shown(signer, &kept, review.app_id)?.then_some(review)
+                }
+                None => saved.is_none().then_some(review),
             };
-            // An approval signed before (its consent is saved) reads as a renewal of its own
-            // certificate while the signer withholds its claim (recovering, handing over) or its
-            // newest version isn't published yet: wait for it, until the approval expires,
-            // instead of dropping it. Nothing is signed on this path.
-            if review.is_none() && renews && kept.consent.is_some() {
-                return Err(pending_error(validation(
-                    "the signer holds this approval's claim for now",
-                )));
-            }
             let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
                 drop_pending_as_read(store, identity, &request.hash, Some(&kept))
                     .map_err(pending_error)?;
@@ -1280,7 +1341,7 @@ async fn resume_one(
             // Saved before signing, so a claim the signer then withholds reads as this
             // approval's own, not a renewal nobody confirmed.
             let mut kept = kept;
-            if kept.consent.is_none() {
+            if kept.consent.as_ref() != Some(&review.consent()) {
                 let read = kept.clone();
                 kept.consent = Some(review.consent());
                 kept.replaces_sent = false;
@@ -1330,7 +1391,7 @@ async fn approve(
 ) -> Result<ApprovedRequest, PubkyCoreError> {
     match label_holder(signer, store, identity, request.app_request.body())? {
         Some(LabelHolder::Connected(client_id)) => {
-            drop_unsigned(signer, store, identity, request)?;
+            drop_unsigned(signer, store, identity, request, kept)?;
             return Err(refused(REFUSED_LABEL_TAKEN, &client_id));
         }
         Some(LabelHolder::Leaving(_)) => {
@@ -1364,7 +1425,7 @@ async fn approve(
     {
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
-            drop_unsigned(signer, store, identity, request)?;
+            drop_unsigned(signer, store, identity, request, kept)?;
             Err(review_error(error))
         }
         Err(error) => Err(signer_error(error)),
@@ -1591,8 +1652,9 @@ async fn send_grant(
         Poll::Pending => {
             let posted = std::future::poll_fn(|cx| {
                 let _kept = kept_lock();
-                match stop_revoked(store, identity, request) {
-                    Ok(()) => send.as_mut().poll(cx).map(Ok),
+                // The time again, too: another call may have held the lock for long.
+                match stop_revoked(store, identity, request).and_then(|()| remaining()) {
+                    Ok(_) => send.as_mut().poll(cx).map(Ok),
                     Err(error) => Poll::Ready(Err(error)),
                 }
             });
@@ -1808,6 +1870,10 @@ impl EnrollmentRequest {
 /// keys, the signature and the scopes, joined by `.`. The body is built again from both (Dispatch
 /// wire 3.10.1). `None` for any other form, such as the longer one of earlier versions.
 fn read_app_request(text: &str, auth: &AuthRequest) -> Option<SignedDoc> {
+    // Before anything is built from it. A dot precedes the bundle key, the signature and each scope.
+    if text.len() > MAX_APP_REQUEST || text.matches('.').count() > 2 + MAX_SCOPES {
+        return None;
+    }
     let mut parts = text.split('.');
     let signing_key = unb64_array(parts.next()?).ok()?;
     let bundle_key = unb64_array(parts.next()?).ok()?;
@@ -1926,8 +1992,15 @@ fn open_store(store_dir: &str, store_key: &str) -> Result<Arc<SqliteStore>, Pubk
     // The store creates its folder itself, readable by this user only.
     SqliteStore::open(&dir, StoreKey::from_bytes(*key))
         .map(Arc::new)
-        .map_err(|error| PubkyCoreError::State {
-            details: format!("signer store: {error}"),
+        .map_err(|error| match &error {
+            SqliteStoreError::WrongKeyOrCorrupt => refused(REFUSED_STORE, &error.to_string()),
+            // A header of another type is damaged as well. The store has only this text for it.
+            SqliteStoreError::Sqlite(text) if text.starts_with("Invalid column type") => {
+                refused(REFUSED_STORE, text)
+            }
+            _ => PubkyCoreError::State {
+                details: format!("signer store: {error}"),
+            },
         })
 }
 
@@ -2199,7 +2272,11 @@ fn finish_unsigned_revocation(
         None => return Ok(()),
     };
     let mut batch = WriteBatch::new();
-    for (hash, app_id, _) in kept_for_app(store, identity, client_id, &[])? {
+    // Also those of the same app under another client ID: its App ID is never approved again.
+    let own = kept_for_app(store, identity, client_id, &[])?;
+    let mut app_ids: Vec<[u8; 16]> = own.iter().map(|(_, app_id, _)| *app_id).collect();
+    app_ids.extend_from_slice(forget.unwrap_or_default());
+    for (hash, app_id, _) in kept_for_app(store, identity, client_id, &app_ids)? {
         batch
             .delete(&pending_ns(identity), hash.to_vec())
             .and_then(|batch| batch.put(&revoked_ns(identity), app_id.to_vec(), vec![1]))
@@ -2499,7 +2576,8 @@ fn save_pending(
 
 /// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
 /// consent goes on from where it stopped, within its hour: confirming it again doesn't extend
-/// that, so neither an old relay nor a consent that no longer applies is retried longer. One
+/// that, so neither an old relay nor a consent that no longer applies is retried longer. What the
+/// user saw now is noted with it, in case nothing was signed with that consent. One
 /// whose grant was sent answers the same request for its hour. Past its hour, what the user
 /// confirms now replaces it. Always keep a grant that may have gone out.
 fn keep_confirmed(
@@ -2509,7 +2587,21 @@ fn keep_confirmed(
     mut confirmed: Pending,
 ) -> Result<Option<Pending>, PubkyCoreError> {
     match kept_approval(store, identity, hash)? {
-        Some(earlier) if earlier.stands(confirmed.saved_at) => Ok(None),
+        Some(earlier) if earlier.stands(confirmed.saved_at) => {
+            let shown = Pending {
+                renews_shown: confirmed.renews_shown,
+                renews_certificate_shown: confirmed.renews_certificate_shown,
+                origin_shown: confirmed.origin_shown,
+                ..earlier.clone()
+            };
+            if earlier.grant == GrantDelivery::Unsent
+                && earlier.sealed_claim.is_none()
+                && !same_approval(Some(&earlier), Some(&shown))
+            {
+                put_pending(store, identity, hash, &shown)?;
+            }
+            Ok(None)
+        }
         replaced => {
             confirmed.replaces_sent = replaced.as_ref().is_some_and(|earlier| {
                 earlier.replaces_sent || earlier.grant == GrantDelivery::Sent
@@ -2783,12 +2875,21 @@ fn mark_revoked(
         return Ok(());
     }
     let mut batch = WriteBatch::new();
+    add_revoked(&mut batch, identity, app_ids)?;
+    store.commit(batch).map_err(store_error)
+}
+
+fn add_revoked(
+    batch: &mut WriteBatch,
+    identity: &str,
+    app_ids: &[[u8; 16]],
+) -> Result<(), PubkyCoreError> {
     for app_id in app_ids {
         batch
             .put(&revoked_ns(identity), app_id.to_vec(), vec![1])
             .map_err(|error| validation(format!("revoked app: {error}")))?;
     }
-    store.commit(batch).map_err(store_error)
+    Ok(())
 }
 
 fn revoked_ns(identity: &str) -> String {
@@ -2820,9 +2921,10 @@ fn is_enrolled(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCo
 }
 
 fn unix_time() -> Duration {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    #[cfg(test)]
+    let since = since.map(|since| since + tests::ahead());
+    since.unwrap_or_default()
 }
 
 fn unix_now() -> u64 {
@@ -2964,13 +3066,51 @@ fn remember_app(
 ) -> Result<(), PubkyCoreError> {
     // Under the lock, so a revocation that found no signer never writes over it.
     let _kept = kept_lock();
-    record_app(store, identity, client_id, app_id, true)?;
+    put_app(store, identity, client_id, app_id)
+}
+
+/// [`remember_app`] for a caller holding [`kept_lock`].
+fn put_app(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: [u8; 16],
+) -> Result<(), PubkyCoreError> {
+    let mut batch = WriteBatch::new();
+    add_apps(&mut batch, store, identity, client_id, &[app_id])?;
+    store.commit(batch).map_err(store_error)?;
     // Its client is known now. Only a queued revocation still finds the app by its App ID.
     let unnamed = unnamed_app(&app_id);
     if client_id == unnamed || revoking(store, identity, &unnamed)? {
         return Ok(());
     }
     drop_app(store, identity, &unnamed, app_id)
+}
+
+/// Add to `batch` that `app_ids` are enrolled for `client_id`, by an approval that was signed.
+fn add_apps(
+    batch: &mut WriteBatch,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_ids: &[[u8; 16]],
+) -> Result<(), PubkyCoreError> {
+    let failed = |error| validation(format!("enrolled app: {error}"));
+    let mut apps = enrolled_apps(store, identity, client_id)?;
+    for app_id in app_ids {
+        if !apps.contains(app_id) {
+            apps.push(*app_id);
+        }
+        let key = unsigned_key(client_id, app_id);
+        batch.delete(&unsigned_ns(identity), key).map_err(failed)?;
+    }
+    if !app_ids.is_empty() {
+        let client = client_id.as_bytes().to_vec();
+        batch
+            .put(&apps_ns(identity), client, apps.concat())
+            .map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// Record the App ID an approval is about to sign, unless the user is revoking the app or
@@ -2989,40 +3129,17 @@ fn remember_app_to_sign(
             "the user revoked this app while it was being approved",
         ));
     }
-    record_app(store, identity, client_id, app_id, false)
-}
-
-fn record_app(
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    client_id: &str,
-    app_id: [u8; 16],
-    signed: bool,
-) -> Result<(), PubkyCoreError> {
     let mut apps = enrolled_apps(store, identity, client_id)?;
-    let known = apps.contains(&app_id);
-    if known && !signed {
+    if apps.contains(&app_id) {
         return Ok(());
     }
+    apps.push(app_id);
+    let (key, client) = (unsigned_key(client_id, &app_id), client_id.as_bytes());
     let mut batch = WriteBatch::new();
-    let (ns, key) = (unsigned_ns(identity), unsigned_key(client_id, &app_id));
-    if signed {
-        batch.delete(&ns, key)
-    } else {
-        batch.put(&ns, key, vec![1])
-    }
-    .and_then(|batch| {
-        if known {
-            return Ok(batch);
-        }
-        apps.push(app_id);
-        batch.put(
-            &apps_ns(identity),
-            client_id.as_bytes().to_vec(),
-            apps.concat(),
-        )
-    })
-    .map_err(|error| validation(format!("enrolled app: {error}")))?;
+    batch
+        .put(&unsigned_ns(identity), key, vec![1])
+        .and_then(|batch| batch.put(&apps_ns(identity), client.to_vec(), apps.concat()))
+        .map_err(|error| validation(format!("enrolled app: {error}")))?;
     store.commit(batch).map_err(store_error)
 }
 
@@ -3057,14 +3174,15 @@ fn note_signed(
     Ok(())
 }
 
-/// Drop a kept approval that won't be signed.
+/// Drop a kept approval that won't be signed, as the caller read it as `kept`.
 fn drop_unsigned(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &EnrollmentRequest,
+    kept: &Pending,
 ) -> Result<(), PubkyCoreError> {
-    drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+    drop_pending_as_read(store, identity, &request.hash, Some(kept)).map_err(pending_error)?;
     forget_unsigned(signer, store, identity, request)
 }
 
@@ -3083,7 +3201,8 @@ fn forget_dropped(
 
 /// After an approval of `request` was dropped unsigned: forget the App ID recorded for its client
 /// ID, so neither a review nor a revocation reads it as enrolled. It stays once an approval of
-/// that client ID was signed, and as the only record of an app the signer lists: that one was.
+/// that client ID was signed, and as the only record of an app the signer lists: that one was. A
+/// revocation of the client ID finds its app by it, and forgets it then.
 fn forget_unsigned(
     signer: &Signer,
     store: &Arc<SqliteStore>,
@@ -3097,15 +3216,20 @@ fn forget_unsigned(
         .map_err(signer_error)?
         .iter()
         .any(|app| app.app_id == app_id && app.listed_cert.is_some());
+    // From the reads to the write, so that no revocation is saved in between.
+    let _kept = kept_lock();
+    if revoking(store, identity, client_id)? {
+        return Ok(());
+    }
     if listed {
         if was_signed(store, identity, client_id, &app_id)? {
             return Ok(());
         }
         if clients_of(store, identity, &app_id)? == [client_id.as_str()] {
-            return remember_app(store, identity, client_id, app_id);
+            return put_app(store, identity, client_id, app_id);
         }
     }
-    forget_app(store, identity, client_id, app_id)
+    drop_app(store, identity, client_id, app_id)
 }
 
 /// Forget the app `client_id`, and the App IDs revoked with it under every other client of the
@@ -3119,6 +3243,14 @@ fn forget_revoked_apps(
     let _kept = kept_lock();
     let ns = apps_ns(identity);
     let mut batch = WriteBatch::new();
+    for (key, _) in scan_all(store, &unsigned_ns(identity))? {
+        let (app_id, client) = key.split_at(16.min(key.len()));
+        if client == client_id.as_bytes() || app_ids.iter().any(|revoked| revoked == app_id) {
+            batch
+                .delete(&unsigned_ns(identity), key)
+                .map_err(|error| validation(format!("enrolled app: {error}")))?;
+        }
+    }
     for (client, value) in scan_all(store, &ns)? {
         let kept: Vec<[u8; 16]> = value
             .as_chunks::<16>()
@@ -3195,7 +3327,31 @@ fn unsigned_key(client_id: &str, app_id: &[u8; 16]) -> Vec<u8> {
 
 /// What an app that no client ID is known for is recorded by in place of one.
 fn unnamed_app(app_id: &[u8; 16]) -> String {
-    format!("dispatch-app:{}", zbase32_encode(app_id))
+    format!("{UNNAMED_APP}{}", zbase32_encode(app_id))
+}
+
+/// The App IDs of the apps recorded by [`unnamed_app`].
+fn unnamed_apps(store: &Arc<SqliteStore>, identity: &str) -> Result<Vec<[u8; 16]>, PubkyCoreError> {
+    let mut unnamed = Vec::new();
+    for (client_id, app_ids) in scan_all(store, &apps_ns(identity))? {
+        let app_ids = app_ids.as_chunks::<16>().0.iter();
+        unnamed.extend(app_ids.filter(|app_id| unnamed_app(app_id).as_bytes() == client_id));
+    }
+    Ok(unnamed)
+}
+
+/// The app that the host still calls by [`unnamed_app`], when it is recorded under its client ID.
+fn renamed_app(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    name: &str,
+) -> Result<Option<[u8; 16]>, PubkyCoreError> {
+    let app_id = name.strip_prefix(UNNAMED_APP).map(zbase32_decode);
+    let Some(Ok(app_id)) = app_id else {
+        return Ok(None);
+    };
+    let recorded = !clients_of(store, identity, &app_id)?.is_empty();
+    Ok(recorded.then_some(app_id))
 }
 
 fn apps_ns(identity: &str) -> String {
@@ -3245,22 +3401,30 @@ fn no_dispatch() -> PubkyCoreError {
     )
 }
 
-/// A signer error, coded for the host: a first enrollment held for the user refuses; a
-/// wrong clock and anything else leaves the work kept for [`dispatch_resume`].
+/// The refusal code of what doesn't pass by waiting.
+fn refusal_code(error: &SignerError) -> Option<&'static str> {
+    Some(match error {
+        SignerError::NotNamed { .. } => REFUSED_OTHER_SIGNER,
+        SignerError::Refused(Refusal::FirstAccountPresent) => REFUSED_FIRST_ACCOUNT_PRESENT,
+        SignerError::Refused(Refusal::FirstEnrollmentHeld) => REFUSED_FIRST_ENROLLMENT_CHANGED,
+        SignerError::Store(StoreError::Corrupt) => REFUSED_STORE,
+        SignerError::Records(_)
+        | SignerError::StoredData(_)
+        | SignerError::Alarm(_)
+        | SignerError::Refused(
+            Refusal::Erased | Refusal::UnreadableBackup | Refusal::HomeserverCopyUnreadable,
+        ) => REFUSED_RESTORE,
+        _ => return None,
+    })
+}
+
+/// A signer error, coded for the host: what waits for the user refuses; a wrong clock and
+/// anything else leaves the work kept for [`dispatch_resume`].
 fn signer_error(error: SignerError) -> PubkyCoreError {
+    if let Some(code) = refusal_code(&error) {
+        return refused(code, &format!("signer: {error}"));
+    }
     let code = match &error {
-        SignerError::Refused(Refusal::FirstAccountPresent) => {
-            return refused(REFUSED_FIRST_ACCOUNT_PRESENT, &format!("signer: {error}"));
-        }
-        SignerError::Refused(Refusal::FirstEnrollmentHeld) => {
-            return refused(
-                REFUSED_FIRST_ENROLLMENT_CHANGED,
-                &format!("signer: {error}"),
-            );
-        }
-        SignerError::NotNamed { .. } => {
-            return refused(REFUSED_OTHER_SIGNER, &format!("signer: {error}"));
-        }
         SignerError::Refused(Refusal::ClockOff { .. }) => PENDING_CLOCK,
         _ => PENDING_RETRY,
     };
@@ -3289,9 +3453,12 @@ fn pending_error(error: PubkyCoreError) -> PubkyCoreError {
     }
 }
 
-fn store_error(error: pubky_dispatch_client::error::StoreError) -> PubkyCoreError {
-    PubkyCoreError::State {
-        details: format!("signer store: {error}"),
+fn store_error(error: StoreError) -> PubkyCoreError {
+    match error {
+        StoreError::Corrupt => refused(REFUSED_STORE, &error.to_string()),
+        _ => PubkyCoreError::State {
+            details: format!("signer store: {error}"),
+        },
     }
 }
 
@@ -3307,6 +3474,23 @@ mod tests {
 
     mod restore;
     mod take_over;
+
+    thread_local! {
+        /// How many seconds the time this library reads is ahead in the test on this thread.
+        static AHEAD: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+    }
+
+    pub(super) fn ahead() -> Duration {
+        Duration::from_secs(AHEAD.with(|ahead| ahead.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    /// Ends the hour of every approval kept until then in the test on this thread.
+    fn an_hour_passes() -> impl FnOnce() + Send + 'static {
+        let ahead = AHEAD.with(Arc::clone);
+        move || {
+            ahead.fetch_add(PENDING_TTL_SECS, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn claim_channel_matches_the_companion_claims_rule() {
@@ -3562,6 +3746,28 @@ mod tests {
             request.origin.as_deref(),
             Some("https://dispatch.staging.pubky.app")
         );
+    }
+
+    #[test]
+    fn an_app_request_over_the_size_limits_of_the_dispatch_is_refused_as_one_that_cant_be_read() {
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let url = Url::parse(&link).unwrap();
+        let short = unique_query(&url, REQUEST_PARAM).unwrap().unwrap();
+        let fixed: Vec<&str> = short.split('.').take(3).collect();
+        let answer = |scopes: &str| {
+            let request = format!("{}{scopes}", fixed.join("."));
+            let error = EnrollmentRequest::parse(&link.replace(&short, &request));
+            error.err().unwrap().to_string()
+        };
+        let longest = format!(".{0}:{0}", "s".repeat(32));
+        for (scopes, code) in [
+            (longest.repeat(32), "dispatch-refused/signature: "),
+            (longest.repeat(32) + "s", "dispatch-refused/link: "),
+            (".s".repeat(33), "dispatch-refused/link: "),
+        ] {
+            let error = answer(&scopes);
+            assert!(error.contains(code), "{}: {error}", scopes.len());
+        }
     }
 
     #[test]
@@ -3833,7 +4039,11 @@ mod tests {
         remember_app(&store, "me", "to.bitkit", [5u8; 16]).unwrap();
         remember_app(&store, "me", "only.revoked", [3u8; 16]).unwrap();
         remember_app(&store, "me", "unrelated", [6u8; 16]).unwrap();
-        forget_revoked_apps(&store, "me", "to.bitkit", &[[3u8; 16]]).unwrap();
+        for client in ["to.bitkit", "not.signed"] {
+            remember_app_to_sign(&store, "me", client, [7u8; 16]).unwrap();
+        }
+        forget_revoked_apps(&store, "me", "to.bitkit", &[[3u8; 16], [7u8; 16]]).unwrap();
+        assert!(scan_all(&store, &unsigned_ns("me")).unwrap().is_empty());
         assert!(store
             .get(&apps_ns("me"), b"only.revoked")
             .unwrap()
@@ -3922,6 +4132,82 @@ mod tests {
         let error = approved.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-pubky: "), "{error}");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_store_that_is_never_read_again_has_its_own_code() {
+        let secret = hex::encode(Keypair::random().secret_key());
+        let identity = Keypair::random().public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-store-test-{}", unix_now_nanos()));
+        let calls = |path: &std::path::Path, key: &str| {
+            let (path, key) = (path.to_str().unwrap().to_owned(), key.repeat(32));
+            let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let me = || (secret.clone(), path.clone(), key.clone());
+            let (review, enrolled) = (identity.clone(), identity.clone());
+            let app = "to.bitkit".to_owned();
+            [
+                dispatch_review_request(link, review, path.clone(), key.clone()).map(drop),
+                dispatch_enrolled_apps(enrolled, path.clone(), key.clone()).map(drop),
+                dispatch_revoke_app(app, me().0, me().1, me().2).map(drop),
+                dispatch_resume(me().0, me().1, me().2).map(drop),
+                dispatch_restore(me().0, me().1, me().2, None, None).map(drop),
+                dispatch_install_id(me().0, me().1, me().2).map(drop),
+            ]
+            .map(|answer| answer.unwrap_err().to_string())
+        };
+        // Behind the header, or in the type of its value.
+        for behind in [true, false] {
+            let store = dir.join(format!("behind-{behind}"));
+            drop(open_store(store.to_str().unwrap(), &"ab".repeat(32)).unwrap());
+            let file = store.join("store.sqlite");
+            let mut bytes = std::fs::read(&file).unwrap();
+            if behind {
+                // The first page has the schema, the next two the header and its index.
+                let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+                bytes[3 * page..].fill(7);
+            } else {
+                // A record starts with its own size and the types of its values: here a text of six
+                // bytes and a blob, whose type is one less than that of a text as long.
+                let typed = |at: &usize| bytes[at - 4..at - 2] == [4, 25];
+                let mut named =
+                    (4..bytes.len() - 6).filter(|&at| bytes[at..].starts_with(b"header"));
+                let at = named.find(typed).unwrap();
+                bytes[at - 1] += 1;
+            }
+            std::fs::write(&file, bytes).unwrap();
+            for error in calls(&store, "ab") {
+                assert!(
+                    error.contains("dispatch-refused/store: "),
+                    "{behind}: {error}"
+                );
+            }
+        }
+        // What may clear up has no such code.
+        for error in [
+            StoreError::Unavailable,
+            StoreError::Full,
+            StoreError::Unknown,
+        ] {
+            let answers = [store_error(error.clone()), signer_error(error.into())];
+            assert!(!answers.iter().any(is_refusal), "{answers:?}");
+        }
+        let store = dir.join("store");
+        drop(open_store(store.to_str().unwrap(), &"ab".repeat(32)).unwrap());
+        for error in calls(&store, "cd") {
+            assert!(error.contains("dispatch-refused/store: "), "{error}");
+        }
+        let _ = std::fs::remove_file(store.join("store.sqlite-wal"));
+        std::fs::write(store.join("store.sqlite"), [7; 8192]).unwrap();
+        for error in calls(&store, "ab") {
+            assert!(error.contains("dispatch-refused/store: "), "{error}");
+        }
+        // One that can't be reached may open later.
+        std::fs::write(dir.join("file"), "").unwrap();
+        for error in calls(&dir.join("file/store"), "ab") {
+            assert!(error.contains("signer store: "), "{error}");
+            assert!(!error.contains("dispatch-refused/"), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5187,6 +5473,36 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn a_grant_is_not_posted_once_its_hour_ended_while_it_waited() {
+        let dir = delivery_test_dir();
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let expire = an_hour_passes();
+        let connecting = async move {
+            let (connected, connects) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                // The poll that goes on with the grant waits for this one's turn to end.
+                let _kept = kept_lock();
+                connected.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                expire();
+            });
+            connects.await.unwrap();
+            panic!("the grant is posted after its approval's hour")
+        };
+        let kept = Pending::confirmed(&link);
+        let window = DeliveryWindow::start();
+        let sent = send_grant(&store, "me", &request, kept, window, connecting).await;
+        let error = sent.unwrap_err().to_string();
+        assert!(error.contains("dispatch-pending/unconfirmed: "), "{error}");
+        let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
+        assert_eq!(kept.grant, GrantDelivery::Unconfirmed);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The signer an approval creates at `origin`, before its first enrollment.
     async fn unenrolled_signer(
         store: &Arc<SqliteStore>,
@@ -6142,21 +6458,22 @@ mod tests {
                 .await
                 .unwrap();
 
-            // The hour of one is over: a resume drops it, while the other one still waits.
+            // The hour of one is over, and the newer renewal replaced the other: a resume drops both.
             let expire = |hash: &[u8; 32]| {
                 let mut kept = kept_approval(&store, &identity, hash).unwrap().unwrap();
                 kept.saved_at -= PENDING_TTL_SECS + 1;
                 save_pending(&store, &identity, hash, &kept).unwrap();
             };
-            let [(again, waiting), (_, dropped)] = &failed;
-            expire(dropped);
+            let [(again, replaced), (_, expired)] = &failed;
+            expire(expired);
             let pieces = &mut Vec::new();
             let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
-            assert!(resumed.is_err());
-            assert!(kept_approval(&store, &identity, dropped).unwrap().is_none());
+            assert_eq!(resumed.unwrap(), 0);
+            for hash in [replaced, expired] {
+                assert!(kept_approval(&store, &identity, hash).unwrap().is_none());
+            }
             let after_resume = enrolled();
-            // The user confirms the other one again after its hour, and it is refused now.
-            expire(waiting);
+            // The user confirms one of them again, and it is refused now.
             let refused = confirm_and_approve(&mut signer, &keypair, &store, again).await;
             let error = refused.unwrap_err().to_string();
             assert!(
@@ -6316,6 +6633,227 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_revocation_saved_while_an_unsigned_renewal_is_dropped_is_carried_out() {
+        // Saved before the renewal's client ID is forgotten, or while that waits for its turn.
+        for waits in [false, true] {
+            let mut shop = ConnectedShop::new().await;
+            let renewal = shop.link("new.example");
+            shop.fail_to_approve(&renewal, false).await;
+            let request = &EnrollmentRequest::parse(&renewal).unwrap();
+            let (signer, store, identity) = (&shop.signer, &shop.store, &shop.identity);
+            drop_pending(store, identity, &request.hash).unwrap();
+            if waits {
+                std::thread::scope(|scope| {
+                    let kept = kept_lock();
+                    let forgets = scope.spawn(|| forget_unsigned(signer, store, identity, request));
+                    std::thread::sleep(Duration::from_millis(500));
+                    put_revoking(store, identity, "new.example", true).unwrap();
+                    mark_revoked(store, identity, &[shop.keys.app_id_bytes()]).unwrap();
+                    drop(kept);
+                    forgets.join().unwrap().unwrap();
+                });
+            } else {
+                let kept = keep_revocation(store, identity, "new.example", None).unwrap();
+                assert!(matches!(kept, Revocation::Kept(_)));
+                forget_unsigned(signer, store, identity, request).unwrap();
+            }
+
+            assert_eq!(shop.resume().await, Ok(0), "waits: {waits}");
+            let apps = shop.signer.apps().unwrap();
+            let connected = apps.iter().any(|app| app.standing == AppStanding::Listed);
+            assert!(!connected, "waits: {waits}");
+            assert!(!shop.revocable("new.example") && !shop.revocable("shop.example"));
+            shop.close().await;
+        }
+    }
+
+    #[test]
+    fn a_revocation_and_the_client_id_it_needs_are_saved_together() {
+        let dir = std::env::temp_dir().join(format!("dispatch-atomic-{}", unix_now_nanos()));
+        let open = || open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let store = open();
+        // What another connection reads is what a call that stops there leaves.
+        let seen = open();
+        for n in 0..10 {
+            let client = &format!("{n}.example");
+            let (link, hash) = client_link(client, &SHOP);
+            let request = EnrollmentRequest::parse(&link).unwrap();
+            let app_id = request.app_request.body().app_id;
+            save_pending(&store, "me", &hash, &Pending::confirmed(&link)).unwrap();
+            remember_app_to_sign(&store, "me", client, app_id).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| keep_revocation(&store, "me", client, None).unwrap());
+                while !was_signed(&seen, "me", client, &app_id).unwrap() {}
+                assert!(revoking(&seen, "me", client).unwrap(), "{client}");
+                assert!(revoked(&seen, "me", &app_id).unwrap(), "{client}");
+            });
+        }
+        drop((store, seen));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_client_id_being_forgotten_is_never_listed() {
+        const NOTED: usize = 40;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-listing-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap(), "ab".repeat(32));
+        let store = open_store(path, &key).unwrap();
+        let identity = Keypair::random().public_key().z32();
+        let note = |n: usize| (format!("{n}.example"), [n as u8; 16]);
+        for (client, app_id) in (0..NOTED).map(note) {
+            remember_app_to_sign(&store, &identity, &client, app_id).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let forgets = scope.spawn(|| {
+                for (client, app_id) in (0..NOTED).map(note) {
+                    forget_app(&store, &identity, &client, app_id).unwrap();
+                }
+            });
+            while !forgets.is_finished() {
+                let listed = dispatch_enrolled_apps(identity.clone(), path.into(), key.clone());
+                assert_eq!(listed.unwrap(), Vec::<String>::new());
+            }
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_revocation_without_a_signer_drops_its_app_under_every_client_id() {
+        // Whether the install has a signer that signed nothing for the app, or none.
+        for signer in [false, true] {
+            let dir = std::env::temp_dir().join(format!("dispatch-every-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+            for client in ["one.example", "two.example"] {
+                let (link, hash) = app_link(&keys, client, &SHOP);
+                save_pending(&store, "me", &hash, &Pending::confirmed(&link)).unwrap();
+            }
+            let Revocation::Kept(apps) =
+                keep_revocation(&store, "me", "one.example", None).unwrap()
+            else {
+                panic!("nothing to revoke")
+            };
+            let forget = (!signer).then_some(&apps[..]);
+            finish_unsigned_revocation(&store, "me", "one.example", forget).unwrap();
+            assert!(
+                pending(&store, "me").unwrap().is_empty(),
+                "signer: {signer}"
+            );
+            assert!(revoking_apps(&store, "me").unwrap().is_empty());
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_a_revocation_publishes_is_listed() {
+        let mut shop = ConnectedShop::new().await;
+        let (other, _) = client_link("other.example", &["paykit_pay", "paykit_contacts"]);
+        let other = other.replace("https://httprelay.pubky.app/inbox/", &shop.relay);
+        shop.approve(&other).await.unwrap();
+        let renewal = shop.link("new.example");
+        shop.fail_to_approve(&renewal, true).await;
+
+        let (signer, store, identity) = (&mut shop.signer, &shop.store, &shop.identity);
+        keep_revocation(store, identity, "other.example", None).unwrap();
+        let pieces = &mut Vec::new();
+        let revoked = revoke_open(signer, store, identity, "other.example", pieces).await;
+        assert!(revoked.unwrap());
+        assert_eq!(shop.enrolled(), ["new.example", "shop.example"]);
+        shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_takeover_ends_an_approval_with_the_pieces_it_uploaded() {
+        let mut shop = ConnectedShop::new().await;
+        let renewal = shop.link("new.example");
+        shop.fail_to_approve(&renewal, true).await;
+        let (link, hash) = client_link("other.example", &["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let sealed = Pending::confirmed(&link)
+            .prepare_claim(&shop.store, &shop.identity, &request, &[3; 3000], "caps")
+            .unwrap()
+            .unwrap();
+        let there = open_store(shop.dir.join("there").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let other = shop.scripted.take_over(&there, &shop.keypair).await;
+
+        let (signer, store, identity) = (&mut shop.signer, &shop.store, &shop.identity);
+        let pieces = &mut Vec::new();
+        let resumed = resume_open(signer, &shop.keypair, store, identity, pieces).await;
+        let error = resumed.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+        assert!(kept_approval(store, identity, &hash).unwrap().is_none());
+        let urls = |pieces: Vec<HttpRelayInboxChannel>| {
+            let urls = pieces.iter().map(|piece| piece.to_url());
+            urls.collect::<Vec<_>>()
+        };
+        let uploaded = urls(request.piece_channels(&sealed).collect());
+        assert!(!uploaded.is_empty());
+        assert_eq!(urls(pieces.drain(..).flatten().collect()), uploaded);
+        other.close().await.unwrap();
+        drop(there);
+        shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_resume_says_first_why_an_approval_was_refused() {
+        let mut shop = ConnectedShop::new().await;
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let taken = shop.link_of(&keys, "other.example");
+        confirm(&shop.signer, &shop.store, &shop.identity, &taken).unwrap();
+        // The signer's own work after it can't reach the Dispatch.
+        let unreachable = pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/apps".into(),
+            after: 0,
+        };
+        shop.scripted.dispatch.fail_next(unreachable);
+        let error = shop.resume().await.unwrap_err();
+        assert!(
+            error.contains("dispatch-refused/label-taken: shop.example"),
+            "{error}"
+        );
+        shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_answered_claim_is_never_sent_again_after_another_dispatch_was_shown() {
+        let mut shop = ConnectedShop::new().await;
+        let link = shop.link("shop.example");
+        shop.approve(&link).await.unwrap();
+        // The call that sent the grant stopped before the signer dropped its claim.
+        join(&shop.scripted.dispatch, &shop.keys, &shop.signer);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let review = shop.signer.review(&request.signed, &request.auth).unwrap();
+        shop.signer.approve(review).await.unwrap();
+        join(&shop.scripted.dispatch, &shop.keys, &shop.signer);
+        let listed = shop.signer.apps().unwrap()[0].listed_cert;
+
+        an_hour_passes()();
+        confirm(&shop.signer, &shop.store, &shop.identity, &link).unwrap();
+        let (signer, store, identity) = (&mut shop.signer, &shop.store, &shop.identity);
+        let shown = "https://elsewhere.example";
+        let pieces = &mut Vec::new();
+        let approved = approve_open(
+            signer,
+            &shop.keypair,
+            store,
+            identity,
+            &request,
+            shown,
+            pieces,
+        );
+        let error = approved.await.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/origin: "), "{error}");
+
+        // What the user confirms at the right one is signed, as the app has the claim before.
+        shop.approve(&link).await.unwrap();
+        assert_ne!(shop.signer.apps().unwrap()[0].listed_cert, listed);
+        shop.close().await;
+    }
+
+    #[tokio::test]
     async fn a_renewal_published_after_its_hour_keeps_its_client_id() {
         let mut shop = ConnectedShop::new().await;
         let listed = shop.signer.apps().unwrap()[0].listed_cert;
@@ -6332,6 +6870,34 @@ mod tests {
         assert!(shop.revocable("new.example"));
         assert_eq!(shop.enrolled(), ["new.example", "shop.example"]);
         shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_a_newer_one_replaced_ends_or_is_signed_as_confirmed_anew() {
+        // The user confirms the same link again, or the app starts again. Or both: the call stopped
+        // once it had kept what the user confirmed.
+        for (confirms, stops) in [(true, false), (true, true), (false, false)] {
+            let label = format!("confirms: {confirms}, stops: {stops}");
+            let mut shop = ConnectedShop::new().await;
+            let replaced = shop.link("shop.example");
+            shop.fail_to_approve(&replaced, false).await;
+            let newer = shop.link("shop.example");
+            shop.approve(&newer).await.unwrap();
+            let listed = shop.signer.apps().unwrap()[0].listed_cert;
+            if stops {
+                confirm(&shop.signer, &shop.store, &shop.identity, &replaced).unwrap();
+            } else if confirms {
+                shop.approve(&replaced).await.unwrap();
+            }
+            assert_eq!(shop.resume().await, Ok(u32::from(stops)), "{label}");
+            let now = shop.signer.apps().unwrap()[0].listed_cert;
+            assert_eq!(now != listed, confirms, "{label}");
+            let hash = EnrollmentRequest::parse(&replaced).unwrap().hash;
+            let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
+            assert_eq!(kept.is_some(), confirms);
+            assert_eq!(shop.enrolled(), ["shop.example"]);
+            shop.close().await;
+        }
     }
 
     #[tokio::test]
@@ -6725,6 +7291,61 @@ mod tests {
                 .iter()
                 .filter(|sent| sent.path_and_query == "/v1/enroll");
             assert_eq!(sent.count(), enrolls);
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_stops_a_first_enrollment_until_it_is_gone() {
+        use pubky_dispatch_client::testing::Fault;
+        use pubky_dispatch_core::http::ErrorCode;
+        use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
+
+        let (relay, _) = loopback_relay().await;
+        for (path, resumes) in [
+            (SIGNER_BACKUP_PATH, false),
+            (SIGNER_BACKUP_PATH, true),
+            (IDENTITY_PATH, false),
+            (IDENTITY_PATH, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!("dispatch-file-test-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let scripted = Scripted::new(&keypair);
+            let mut signer = scripted.create(&store, &keypair).await;
+            let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            let approve = async |signer: &mut Signer| {
+                confirm_and_approve(signer, &keypair, &store, &link).await
+            };
+            scripted.dispatch.fail_next(Fault::Error {
+                path: "/v1/enroll".into(),
+                code: ErrorCode::TooLarge,
+                current: serde_json::Value::Null,
+            });
+            approve(&mut signer).await.unwrap_err();
+            // What the first enrollment was signed with expires, so it is signed again.
+            scripted.clock.advance_ms(60 * 60 * 1000);
+            let files = &scripted.files;
+            files.put(scripted.dispatch.identity(), path, b"damaged".to_vec());
+            let stopped = if resumes {
+                let pieces = &mut Vec::new();
+                let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+                resumed.map(|_| ())
+            } else {
+                approve(&mut signer).await
+            };
+            let error = stopped.unwrap_err().to_string();
+            assert!(
+                error.contains("dispatch-refused/restore: "),
+                "{path}: {error}"
+            );
+            assert!(pending(&store, &identity).unwrap().is_empty(), "{path}");
+            files.remove(scripted.dispatch.identity(), path);
+            approve(&mut signer).await.unwrap();
             signer.close().await.unwrap();
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
@@ -7148,21 +7769,18 @@ mod tests {
         ] {
             let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
             let request = EnrollmentRequest::parse(&link).unwrap();
-            let mut kept = Pending::confirmed(&link);
-            if !revoked {
-                kept.saved_at -= PENDING_TTL_SECS - 8;
-            }
+            let kept = Pending::confirmed(&link);
             save_pending(&store, &identity, &hash, &kept).unwrap();
             let review = signer.review(&request.signed, &request.auth).unwrap();
-            let (late, saved, me) = (kept.clone(), store.clone(), identity.clone());
+            let (saved, me, expire) = (store.clone(), identity.clone(), an_hour_passes());
             let client_id = request.auth.client_id.clone();
             waiting.before_next_answer(async move {
                 if revoked {
                     let save = move || set_revoking(&saved, &me, &client_id, true).unwrap();
                     tokio::task::spawn_blocking(save).await.unwrap();
-                }
-                while !revoked && late.is_live(unix_now()) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                } else {
+                    expire();
+                    tokio::task::yield_now().await;
                 }
             });
             let pieces = &mut Vec::new();
@@ -7187,6 +7805,98 @@ mod tests {
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_first_enrollment_leaves_what_the_user_confirmed_meanwhile() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-newer-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let identity = Keypair::random().public_key().z32();
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        // Nothing starts for one whose review showed no Dispatch.
+        let mut kept = Pending::confirmed(&link);
+        save_pending(&store, &identity, &hash, &kept).unwrap();
+        kept.origin_shown = Some(DISPATCH_ORIGIN.into());
+        std::thread::scope(|scope| {
+            let lock = kept_lock();
+            let first = scope.spawn(|| {
+                first_to_enroll(&store, &identity, None, &mut Vec::new())
+                    .map(|first| first.is_some())
+            });
+            // It read the first confirmation, and waits to drop it.
+            std::thread::sleep(Duration::from_millis(500));
+            put_pending(&store, &identity, &hash, &kept).unwrap();
+            drop(lock);
+            first.join().unwrap().unwrap();
+        });
+        let left = kept_approval(&store, &identity, &hash).unwrap();
+        assert!(same_approval(left.as_ref(), Some(&kept)));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_approval_leaves_what_the_user_confirmed_meanwhile() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        // Whether the approval would be signed, or refused for the Dispatch its review showed.
+        for refused in [false, true] {
+            let dir = std::env::temp_dir().join(format!("dispatch-again-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let scripted = Scripted::new(&keypair);
+            let waiting = Arc::new(Waiting {
+                dispatch: scripted.dispatch.transport(),
+                until: std::sync::Mutex::new(None),
+            });
+            let mut signer = scripted
+                .create_over(&store, &keypair, waiting.clone())
+                .await;
+            let (relay, _) = loopback_relay().await;
+            let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            let request = EnrollmentRequest::parse(&link).unwrap();
+            let mut kept = Pending::confirmed(&link);
+            kept.origin_shown = Some(match refused {
+                true => "https://elsewhere.example".into(),
+                false => DISPATCH_ORIGIN.into(),
+            });
+            save_pending(&store, &identity, &hash, &kept).unwrap();
+            // The user confirms it again while the signer enrolls the identity.
+            kept.saved_at += 1;
+            kept.origin_shown = Some(DISPATCH_ORIGIN.into());
+            let (saved, me, newer) = (store.clone(), identity.clone(), kept.clone());
+            waiting.before_next_answer(async move {
+                let save = move || save_pending(&saved, &me, &hash, &newer).unwrap();
+                tokio::task::spawn_blocking(save).await.unwrap();
+            });
+            let (shown, pieces) = (DISPATCH_ORIGIN, &mut Vec::new());
+            let approved = approve_open(
+                &mut signer,
+                &keypair,
+                &store,
+                &identity,
+                &request,
+                shown,
+                pieces,
+            );
+            let _ = approved.await;
+            let left = kept_approval(&store, &identity, &hash).unwrap();
+            assert!(
+                same_approval(left.as_ref(), Some(&kept)),
+                "refused: {refused}"
+            );
+            // The newer one is signed and delivered as confirmed.
+            let resumed =
+                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+            assert_eq!(resumed.unwrap(), 1);
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
@@ -7214,20 +7924,20 @@ mod tests {
                 kept.origin_shown = Some(DISPATCH_ORIGIN.into());
                 kept.saved_at -= age;
                 save_pending(&store, &identity, &hash, &kept).unwrap();
-                (EnrollmentRequest::parse(&kept.url).unwrap(), kept)
+                EnrollmentRequest::parse(&kept.url).unwrap()
             };
 
             // The approval ends while the signer looks for the identity's account.
-            let (request, kept) = keep(if revoked { 0 } else { PENDING_TTL_SECS - 2 });
-            let (late, saved, me) = (kept.clone(), store.clone(), identity.clone());
+            let request = keep(0);
+            let (saved, me, expire) = (store.clone(), identity.clone(), an_hour_passes());
             let client_id = request.auth.client_id.clone();
             waiting.before_next_answer(async move {
                 if revoked {
                     let save = move || set_revoking(&saved, &me, &client_id, true).unwrap();
                     tokio::task::spawn_blocking(save).await.unwrap();
-                }
-                while !revoked && late.is_live(unix_now()) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                } else {
+                    expire();
+                    tokio::task::yield_now().await;
                 }
             });
             let shown = DISPATCH_ORIGIN;
@@ -7737,8 +8447,8 @@ mod tests {
             std::env::temp_dir().join(format!("dispatch-reconfirm-test-{}", unix_now_nanos()));
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let consented = || consented_approval(&bitkit_link(&["paykit_pay"]).0);
-        // Confirmed again, through the same link or another, or shown another renewal: kept as it
-        // was, its hour not extended.
+        // Confirmed again, through the same link or another, or shown another renewal: kept, its hour
+        // not extended, with what the user saw now.
         let first = consented();
         let mut changed = Pending::confirmed(&first.url);
         changed.renews_shown = true;
@@ -7753,14 +8463,15 @@ mod tests {
         {
             let hash = [n as u8 + 10; 32];
             save_pending(&store, "me", &hash, &first).unwrap();
+            let shown = (again.renews_shown, again.renews_certificate_shown.clone());
             keep_confirmed(&store, "me", &hash, again).unwrap();
             let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
             assert_eq!(
                 (kept.saved_at, kept.url.as_str()),
                 (first.saved_at, first.url.as_str())
             );
-            assert!(kept.consent.is_some() && !kept.renews_shown);
-            assert!(kept.renews_certificate_shown.is_none());
+            assert!(kept.consent.is_some());
+            assert_eq!((kept.renews_shown, kept.renews_certificate_shown), shown);
         }
         // Past its hour, or without consent: what the user confirms now replaces it.
         let mut expired = consented();

@@ -2,9 +2,9 @@ use pubky_dispatch_client::testing::Fault;
 
 use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 
-use super::restore::{self, close_any, Enrolled, Failed};
+use super::restore::{self, close_any, restore, Enrolled, Failed};
 use super::*;
-use crate::dispatch_signer::restore::{finish_restored, restore, unfinished, Replaces, Signs};
+use crate::dispatch_signer::restore::{finish_restored, unfinished, Replaces, Signs};
 
 #[tokio::test]
 async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_takes_it_back() {
@@ -89,18 +89,7 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
         assert_eq!(enrolled.named().await, enrolled.first.install_id());
     }
 
-    // A take-over that failed is over once the next one asks first, and the user leaves it at that.
-    let (signer, signs) = enrolled.key_alone(&ring, None).await;
-    close_any(signer).await;
-    let survey = restore::shown(signs, enrolled.app_id);
-    enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
-        path: "/v1/enroll".into(),
-        after: 0,
-    });
-    let (signer, signs) = enrolled.key_alone(&ring, Some(&survey)).await;
-    signs.unwrap_err();
-    close_any(signer).await;
-    assert!(unfinished(&ring, &enrolled.identity()).unwrap());
+    // It asks before it costs an app its connection, and the user may leave it at that.
     let (signer, signs) = enrolled.key_alone(&ring, None).await;
     close_any(signer).await;
     restore::shown(signs, enrolled.app_id);
@@ -110,6 +99,105 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
     enrolled.assert_connected(&ring, "changed");
     enrolled.end().await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_first_enrollment_gives_way_to_an_account_at_another_dispatch() {
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
+
+    // The Dispatch lost its accounts meanwhile, or the other install chose another one.
+    for origin in [DISPATCH_ORIGIN, "https://other.example"] {
+        let keypair = Keypair::random();
+        let scripted = Scripted::new(&keypair);
+        let dir = std::env::temp_dir().join(format!("dispatch-take-over-{}", unix_now_nanos()));
+        let open =
+            |name: &str| open_store(dir.join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (here, there) = (open("here"), open("there"));
+        let router = Arc::new(Router::new());
+        let env = |store| SignerEnv {
+            transport: router.clone(),
+            ..scripted.env(store)
+        };
+        let create = async |store, origin| {
+            Signer::create(env(store), keyring(&keypair).unwrap(), origin)
+                .await
+                .unwrap()
+        };
+        let mut signer = create(&here, DISPATCH_ORIGIN).await;
+        router.add_dispatch(DISPATCH_ORIGIN, &scripted.dispatch);
+        scripted.dispatch.fail_next(Fault::Unreachable {
+            path: "/v1/enroll".into(),
+            after: 0,
+        });
+        signer.resume().await.unwrap_err();
+
+        let key = pubky_dispatch_core::keys::IdentityKey::from_secret(keypair.secret());
+        let clock = scripted.clock.clone();
+        let dispatch =
+            ScriptedDispatch::unenrolled_at_in_store(&key, [9; 32], clock, origin, [3; 16]);
+        router.add_dispatch(origin, &dispatch);
+        let mut other = create(&there, origin).await;
+        other.resume().await.unwrap();
+        // What this install's enrollment was signed with expires.
+        scripted.clock.advance_ms(60 * 60 * 1000);
+        signer.resume().await.unwrap_err();
+        assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
+        signer.close().await.unwrap();
+
+        let (mut taken, env, replaces) = (None, env(&here), Replaces::Any);
+        let signs = restore(&mut taken, &env, &here, &keypair, &replaces, &[], None).await;
+        assert_eq!(signs.unwrap(), Signs::This, "{origin}");
+        let taken = taken.unwrap();
+        assert_eq!(taken.status(), SignerStatus::Signing);
+        let named = dispatch.identity_doc().unwrap().body().signer;
+        assert_eq!(named, taken.install_id(), "{origin}");
+        taken.close().await.unwrap();
+        other.close().await.unwrap();
+        drop((here, there));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn a_first_enrollment_for_another_dispatch_gives_way_once_an_approval_met_the_account() {
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
+
+    const OTHER: &str = "https://other.example";
+    let enrolled = Enrolled::new(true).await;
+    let (store, keypair) = (enrolled.store("here"), &enrolled.keypair);
+    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(keypair.secret());
+    let clock = enrolled.scripted.clock.clone();
+    let router = Arc::new(Router::new());
+    router.add_dispatch(DISPATCH_ORIGIN, &enrolled.scripted.dispatch);
+    router.add_dispatch(
+        OTHER,
+        &ScriptedDispatch::unenrolled_at(&key, [7; 32], clock, OTHER),
+    );
+    let env = SignerEnv {
+        transport: router.clone(),
+        ..enrolled.scripted.env(&store)
+    };
+    let signer = Signer::create(env.clone(), keyring(keypair).unwrap(), OTHER).await;
+    signer.unwrap().close().await.unwrap();
+    for approved in [false, true] {
+        let (mut here, replaces) = (None, Replaces::Any);
+        let grants = &enrolled.grants;
+        let signs = restore(&mut here, &env, &store, keypair, &replaces, grants, None).await;
+        let mut signer = here.unwrap();
+        if approved {
+            assert_eq!(signs.unwrap(), Signs::This);
+            assert_eq!(enrolled.named().await, signer.install_id());
+        } else {
+            let error = signs.unwrap_err().to_string();
+            assert!(error.contains("dispatch-refused/restore: "), "{error}");
+            // Nothing was sent to the other one, unless an approval does.
+            assert!(!router.log().iter().any(|sent| sent.ends_with("/v1/enroll")));
+            let error = signer.resume().await.err();
+            assert!(stopped_for_user(&signer, &error.unwrap()).is_some());
+        }
+        signer.close().await.unwrap();
+    }
+    enrolled.end().await;
 }
 
 #[tokio::test]
