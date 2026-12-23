@@ -3,10 +3,12 @@
 //! and 2.13).
 
 use pubky::GrantManager;
+use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::enc::zbase32_decode;
 use pubky_dispatch_core::records::{app_record_path, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
-    AppFate, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey, RestoreConfirmed,
+    AppFate, AppSummary, BackupFound, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey,
+    RestoreConfirmed,
 };
 
 use super::*;
@@ -170,7 +172,7 @@ pub(super) async fn finish_restored(
     if signer.pending_key_recovery().is_none()
         && matches!(signer.status(), SignerStatus::ManagedBy { .. })
     {
-        put_apps(LOST_NS, store, identity, Some(&lost_apps(store, identity)?))?;
+        keep_lost(store, identity)?;
         end_unfinished(store, identity, true)?;
     }
     resumed.map_err(signer_error)?;
@@ -289,12 +291,20 @@ async fn make_signer(
     };
     let mut resumed = Ok(());
     if let Some(signer) = here {
-        // Restoring enrolls nobody: that takes an approval.
-        if matches!(replaces, Replaces::Remembered(_)) && enrolls_first(signer) {
+        // Neither call enrolls the identity: that takes an approval. Only a take-over goes on, with
+        // the account that another install set up meanwhile.
+        if enrolls_first(signer)
+            && (matches!(replaces, Replaces::Remembered(_))
+                || !set_up_elsewhere(signer, env, keypair).await?)
+        {
             return Ok(Signs::None);
         }
         let restoring = restoring(store, identity, signer)?;
         resumed = go_on(signer, store, identity, restoring).await?;
+        // What an ended recovery revoked is still named. The next one notes only its own.
+        if signer.pending_key_recovery().is_none() {
+            keep_lost(store, identity)?;
+        }
     }
     // The recovery it ended was all that this store held.
     if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {
@@ -370,15 +380,28 @@ async fn make_signer(
             Ok(()) => return Ok(Signs::This),
             Err(error) if !changed && (other_backup || survey_changed(&error)) => changed = true,
             // Another delivery may have been under way: read both once more.
-            Err(SignerError::Refused(Refusal::StaleBackup)) if !key_alone && !stale => {
-                stale = true;
+            Err(error) if !key_alone && !stale && is_stale(&survey, &error) => stale = true,
+            Err(error) if !key_alone && (is_stale(&survey, &error) || no_backup(&error)) => {
+                key_alone = true;
             }
-            Err(SignerError::Refused(
-                Refusal::NoBackup | Refusal::UnreadableBackup | Refusal::StaleBackup,
-            )) if !key_alone => key_alone = true,
             Err(error) => return Err(restore_error(error)),
         }
     }
+}
+
+/// Whether the backup is of no use because the account went on without it. The Dispatch that a stale
+/// one names may be a former one, which can't tell that any more.
+fn is_stale(survey: &KeyRecoverySurvey, error: &SignerError) -> bool {
+    let former = matches!(survey.backup, BackupFound::Stale { .. });
+    matches!(error, SignerError::Refused(Refusal::StaleBackup))
+        || former && matches!(error, SignerError::Dispatch(_))
+}
+
+fn no_backup(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::Refused(Refusal::NoBackup | Refusal::UnreadableBackup)
+    )
 }
 
 /// The apps that a recovery with the key alone revokes, because nobody has their certificates any
@@ -409,6 +432,30 @@ fn unconfirmed(
     let accepted = lost.is_empty() || confirmed == Some(survey.as_str());
     let lost = lost.to_vec();
     (!accepted).then_some(Signs::Losing { lost, survey })
+}
+
+/// Whether the Dispatch that `signer` has yet to enroll the identity at serves its account already.
+/// Going on with `signer` would send that enrollment, so a survey without its records asks.
+async fn set_up_elsewhere(
+    signer: &Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+) -> Result<bool, PubkyCoreError> {
+    let env = SignerEnv {
+        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
+        ..env.clone()
+    };
+    match Signer::survey_key_recovery_new(env, keyring(keypair)?).await {
+        Ok(account) => {
+            let origin = signer.first_enrollment_origin().map_err(signer_error)?;
+            match origin == Some(account.origin.as_str()) {
+                true => Ok(true),
+                false => Err(restore_error(Refusal::FirstEnrollmentUnavailable.into())),
+            }
+        }
+        Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::NoCopy))) => Ok(false),
+        Err(error) => Err(restore_error(error)),
+    }
 }
 
 /// This install's own first enrollment met an account that another one had set up meanwhile.
@@ -516,8 +563,8 @@ async fn carry_out(
 }
 
 /// Note what approvals and revocations on this device would have noted: the enrollment, and the App
-/// IDs of each client. Returns the clients whose app a recovery with the key alone revoked, until
-/// the user connects them again.
+/// IDs of each client, or an app by its App ID alone when no grant names it. Returns the clients
+/// whose app a recovery with the key alone revoked, until the user connects them again.
 pub(super) fn note_restored(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -530,12 +577,23 @@ pub(super) fn note_restored(
     let listed = apps
         .iter()
         .filter(|app| app.standing == AppStanding::Listed);
-    let listed: Vec<[u8; 16]> = listed.map(|app| app.app_id).collect();
-    for app_id in &listed {
-        if let Some(client_id) = owner(grants, app_id) {
+    let listed: Vec<&AppSummary> = listed.collect();
+    for app in &listed {
+        let app_id = &app.app_id;
+        // The listed certificate may be a renewal's, under a new client ID. Its grant went out
+        // within the hour of that approval.
+        let renewed = app.cert.as_ref().and_then(|cert| {
+            let approved = cert.issued_at() / 1000;
+            first_granted(grants, app_id, approved..=approved + PENDING_TTL_SECS)
+        });
+        for client_id in owner(grants, app_id).into_iter().chain(renewed) {
             remember_app(store, identity, client_id, *app_id)?;
         }
+        if clients_of(store, identity, app_id)?.is_empty() {
+            remember_app(store, identity, &unnamed_app(app_id), *app_id)?;
+        }
     }
+    let listed: Vec<[u8; 16]> = listed.iter().map(|app| app.app_id).collect();
     // Another install may have revoked an app, and later dropped what named it as removed.
     let left = apps
         .iter()
@@ -566,6 +624,11 @@ pub(super) fn note_restored(
     Ok(owners(grants, &unconnected))
 }
 
+/// Name them also after the unfinished recovery's own note is gone.
+fn keep_lost(store: &Arc<SqliteStore>, identity: &str) -> Result<(), PubkyCoreError> {
+    put_apps(LOST_NS, store, identity, Some(&lost_apps(store, identity)?))
+}
+
 /// The App IDs that recoveries with the key alone revoked, the unfinished one included.
 fn lost_apps(store: &Arc<SqliteStore>, identity: &str) -> Result<Vec<[u8; 16]>, PubkyCoreError> {
     let mut lost = apps_in(LOST_NS, store, identity)?.unwrap_or_default();
@@ -594,9 +657,19 @@ pub(super) fn apps_of(grants: &[GrantInfo], client_id: &str) -> Vec<[u8; 16]> {
 /// The client that got the first grant naming the app's record. Clients choose the paths they ask
 /// for, and an App ID is known to no other before its app asks.
 fn owner<'a>(grants: &'a [GrantInfo], app_id: &[u8; 16]) -> Option<&'a str> {
+    first_granted(grants, app_id, 0..=u64::MAX)
+}
+
+/// The client that got the first grant naming the app's record in the time `issued`.
+fn first_granted<'a>(
+    grants: &'a [GrantInfo],
+    app_id: &[u8; 16],
+    issued: std::ops::RangeInclusive<u64>,
+) -> Option<&'a str> {
     let named = format!("{}:", app_record_path(app_id));
     grants
         .iter()
+        .filter(|grant| issued.contains(&grant.issued_at))
         .filter(|grant| {
             let mut capabilities = grant.capabilities.split(',');
             capabilities.any(|capability| capability.starts_with(&named))

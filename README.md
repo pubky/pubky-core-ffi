@@ -148,12 +148,15 @@ val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 ## Approving a Paykit enrollment
 
 An app asks through its shared-secret `signin_grant` link and reads the
-approval with Paykit. This library is the signer's side. The link's relay
-must be a retained HTTP(S) inbox ending in `/inbox` or `/inbox/`.
+approval with Paykit: `dispatch_auth_url`, `dispatch_await_approval` and
+`dispatch_ack_approval` in its Kotlin and Swift bindings. This library is the
+signer's side. The link's relay must be a retained HTTP(S) inbox ending in
+`/inbox` or `/inbox/`.
 
 A shop's label (`paykit_request:<label>`) belongs to one connected app. A
 request of another app for the same label is refused with
-`dispatch-refused/label-taken: <client ID of the connected app>`. The user
+`dispatch-refused/label-taken: <client ID of the connected app>`, or its
+`dispatch-app:<App ID>` when only that is known. The user
 revokes that app first, with `dispatch_revoke_app`. It may never have used
 its approval, and the Homeserver doesn't list it then:
 `dispatch_enrolled_apps` does. Until the Dispatch took that revocation, the
@@ -264,8 +267,9 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
   that the user has to connect again. Apps are found by their active Homeserver grants: one
   without a grant is revoked too, and neither list can name it. One that stays connected
-  without a grant isn't in `dispatch_enrolled_apps` yet, and `dispatch_revoke_app`
-  doesn't find it.
+  without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
+  approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
+  `dispatch_revoke_app` takes that entry in place of a client ID.
 - The code `restore` means that trying again later doesn't help by itself: the signer's
   records are damaged, hold an alarm or are in the middle of another step, or the
   Dispatch needs a newer signer or doesn't serve the account as the signed copies say.
@@ -279,7 +283,7 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
 - When `dispatch_resume` succeeds for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. The exception is a first
   approval that ended before it enrolled the pubky: only the next approval goes on with
-  that, and `dispatch_restore` answers `none` until then.
+  that. `dispatch_restore` and `dispatch_take_over_signing` answer `none` until then.
 - `other-signer` means that another app or device signs for the pubky. After
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.
