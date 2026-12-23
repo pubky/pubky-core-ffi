@@ -935,9 +935,9 @@ async fn a_restore_that_finds_another_install_or_no_account_ends_the_one_before(
 async fn a_revocation_that_meets_a_running_restore_is_carried_out_or_waits() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-    // The user revokes the app once the restore began. That one ends with this install signing, only
-    // asks, or finds that another one signs.
-    for moment in [1] {
+    // The user revokes the app during the survey, or once the restore began. That one ends with
+    // this install signing, only asks, or finds that another one signs.
+    for moment in [0, 1] {
         for ends in ["signing", "confirm", "other"] {
             let label = format!("moment: {moment}, ends: {ends}");
             let mut enrolled = Enrolled::new(ends != "other").await;
@@ -1024,6 +1024,27 @@ async fn a_revocation_that_meets_a_running_restore_is_carried_out_or_waits() {
             enrolled.end().await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_restore_that_could_not_look_leaves_nothing_to_finish() {
+    let enrolled = Enrolled::new(true).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let unread = |path: &str| (path == SIGNER_BACKUP_PATH).then(|| Err(offline()));
+    let (signer, signs) = enrolled.restore(&store, unread, |_| None).await;
+    signs.unwrap_err();
+    assert!(signer.is_none());
+    assert!(!unfinished(&store, &identity).unwrap());
+
+    // Nor does it end what an earlier one left, when it doesn't get that far.
+    put_apps(RESTORING_NS, &store, &identity, Some(&[])).unwrap();
+    let running = enrolled.scripted.create(&store, &enrolled.keypair).await;
+    let (signer, signs) = enrolled.restore(&store, |_| None, |_| None).await;
+    signs.unwrap_err();
+    assert!(signer.is_none());
+    assert!(unfinished(&store, &identity).unwrap());
+    running.close().await.unwrap();
+    enrolled.end().await;
 }
 
 #[tokio::test]

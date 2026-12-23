@@ -259,14 +259,22 @@ pub(super) async fn restore(
     grants: &[GrantInfo],
     confirmed: Option<&str>,
 ) -> Result<Signs, PubkyCoreError> {
-    let signs = make_signer(here, env, store, keypair, replaces, grants, confirmed).await?;
-    if signs != Signs::This {
+    // What an earlier call left stays when this one doesn't get as far as its survey.
+    let mut begun = true;
+    let signs = make_signer(
+        here, env, store, keypair, replaces, grants, confirmed, &mut begun,
+    )
+    .await;
+    // After an error, the next call goes on with what has begun.
+    if signs.as_ref().map_or(!begun, |signs| *signs != Signs::This) {
         end_unfinished(store, &keypair.public_key().z32())?;
     }
-    Ok(signs)
+    signs
 }
 
-/// The work of [`restore`]. It notes what an interruption leaves unfinished.
+/// The work of [`restore`]. It notes what an interruption leaves unfinished, and in `begun` whether
+/// that is more than a survey.
+#[allow(clippy::too_many_arguments)]
 async fn make_signer(
     here: &mut Option<Signer>,
     env: &SignerEnv,
@@ -275,6 +283,7 @@ async fn make_signer(
     replaces: &Replaces,
     grants: &[GrantInfo],
     confirmed: Option<&str>,
+    begun: &mut bool,
 ) -> Result<Signs, PubkyCoreError> {
     let backup = Arc::new(SurveyedBackup {
         home: env.homeserver.clone(),
@@ -306,6 +315,11 @@ async fn make_signer(
             keep_lost(store, identity)?;
         }
     }
+    // Before the survey: a revocation from now on looks up the apps that this call may bring.
+    *begun = unfinished(store, identity)?;
+    if !*begun {
+        put_apps(RESTORING_NS, store, identity, Some(&[]))?;
+    }
     // The recovery it ended was all that this store held.
     if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {
         if let Some(signer) = here.take() {
@@ -331,8 +345,10 @@ async fn make_signer(
             }
             _ => {
                 if matches!(replaces, Replaces::Any) && first_enrollment_changed(signer) {
-                    return take_over_first_enrollment(signer, store, identity, grants, confirmed)
-                        .await;
+                    return take_over_first_enrollment(
+                        signer, store, identity, grants, confirmed, begun,
+                    )
+                    .await;
                 }
                 return Err(stopped(signer, resumed.err()));
             }
@@ -369,6 +385,7 @@ async fn make_signer(
             (UserConfirmed::shown_and_confirmed().into(), Vec::new())
         };
         put_apps(RESTORING_NS, store, identity, Some(&lost))?;
+        *begun = true;
         backup.seen().restoring = true;
         let restored = carry_out(here, env, keypair, accepted).await?;
         let other_backup = {
@@ -470,6 +487,7 @@ async fn take_over_first_enrollment(
     identity: &str,
     grants: &[GrantInfo],
     confirmed: Option<&str>,
+    begun: &mut bool,
 ) -> Result<Signs, PubkyCoreError> {
     let origin = signer.first_enrollment_origin().map_err(signer_error)?;
     let origin = origin.map(str::to_owned).ok_or_else(no_dispatch)?;
@@ -482,6 +500,7 @@ async fn take_over_first_enrollment(
             return Ok(losing);
         }
         put_apps(RESTORING_NS, store, identity, Some(&lost))?;
+        *begun = true;
         let accepted = UserConfirmed::shown_and_confirmed();
         match signer.restore_first_enrollment(&shown, &[], accepted).await {
             Ok(()) => return Ok(Signs::This),
