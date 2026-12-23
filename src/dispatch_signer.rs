@@ -149,9 +149,13 @@ pub const REFUSED_OTHER_SIGNER: &str = "other-signer";
 /// Another connected app holds the shop label the request asks for. The details are its client ID,
 /// empty when this device doesn't know it: the user disconnects that app first.
 pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
-/// [`dispatch_restore`] or [`dispatch_take_over_signing`] can't go on, and trying again later
-/// doesn't help by itself: the signer's records are damaged, hold an alarm or are in the middle of
-/// another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
+/// This device can't sign for the identity, and trying again later doesn't help by itself: the
+/// signer's records are damaged or hold an alarm, or the Homeserver holds a signer backup or an
+/// `identity.json` that can't be read before the first enrollment. Another install may have written
+/// that file: the user goes on there, or removes the file if no other install signs.
+///
+/// From [`dispatch_restore`] and [`dispatch_take_over_signing`] also: the records are in the middle
+/// of another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
 /// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
 /// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
@@ -850,17 +854,12 @@ async fn revoke_kept(
 
 /// The refusal code when the signer stopped for the user: it won't go on by itself.
 fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str> {
-    if matches!(error, SignerError::NotNamed { .. }) {
-        return Some(REFUSED_OTHER_SIGNER);
+    match (error, signer.status()) {
+        (SignerError::NotNamed { .. }, _) => Some(REFUSED_OTHER_SIGNER),
+        (_, SignerStatus::FirstAccountPresent) => Some(REFUSED_FIRST_ACCOUNT_PRESENT),
+        (_, SignerStatus::FirstEnrollmentHeld) => Some(REFUSED_FIRST_ENROLLMENT_CHANGED),
+        _ => refusal_code(error),
     }
-    if matches!(error, SignerError::Refused(Refusal::FirstAccountPresent))
-        || matches!(signer.status(), SignerStatus::FirstAccountPresent)
-    {
-        return Some(REFUSED_FIRST_ACCOUNT_PRESENT);
-    }
-    (matches!(error, SignerError::Refused(Refusal::FirstEnrollmentHeld))
-        || matches!(signer.status(), SignerStatus::FirstEnrollmentHeld))
-    .then_some(REFUSED_FIRST_ENROLLMENT_CHANGED)
 }
 
 /// Whether the signer has yet to enroll the identity at its Dispatch. Once that took it, the
@@ -3354,22 +3353,29 @@ fn no_dispatch() -> PubkyCoreError {
     )
 }
 
-/// A signer error, coded for the host: a first enrollment held for the user refuses; a
-/// wrong clock and anything else leaves the work kept for [`dispatch_resume`].
+/// The refusal code of what doesn't pass by waiting.
+fn refusal_code(error: &SignerError) -> Option<&'static str> {
+    Some(match error {
+        SignerError::NotNamed { .. } => REFUSED_OTHER_SIGNER,
+        SignerError::Refused(Refusal::FirstAccountPresent) => REFUSED_FIRST_ACCOUNT_PRESENT,
+        SignerError::Refused(Refusal::FirstEnrollmentHeld) => REFUSED_FIRST_ENROLLMENT_CHANGED,
+        SignerError::Records(_)
+        | SignerError::StoredData(_)
+        | SignerError::Alarm(_)
+        | SignerError::Refused(
+            Refusal::Erased | Refusal::UnreadableBackup | Refusal::HomeserverCopyUnreadable,
+        ) => REFUSED_RESTORE,
+        _ => return None,
+    })
+}
+
+/// A signer error, coded for the host: what waits for the user refuses; a wrong clock and
+/// anything else leaves the work kept for [`dispatch_resume`].
 fn signer_error(error: SignerError) -> PubkyCoreError {
+    if let Some(code) = refusal_code(&error) {
+        return refused(code, &format!("signer: {error}"));
+    }
     let code = match &error {
-        SignerError::Refused(Refusal::FirstAccountPresent) => {
-            return refused(REFUSED_FIRST_ACCOUNT_PRESENT, &format!("signer: {error}"));
-        }
-        SignerError::Refused(Refusal::FirstEnrollmentHeld) => {
-            return refused(
-                REFUSED_FIRST_ENROLLMENT_CHANGED,
-                &format!("signer: {error}"),
-            );
-        }
-        SignerError::NotNamed { .. } => {
-            return refused(REFUSED_OTHER_SIGNER, &format!("signer: {error}"));
-        }
         SignerError::Refused(Refusal::ClockOff { .. }) => PENDING_CLOCK,
         _ => PENDING_RETRY,
     };
@@ -7192,6 +7198,61 @@ mod tests {
                 .iter()
                 .filter(|sent| sent.path_and_query == "/v1/enroll");
             assert_eq!(sent.count(), enrolls);
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_stops_a_first_enrollment_until_it_is_gone() {
+        use pubky_dispatch_client::testing::Fault;
+        use pubky_dispatch_core::http::ErrorCode;
+        use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
+
+        let (relay, _) = loopback_relay().await;
+        for (path, resumes) in [
+            (SIGNER_BACKUP_PATH, false),
+            (SIGNER_BACKUP_PATH, true),
+            (IDENTITY_PATH, false),
+            (IDENTITY_PATH, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!("dispatch-file-test-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let scripted = Scripted::new(&keypair);
+            let mut signer = scripted.create(&store, &keypair).await;
+            let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            let approve = async |signer: &mut Signer| {
+                confirm_and_approve(signer, &keypair, &store, &link).await
+            };
+            scripted.dispatch.fail_next(Fault::Error {
+                path: "/v1/enroll".into(),
+                code: ErrorCode::TooLarge,
+                current: serde_json::Value::Null,
+            });
+            approve(&mut signer).await.unwrap_err();
+            // What the first enrollment was signed with expires, so it is signed again.
+            scripted.clock.advance_ms(60 * 60 * 1000);
+            let files = &scripted.files;
+            files.put(scripted.dispatch.identity(), path, b"damaged".to_vec());
+            let stopped = if resumes {
+                let pieces = &mut Vec::new();
+                let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+                resumed.map(|_| ())
+            } else {
+                approve(&mut signer).await
+            };
+            let error = stopped.unwrap_err().to_string();
+            assert!(
+                error.contains("dispatch-refused/restore: "),
+                "{path}: {error}"
+            );
+            assert!(pending(&store, &identity).unwrap().is_empty(), "{path}");
+            files.remove(scripted.dispatch.identity(), path);
+            approve(&mut signer).await.unwrap();
             signer.close().await.unwrap();
             drop(store);
             let _ = std::fs::remove_dir_all(dir);

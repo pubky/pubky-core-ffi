@@ -275,11 +275,16 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
   approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
   `dispatch_revoke_app` takes that entry in place of a client ID.
-- The code `restore` means that trying again later doesn't help by itself: the signer's
-  records are damaged, hold an alarm or are in the middle of another step, or the
-  Dispatch needs a newer signer or doesn't serve the account as the signed copies say.
-  A Dispatch that is busy or fails for a moment can give the same answer, so let the
-  user try again later all the same.
+- The code `restore` means that this device can't sign for the pubky, and that trying again
+  later doesn't help by itself. The signer's records can be damaged: go on with an empty
+  folder and a new key, as after `store`. They can hold an alarm. Before the first
+  enrollment, the Homeserver can hold a signer backup or an `identity.json` that can't be
+  read: another install may have written it, so the user goes on there, or removes the file if
+  no other install signs for the pubky.
+- `dispatch_restore` and `dispatch_take_over_signing` answer `restore` also when the records
+  are in the middle of another step, or when the Dispatch needs a newer signer or doesn't
+  serve the account as the signed copies say. A Dispatch that is busy or fails for a moment
+  can give the same answer, so let the user try again later all the same.
 - `dispatch_take_over_signing` has this device sign for a pubky that another app or
   device signs for, and is otherwise like `dispatch_restore`. Call it only when the
   user asks for it: the other one stops, and learns it with `other-signer`. Two
@@ -312,8 +317,8 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   every app until then: `dispatch_revoke_app` finds out.
 - `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
   user revokes it on the device or in the app that manages the pubky. The
-  revocation stays kept here. `dispatch_resume` returns the same refusal until
-  this device signs for the pubky again, then finishes it.
+  revocation stays kept here, as after `restore`. `dispatch_resume` returns the same
+  refusal until this device signs for the pubky again, then finishes it.
 
 ## Building the SDK
 

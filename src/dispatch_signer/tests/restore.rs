@@ -627,7 +627,7 @@ async fn records_that_cannot_be_read_are_left_as_they_are() {
         let env = enrolled.scripted.env(&store);
         let opened = open_signer(env, &enrolled.keypair).await;
         let error = opened.err().unwrap().to_string();
-        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        assert!(error.contains("dispatch-refused/restore: "), "{error}");
         let (signer, signs) = enrolled.restore(&store, |_| None, |_| None).await;
         let error = signs.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/restore: "), "{error}");
