@@ -1667,8 +1667,13 @@ async fn a_revocation_that_meets_the_start_of_a_restore_is_kept() {
 
 #[tokio::test]
 async fn an_app_that_renewed_under_a_new_client_id_is_revoked_by_either_after_a_restore() {
-    for client in ["old.example", "new.example"] {
-        let mut enrolled = Enrolled::new(false).await;
+    for (client, take_over) in [
+        ("old.example", false),
+        ("new.example", false),
+        ("old.example", true),
+        ("new.example", true),
+    ] {
+        let mut enrolled = Enrolled::new(take_over).await;
         let (relay, _) = loopback_relay().await;
         let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
         let app_id = keys.app_id_bytes();
@@ -1704,6 +1709,7 @@ async fn an_app_that_renewed_under_a_new_client_id_is_revoked_by_either_after_a_
         let mut listed = enrolled.lists("after");
         listed.sort();
         assert_eq!(listed, ["new.example", "old.example", "to.bitkit"]);
+        assert!(enrolled.says_enrolled("after", client), "{client}");
         assert!(enrolled.revokes(&store, client).await.unwrap());
         enrolled.assert_removed(&app_id, client);
         assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
