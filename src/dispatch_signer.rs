@@ -972,7 +972,7 @@ async fn approve_open(
             )),
         };
     }
-    let approved = match held_claim(signer, &request.hash, &earlier).await? {
+    let approved = match held_claim(signer, store, identity, request, &earlier, pieces).await? {
         Some(approved) => approved,
         None => {
             // The user is here and confirmed this request: a fresh review is what they saw.
@@ -1174,13 +1174,32 @@ fn end_resume(
 /// The claim the signer holds for `kept`, when it signed it before. The app already got the claim
 /// of a sent approval that `kept` replaced: the signer drops that one, so that what the user
 /// confirmed now is signed.
+///
+/// Another install may have taken over since, or the app may be gone from the Dispatch. Signing
+/// reads that by itself, so a claim signed before goes out only after the signer read it again: it
+/// drops the claim of an app that is gone, and once another install signs, the approval ends.
 async fn held_claim(
     signer: &mut Signer,
-    hash: &[u8; 32],
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
     kept: &Pending,
+    pieces: &mut Abandoned,
 ) -> Result<Option<ApprovedRequest>, PubkyCoreError> {
+    let hash = &request.hash;
     if kept.replaces_sent {
         signer.claim_delivered(hash).await.map_err(signer_error)?;
+    }
+    if !signer.holds_claim(hash).map_err(signer_error)? {
+        return Ok(None);
+    }
+    if let Err(error) = signer.complete_removals().await {
+        let Some(code) = stopped_for_user(signer, &error) else {
+            return Err(signer_error(error));
+        };
+        kept.retire_claim(store, identity, request, pieces)?;
+        forget_unsigned(signer, store, identity, request)?;
+        return Err(refused(code, &format!("signer: {error}")));
     }
     signer.approved(hash).map_err(signer_error)
 }
@@ -1196,7 +1215,7 @@ async fn resume_one(
     kept: Pending,
     pieces: &mut Abandoned,
 ) -> Result<bool, PubkyCoreError> {
-    let approved = match held_claim(signer, &request.hash, &kept).await? {
+    let approved = match held_claim(signer, store, identity, request, &kept, pieces).await? {
         Some(approved) => approved,
         // This claim was released before. A withheld claim must never fall
         // through to a new approval using the earlier consent.

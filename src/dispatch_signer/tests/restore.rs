@@ -1042,3 +1042,108 @@ pub(super) async fn not_published(take_over: bool) {
         }
     }
 }
+
+#[tokio::test]
+async fn a_signed_approval_goes_on_only_while_this_install_signs_for_its_app() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Since {
+        TakenOver,
+        RevokedThere,
+        RevokedThereAndTakenBack,
+        Revoked,
+        Unreachable,
+    }
+    use Since::*;
+
+    for since in [
+        TakenOver,
+        RevokedThere,
+        RevokedThereAndTakenBack,
+        Revoked,
+        Unreachable,
+    ] {
+        // Whether the next start goes on with it, or the user who opens the link again.
+        for resumes in [true, false] {
+            let label = format!("{since:?}, resumes: {resumes}");
+            let mut enrolled = Enrolled::new(true).await;
+            let (store, identity) = (enrolled.store("first"), enrolled.identity());
+            let (relay, posts) = loopback_relay().await;
+            let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+            let (link, hash) = app_link(&keys, "late.example", &["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            // The app closed right after its approval was signed and published.
+            let request = confirm(&enrolled.first, &store, &identity, &link).unwrap();
+            let review = enrolled.first.review(&request.signed, &request.auth);
+            let review = review.unwrap();
+            let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+            kept.consent = Some(review.consent());
+            save_pending(&store, &identity, &hash, &kept).unwrap();
+            enrolled.first.approve(review).await.unwrap();
+
+            let app_id = keys.app_id_bytes();
+            let confirmed = UserConfirmed::shown_and_confirmed;
+            if matches!(since, TakenOver | RevokedThere | RevokedThereAndTakenBack) {
+                let there = enrolled.store("there");
+                let mut there = enrolled.scripted.take_over(&there, &enrolled.keypair).await;
+                if !matches!(since, TakenOver) {
+                    there.revoke(app_id, None, confirmed()).await.unwrap();
+                }
+                there.close().await.unwrap();
+            }
+            match since {
+                RevokedThereAndTakenBack => {
+                    enrolled.first.resume().await.unwrap();
+                    let _ = enrolled.first.run_due().await;
+                    enrolled.first.restore(confirmed()).await.unwrap();
+                }
+                Revoked => enrolled.scripted.dispatch.revoke(app_id).unwrap(),
+                Unreachable => enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+                    path: "/apps".into(),
+                    after: 0,
+                }),
+                TakenOver | RevokedThere => {}
+            }
+
+            let keypair = enrolled.keypair.clone();
+            let signer = &mut enrolled.first;
+            let went_on = match resumes {
+                true => {
+                    let pieces = &mut Vec::new();
+                    resume_open(signer, &keypair, &store, &identity, pieces).await
+                }
+                false => confirm_and_approve(signer, &keypair, &store, &link)
+                    .await
+                    .map(|()| 1),
+            };
+            let code = match (since, resumes) {
+                (TakenOver | RevokedThere, _) => Some("dispatch-refused/other-signer: "),
+                (Unreachable, _) => Some("dispatch-pending/retry: "),
+                (_, false) => Some("dispatch-refused/request: "),
+                (_, true) => None,
+            };
+            match (went_on, code) {
+                (Err(error), Some(code)) => {
+                    assert!(error.to_string().contains(code), "{label}: {error}");
+                }
+                (went_on, code) => {
+                    assert_eq!((went_on.unwrap(), code), (0, None), "{label}");
+                }
+            }
+            // Neither the claim nor the grant went out.
+            assert_eq!(posts.load(SeqCst), 0, "{label}");
+            let kept = kept_approval(&store, &identity, &hash).unwrap();
+            assert_eq!(kept.is_some(), matches!(since, Unreachable), "{label}");
+            if let Some(kept) = kept {
+                assert_eq!(kept.grant, GrantDelivery::Unsent, "{label}");
+                let pieces = &mut Vec::new();
+                let signer = &mut enrolled.first;
+                let resumed = resume_open(signer, &keypair, &store, &identity, pieces).await;
+                assert_eq!(resumed.unwrap(), 1, "{label}");
+                assert!(posts.load(SeqCst) > 0, "{label}");
+            }
+            enrolled.end().await;
+        }
+    }
+}
