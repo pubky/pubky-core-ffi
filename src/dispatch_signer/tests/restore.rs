@@ -1115,6 +1115,51 @@ async fn a_restore_that_could_not_list_the_grants_leaves_nothing_to_finish() {
 }
 
 #[tokio::test]
+async fn a_restore_that_changes_nothing_waits_only_for_revocations_that_came_meanwhile() {
+    // Another install took over, and the user can't revoke the app here any more.
+    let enrolled = Enrolled::new(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    enrolled.restored(&store, "first").await;
+    let third = enrolled.store("third");
+    let third = enrolled.scripted.take_over(&third, &enrolled.keypair).await;
+    let error = enrolled.revokes(&store, "to.bitkit").await.unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+    let (signer, signs) = enrolled.restore(&store, |_| None, |_| None).await;
+    assert_eq!(signs.unwrap(), Signs::Other);
+    signer.unwrap().close().await.unwrap();
+    assert!(!unfinished(&store, &identity).unwrap());
+    assert!(!enrolled.says_enrolled("after", "other.example"));
+    assert!(enrolled.says_enrolled("after", "to.bitkit"));
+    third.close().await.unwrap();
+    enrolled.end().await;
+
+    // There is no account, and the grant of an app is left of a former one.
+    let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+    let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+    let store = open_store(&path, &key).unwrap();
+    let keypair = Keypair::random();
+    let identity = keypair.public_key().z32();
+    let mut env = Scripted::new(&keypair).env(&store);
+    let (kept, revoked) = (store.clone(), identity.clone());
+    env.homeserver = Arc::new(Faulty {
+        real: env.homeserver.clone(),
+        read: move |_: &str| {
+            remember_app(&kept, &revoked, "to.bitkit", [7; 16]).unwrap();
+            put_revoking(&kept, &revoked, "to.bitkit", true).unwrap();
+            None
+        },
+        write: |_: &str| None,
+    });
+    let (mut here, any) = (None, Replaces::Any);
+    let signs = restore(&mut here, &env, &store, &keypair, &any, &[], None).await;
+    assert_eq!(signs.unwrap(), Signs::None);
+    assert!(!unfinished(&store, &identity).unwrap());
+    assert!(!dispatch_app_enrolled("other.example".into(), identity, path, key).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_restore_that_could_not_look_leaves_nothing_to_finish() {
     let enrolled = Enrolled::new(true).await;
     let (store, identity) = (enrolled.store("after"), enrolled.identity());

@@ -170,7 +170,7 @@ pub(super) async fn finish_restored(
         && matches!(signer.status(), SignerStatus::ManagedBy { .. })
     {
         keep_lost(store, identity)?;
-        end_unfinished(store, identity)?;
+        end_unfinished(store, identity, &[])?;
     }
     resumed.map_err(signer_error)?;
     if signer.status() == SignerStatus::Signing {
@@ -195,31 +195,67 @@ pub(super) fn restoring(
     Ok(begun && unfinished(store, identity)?)
 }
 
-/// Before anything else, the Homeserver's grants included: a revocation from now on looks up the
-/// apps that this call may bring. Whether the next call goes on with it after an error, as with an
-/// earlier call's.
-fn begin(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCoreError> {
-    let _kept = kept_lock();
-    let earlier = unfinished(store, identity)?;
-    if !earlier {
-        put_apps(RESTORING_NS, store, identity, Some(&[]))?;
-    }
-    Ok(earlier)
+/// A client and the App ID of one of its apps.
+type ClientApp = (String, [u8; 16]);
+
+/// What a call of [`restore_signer`] noted when it began.
+struct Begun {
+    /// Whether the next call goes on with it after an error: it is an earlier call's, or this one
+    /// got further than its survey.
+    goes_on: bool,
+    /// The revocations kept before that, unless an earlier call's note was there: they don't wait
+    /// for this call.
+    known: Vec<ClientApp>,
 }
 
-/// Nothing of an unfinished call goes on, and the user may leave it at that. Only a revocation that
-/// came until now goes on waiting until a restore is finished: before that nobody knows whether its
-/// app is still enrolled. One without a signed approval needs no restore.
-fn end_unfinished(store: &Arc<SqliteStore>, identity: &str) -> Result<(), PubkyCoreError> {
+/// Before anything else, the Homeserver's grants included: a revocation from now on looks up the
+/// apps that this call may bring.
+fn begin(store: &Arc<SqliteStore>, identity: &str) -> Result<Begun, PubkyCoreError> {
     let _kept = kept_lock();
-    let mut waits = false;
     if unfinished(store, identity)? {
-        for client_id in revoking_apps(store, identity)? {
-            for app_id in enrolled_apps(store, identity, &client_id)? {
-                waits |= was_signed(store, identity, &client_id, &app_id)?;
+        return Ok(Begun {
+            goes_on: true,
+            known: Vec::new(),
+        });
+    }
+    let known = revoking_signed(store, identity)?;
+    put_apps(RESTORING_NS, store, identity, Some(&[]))?;
+    Ok(Begun {
+        goes_on: false,
+        known,
+    })
+}
+
+/// The kept revocations of apps whose approval was signed. One without a signed approval needs no
+/// restore.
+fn revoking_signed(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+) -> Result<Vec<ClientApp>, PubkyCoreError> {
+    let mut signed = Vec::new();
+    for client_id in revoking_apps(store, identity)? {
+        for app_id in enrolled_apps(store, identity, &client_id)? {
+            if was_signed(store, identity, &client_id, &app_id)? {
+                signed.push((client_id.clone(), app_id));
             }
         }
     }
+    Ok(signed)
+}
+
+/// Nothing of an unfinished call goes on, and the user may leave it at that. Only a revocation that
+/// came since, and isn't in `known`, goes on waiting until a restore is finished: before that
+/// nobody knows whether its app is still enrolled.
+fn end_unfinished(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    known: &[ClientApp],
+) -> Result<(), PubkyCoreError> {
+    let _kept = kept_lock();
+    let waits = unfinished(store, identity)?
+        && revoking_signed(store, identity)?
+            .iter()
+            .any(|revoked| !known.contains(revoked));
     // It revokes no app any more.
     let lost: Option<&[[u8; 16]]> = waits.then_some(&[]);
     put_apps(RESTORING_NS, store, identity, lost)
@@ -246,7 +282,7 @@ async fn go_on(
             }
         }
         if recovering {
-            end_unfinished(store, identity)?;
+            end_unfinished(store, identity, &[])?;
         }
         resumed = signer.resume().await;
     }
@@ -284,8 +320,10 @@ pub(super) async fn restore(
     .await;
     match &made {
         Ok((Signs::This, _)) => {}
-        Err(_) if begun => {}
-        _ => end_unfinished(store, identity)?,
+        // Without an account there is no app of one.
+        Ok((Signs::None, _)) => put_apps(RESTORING_NS, store, identity, None)?,
+        Err(_) if begun.goes_on => {}
+        _ => end_unfinished(store, identity, &begun.known)?,
     }
     made
 }
@@ -300,7 +338,7 @@ async fn make_signer(
     replaces: &Replaces,
     grants: &[GrantInfo],
     confirmed: Option<&str>,
-    begun: &mut bool,
+    begun: &mut Begun,
 ) -> Result<Signs, PubkyCoreError> {
     let backup = Arc::new(SurveyedBackup {
         home: env.homeserver.clone(),
@@ -325,7 +363,7 @@ async fn make_signer(
         {
             return Ok(Signs::None);
         }
-        let restoring = *begun && restoring(store, identity, signer)?;
+        let restoring = begun.goes_on && restoring(store, identity, signer)?;
         resumed = go_on(signer, store, identity, restoring).await?;
         // What an ended recovery revoked is still named. The next one notes only its own.
         if signer.pending_key_recovery().is_none() {
@@ -396,7 +434,7 @@ async fn make_signer(
             (UserConfirmed::shown_and_confirmed().into(), Vec::new())
         };
         put_apps(RESTORING_NS, store, identity, Some(&lost))?;
-        *begun = true;
+        begun.goes_on = true;
         backup.seen().restoring = true;
         let restored = carry_out(here, env, keypair, accepted).await?;
         let other_backup = {
