@@ -328,7 +328,7 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   same app can have the same `issued_at`. The user revokes such a grant like any
   other in the list. The revoked approval's App ID stays revoked at the Dispatch.
 - Go on with the Homeserver grants only after a result of `dispatch_revoke_app` or an
-  error that starts with `dispatch-pending/`. After any other error the app keeps its
+  error that starts with `dispatch-pending/`. After any other error the app can still have
   access, so let the user try again. While a restore or take-over is unfinished, or an app
   is listed as `dispatch-app:<App ID>`, only the grants tell which apps are the client's,
   and `dispatch_app_enrolled` answers `true` for every app: `dispatch_revoke_app` finds out.

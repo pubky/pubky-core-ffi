@@ -1633,6 +1633,30 @@ async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_rest
 }
 
 #[tokio::test]
+async fn an_app_is_revoked_although_nobody_can_say_whose_another_one_is() {
+    let mut enrolled = Enrolled::new(false).await;
+    let store = enrolled.store("after");
+    let later = enrolled.connect("later.example").await;
+    let known = |grant: &GrantInfo| grant.client_id == "later.example";
+    enrolled.grants.retain(known);
+    assert!(enrolled.restored(&store, "one unnamed").await.is_empty());
+    let by_id = format!("dispatch-app:{}", zbase32_encode(&enrolled.app_id));
+
+    let env = enrolled.scripted.env(&store);
+    let failing = || std::future::ready(Err(validation("offline")));
+    let (keypair, pieces) = (&enrolled.keypair, &mut Vec::new());
+    let revoked = revoke_app(env, &store, keypair, "later.example", failing, pieces).await;
+    enrolled.assert_removed(&later, "without the grants");
+    assert_eq!(enrolled.lists("after"), [by_id.as_str()]);
+    // The other one may be the client's too, so the host keeps the grants and the user tries again.
+    let error = revoked.unwrap_err().to_string();
+    assert!(!error.contains("dispatch-"), "{error}");
+    assert!(!enrolled.revokes(&store, "later.example").await.unwrap());
+    assert_eq!(enrolled.lists("after"), [by_id.as_str()]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn an_app_known_by_its_app_id_is_revoked_by_its_client_id_too_and_the_other_way_round() {
     // The app uses its approval only after the restore, so its grant comes late.
     for learned in [false, true] {

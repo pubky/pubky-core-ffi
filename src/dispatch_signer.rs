@@ -683,21 +683,43 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
     pieces: &mut Abandoned,
 ) -> Result<bool, PubkyCoreError> {
     let identity = &keypair.public_key().z32();
-    let mut brought = None;
+    let (mut brought, mut unknown) = (None, None);
     let revoked = loop {
         match keep_revocation(store, identity, client_id, brought.as_deref())? {
-            Revocation::Nothing => return Ok(false),
+            Revocation::Nothing => return unknown.map_or(Ok(false), Err),
             Revocation::Kept(apps) => break apps,
-            // Before the host takes the client's grants away: only they name its apps then. The
-            // error has no code, as nothing is kept.
-            Revocation::AppsUnknown => {
-                let grants = grants().await.map_err(|error| PubkyCoreError::State {
-                    details: format!("the client's apps aren't known: {error}"),
-                })?;
-                brought = Some(apps_of(&grants, client_id));
-            }
+            // Before the host takes the client's grants away: only they name its apps then. While
+            // they can't be read, the apps known without them are revoked all the same. The error
+            // has no code, so the host keeps the grants and the user tries again.
+            Revocation::AppsUnknown => match grants().await {
+                Ok(grants) => brought = Some(apps_of(&grants, client_id)),
+                Err(error) => {
+                    brought = Some(Vec::new());
+                    unknown = Some(PubkyCoreError::State {
+                        details: format!("the client's apps aren't known: {error}"),
+                    });
+                }
+            },
         }
     };
+    let outcome = revoke_found(env, store, keypair, client_id, &revoked, grants, pieces).await;
+    match unknown {
+        Some(unknown) if !outcome.as_ref().is_err_and(is_refusal) => Err(unknown),
+        _ => outcome,
+    }
+}
+
+/// The rest of [`revoke_app`], with the revocation kept for the App IDs `revoked`.
+async fn revoke_found<G: std::future::Future<Output = Result<Vec<GrantInfo>, PubkyCoreError>>>(
+    env: SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    client_id: &str,
+    revoked: &[[u8; 16]],
+    grants: impl Fn() -> G,
+    pieces: &mut Abandoned,
+) -> Result<bool, PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
     let Some(mut signer) = open_signer(env, keypair).await? else {
         // The restore stopped before it had a signer. Once it is repeated, `dispatch_resume`
         // revokes the apps it brings.
@@ -705,7 +727,7 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
             return Err(pending_error(validation("a restore is unfinished")));
         }
         // No signer: nothing was signed, so dropping what is kept is the whole revocation.
-        finish_unsigned_revocation(store, identity, client_id, Some(&revoked))?;
+        finish_unsigned_revocation(store, identity, client_id, Some(revoked))?;
         return Ok(true);
     };
     // First, so that the revocation finds every app of its client. After a failure here,
