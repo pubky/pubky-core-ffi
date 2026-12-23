@@ -49,13 +49,18 @@ objcopy="$sysroot/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-objc
 rename_sqlite() {
     local lib="target/$1/release/libpubkycore.a" out="target/$1/release/renamed"
     rm -rf "$out" && mkdir -p "$out"
+    # `nm` also fails for members with a newer compiler's bitcode. What it lists decides.
     nm -gU "$lib" 2>/dev/null | awk '$3 ~ /^_sqlite3/ { print $3, "_pubkycore" $3 }' | sort -u > "$out/names.txt"
+    if [ ! -s "$out/names.txt" ]; then
+        echo "No SQLite symbols found in $lib"; exit 1
+    fi
     # Without debug information and bitcode, which no app links: with them a slice comes close to
     # GitHub's file size limit.
     DYLD_FALLBACK_LIBRARY_PATH="$sysroot/lib" "$objcopy" --strip-debug \
         --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline \
         --redefine-syms="$out/names.txt" "$lib" "$out/libpubkycore.a"
-    if nm -g "$out/libpubkycore.a" 2>/dev/null | grep -q ' _sqlite3'; then
+    nm -g "$out/libpubkycore.a" > "$out/after.txt" 2>/dev/null || true
+    if ! grep -q ' _pubkycore_sqlite3' "$out/after.txt" || grep -q ' _sqlite3' "$out/after.txt"; then
         echo "SQLite symbols keep their names in $1"; exit 1
     fi
 }
