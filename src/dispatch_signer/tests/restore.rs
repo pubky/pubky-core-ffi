@@ -449,6 +449,14 @@ async fn a_restore_or_take_over_leaves_a_first_enrollment_to_an_approval() {
                 signer.resume().await.unwrap_err();
             }
             signer.close().await.unwrap();
+            // The user revoked the app that it was for.
+            let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let identity = keypair.public_key().z32();
+            save_pending(&store, &identity, &hash, &Pending::confirmed(&link)).unwrap();
+            let grants = || std::future::ready(Ok(Vec::new()));
+            let (env, pieces) = (scripted.env(&store), &mut Vec::new());
+            let revoked = revoke_app(env, &store, &keypair, "to.bitkit", grants, pieces).await;
+            assert!(revoked.unwrap(), "{label}");
             let enrolls = || {
                 let sent = scripted.transport.requests();
                 let enrolls = sent.iter().filter(|r| r.path_and_query.contains("/enroll"));
