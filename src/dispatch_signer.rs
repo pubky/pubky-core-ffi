@@ -91,8 +91,9 @@ const ENROLLED_NS: &str = "pubky-core-ffi/dispatch-enrolled";
 /// The store namespace holding, per identity, the App IDs each client was enrolled with, so
 /// revoking the client's access also revokes its enrollment.
 const APPS_NS: &str = "pubky-core-ffi/dispatch-apps/";
-/// The App IDs of [`APPS_NS`] recorded before signing, each with its client ID, until an approval
-/// of both is signed.
+/// The App IDs of [`APPS_NS`] recorded before signing, each with its client ID, until a signed
+/// approval of both is about to go out. As long as one is here, the app got nothing under that
+/// client ID, though the signer may have signed for it.
 const UNSIGNED_NS: &str = "pubky-core-ffi/dispatch-apps-unsigned/";
 /// Revocations the user confirmed and that haven't gone through yet, by app `client_id`: kept
 /// before the signer is opened, so a busy or failed call leaves them for [`dispatch_resume`].
@@ -2778,7 +2779,7 @@ fn clients_of(
         .collect())
 }
 
-/// Record the App ID of an approval the signer signed.
+/// Record the App ID of a signed approval before it goes out, or of an app that a restore found.
 fn remember_app(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -2843,9 +2844,11 @@ fn record_app(
     store.commit(batch).map_err(store_error)
 }
 
-/// After an approval of `request` was dropped unsigned: forget the App ID recorded for its client
-/// ID, so neither a review nor a revocation reads it as enrolled. It stays once an approval of
-/// that client ID was signed, and as the only record of an app the signer lists.
+/// After an approval of `request` was dropped before it went out: forget the App ID recorded for its
+/// client ID, so neither a review nor a revocation reads it as enrolled. It stays once an approval
+/// of that client ID was about to go out, and as the only record of an app the signer lists. A
+/// renewal signed under a new client ID that never went out leaves the app under its old one, which
+/// revokes it.
 fn forget_unsigned(
     signer: &Signer,
     store: &Arc<SqliteStore>,
