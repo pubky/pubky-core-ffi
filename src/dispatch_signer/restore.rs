@@ -199,14 +199,19 @@ fn survey_changed(error: &SignerError) -> bool {
     )
 }
 
-/// Damaged records and a Dispatch that needs a newer signer don't pass by waiting.
+/// Some things don't pass by waiting: damaged records, an alarm, an erased account, one that its
+/// Dispatch doesn't serve as the signed copies say, and one that needs a newer signer.
 pub(super) fn restore_error(error: SignerError) -> PubkyCoreError {
+    use KeyRecoveryStop::{DispatchCopy, NotServing, ServiceBehind, UnknownMembers};
     match &error {
         SignerError::Records(_)
         | SignerError::StoredData(_)
-        | SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::UnknownMembers)) => {
-            refused(REFUSED_RESTORE, &format!("signer: {error}"))
-        }
+        | SignerError::Alarm(_)
+        | SignerError::Refused(
+            Refusal::Erased
+            | Refusal::FirstEnrollmentUnavailable
+            | Refusal::KeyRecovery(DispatchCopy | NotServing | ServiceBehind { .. } | UnknownMembers),
+        ) => refused(REFUSED_RESTORE, &format!("signer: {error}")),
         _ => signer_error(error),
     }
 }

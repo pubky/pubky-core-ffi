@@ -255,8 +255,9 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   device signs for. The connected apps stay connected, except those whose client IDs
   are in `reconnect`: the signer's backup couldn't be used, and the user connects them
   again. After an error or an interruption, call it again; it finishes what it started.
-  `restore` means that it can't go on by itself, because the signer's records are
-  damaged or the Dispatch needs a newer signer.
+- The code `restore` means that trying again later doesn't help by itself: the signer's
+  records are damaged, hold an alarm or are in the middle of another step, or the
+  Dispatch needs a newer signer or doesn't serve the account as the signed copies say.
 - `dispatch_take_over_signing` has this device sign for a pubky that another app or
   device signs for, and is otherwise like `dispatch_restore`. Call it only when the
   user asks for it: the other one stops, and learns it with `other-signer`. Two

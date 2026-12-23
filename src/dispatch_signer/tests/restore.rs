@@ -251,21 +251,29 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
 #[test]
 fn only_a_failure_that_may_clear_up_is_worth_another_try() {
     let damaged = pubky_dispatch_core::Error::Signature("x".into());
-    let unknown = Refusal::KeyRecovery(KeyRecoveryStop::UnknownMembers);
-    for (error, code) in [
-        (
-            SignerError::StoredData(damaged),
-            "dispatch-refused/restore: ",
-        ),
-        (unknown.into(), "dispatch-refused/restore: "),
-        (
-            SignerError::Homeserver(offline()),
-            "dispatch-pending/retry: ",
-        ),
-    ] {
+    let behind = KeyRecoveryStop::ServiceBehind {
+        dispatch_version: 1,
+        seen_version: 2,
+    };
+    let stops = [
+        KeyRecoveryStop::UnknownMembers,
+        KeyRecoveryStop::NotServing,
+        KeyRecoveryStop::DispatchCopy,
+        behind,
+    ];
+    let mut stay: Vec<SignerError> = vec![
+        SignerError::StoredData(damaged),
+        SignerError::Alarm(Alert::BackupUnreadable),
+        Refusal::Erased.into(),
+        Refusal::FirstEnrollmentUnavailable.into(),
+    ];
+    stay.extend(stops.map(|stop| Refusal::KeyRecovery(stop).into()));
+    for error in stay {
         let error = restore_error(error).to_string();
-        assert!(error.contains(code), "{error}");
+        assert!(error.contains("dispatch-refused/restore: "), "{error}");
     }
+    let error = restore_error(SignerError::Homeserver(offline())).to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
 }
 
 #[tokio::test]

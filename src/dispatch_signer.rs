@@ -140,8 +140,10 @@ pub const REFUSED_OTHER_SIGNER: &str = "other-signer";
 /// Another connected app holds the shop label the request asks for. The details are its client ID,
 /// empty when this device doesn't know it: the user disconnects that app first.
 pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
-/// [`dispatch_restore`] or [`dispatch_take_over_signing`] can't go on by itself: the signer's
-/// records are damaged or wait for a decision of their own, or the Dispatch needs a newer signer.
+/// [`dispatch_restore`] or [`dispatch_take_over_signing`] can't go on, and trying again later
+/// doesn't help by itself: the signer's records are damaged, hold an alarm or are in the middle of
+/// another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
+/// copies say.
 pub const REFUSED_RESTORE: &str = "restore";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
