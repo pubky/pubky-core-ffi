@@ -1181,7 +1181,7 @@ async fn resume_open(
     }
     // This also finds out when another install took over earlier.
     if let Err(error) = signer.run_due().await {
-        return end_resume(signer, store, identity, error, None, pieces);
+        return end_resume(signer, store, identity, error, failure, pieces);
     }
     match failure {
         Some(error) => Err(error),
@@ -6596,6 +6596,26 @@ mod tests {
         assert_eq!(urls(pieces.drain(..).flatten().collect()), uploaded);
         other.close().await.unwrap();
         drop(there);
+        shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_resume_says_first_why_an_approval_was_refused() {
+        let mut shop = ConnectedShop::new().await;
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let taken = shop.link_of(&keys, "other.example");
+        confirm(&shop.signer, &shop.store, &shop.identity, &taken).unwrap();
+        // The signer's own work after it can't reach the Dispatch.
+        let unreachable = pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/apps".into(),
+            after: 0,
+        };
+        shop.scripted.dispatch.fail_next(unreachable);
+        let error = shop.resume().await.unwrap_err();
+        assert!(
+            error.contains("dispatch-refused/label-taken: shop.example"),
+            "{error}"
+        );
         shop.close().await;
     }
 
