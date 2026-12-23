@@ -3168,6 +3168,14 @@ fn forget_revoked_apps(
     let _kept = kept_lock();
     let ns = apps_ns(identity);
     let mut batch = WriteBatch::new();
+    for (key, _) in scan_all(store, &unsigned_ns(identity))? {
+        let (app_id, client) = key.split_at(16.min(key.len()));
+        if client == client_id.as_bytes() || app_ids.iter().any(|revoked| revoked == app_id) {
+            batch
+                .delete(&unsigned_ns(identity), key)
+                .map_err(|error| validation(format!("enrolled app: {error}")))?;
+        }
+    }
     for (client, value) in scan_all(store, &ns)? {
         let kept: Vec<[u8; 16]> = value
             .as_chunks::<16>()
@@ -3899,7 +3907,11 @@ mod tests {
         remember_app(&store, "me", "to.bitkit", [5u8; 16]).unwrap();
         remember_app(&store, "me", "only.revoked", [3u8; 16]).unwrap();
         remember_app(&store, "me", "unrelated", [6u8; 16]).unwrap();
-        forget_revoked_apps(&store, "me", "to.bitkit", &[[3u8; 16]]).unwrap();
+        for client in ["to.bitkit", "not.signed"] {
+            remember_app_to_sign(&store, "me", client, [7u8; 16]).unwrap();
+        }
+        forget_revoked_apps(&store, "me", "to.bitkit", &[[3u8; 16], [7u8; 16]]).unwrap();
+        assert!(scan_all(&store, &unsigned_ns("me")).unwrap().is_empty());
         assert!(store
             .get(&apps_ns("me"), b"only.revoked")
             .unwrap()
