@@ -7,6 +7,13 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build"
 
 echo "Starting iOS build process..."
 
+# Renames the bundled SQLite's symbols below. Checked first, while the previous build is in place.
+sysroot="$(rustc --print sysroot)"
+objcopy="$sysroot/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-objcopy"
+if ! DYLD_FALLBACK_LIBRARY_PATH="$sysroot/lib" "$objcopy" --version > /dev/null 2>&1; then
+    echo "rust-objcopy is missing. Install it with: rustup component add llvm-tools-preview"; exit 1
+fi
+
 # Remove previous builds and ensure clean state
 echo "Cleaning previous builds..."
 rm -rf bindings/ios/*
@@ -44,8 +51,6 @@ cargo build --release --target=aarch64-apple-ios
 # statically would otherwise fail to link on duplicate sqlite3_* symbols, or share one copy.
 # The archive keeps its separate members, so the app's linker still drops what it doesn't use.
 echo "Renaming bundled SQLite symbols..."
-sysroot="$(rustc --print sysroot)"
-objcopy="$sysroot/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-objcopy"
 rename_sqlite() {
     local lib="target/$1/release/libpubkycore.a" out="target/$1/release/renamed"
     rm -rf "$out" && mkdir -p "$out"
