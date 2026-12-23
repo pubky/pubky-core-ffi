@@ -102,6 +102,13 @@ Kotlin, and Python bindings:
 See [BINDING_PARITY.md](BINDING_PARITY.md) for the SDK-to-FFI mapping and the
 small set of Rust-specific low-level primitives intentionally kept internal.
 
+## Network configuration
+
+The process-wide client starts on first use. Call `configure_client` first
+to avoid starting the default network. An explicit `testnet_host` uses
+the SDK's testnet DHT bootstrap and PKARR relay for that host, including
+loopback. Local test environments must allow the SDK to open a UDP socket.
+
 ## Parent and child grants
 
 A parent grant lets a trusted holder, such as Pubky Accounts, sign in
@@ -138,6 +145,97 @@ val grants = listGrants(rootSessionSecret)
 val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 ```
 
+## Asking a signer for Paykit enrollment
+
+1. Start one shared-secret `signin_grant` using a retained HTTP(S) inbox
+   ending in `/inbox` or `/inbox/`. Synchronous `/link` URLs cannot deliver
+   an approval. Use the grant's client ID, public key,
+   capabilities and secret with Paykit's `prepareEnrollment`. Pass the grant
+   URL, original signed request bytes and optional Dispatch origin to
+   `dispatch_auth_url`. Save the pending grant state, returned link and
+   enrollment reference in protected storage before opening the signer.
+   Keep the link, derived channel IDs and relay channel URLs out of logs
+   and backups. Disable or redact SDK logs that include full URLs.
+2. Save the sign-in session as soon as it arrives. Independently call
+   `dispatch_await_approval` off the UI thread with the saved link and a
+   positive timeout in seconds. An empty result means the approval is still
+   pending. A timeout before headers or while reading the body, a relay
+   timeout (408) and a busy waiter (503 without a retry delay) all return
+   an empty result. Allow time for the relay's long poll (25 seconds by
+   default). Back off between calls and honor `retry_after_secs` on 429
+   or 503. Stop at the request deadline. Retry reads on the same link
+   after a restart. A matching `dispatch-refused/`
+   callback ends that request.
+3. Have Paykit verify and store the bytes with `acceptApproval` for the
+   selected identity and original enrollment. Only then call
+   `dispatch_ack_approval` with the saved link. Retrying the acknowledgment
+   is safe. Finish enrollment with the saved session.
+
+The signer sends one encrypted approval up to 2,048 bytes. For larger
+approvals it posts the pieces first, then the encrypted index. It saves the
+encrypted body before sending so an interrupted upload can refresh the
+same channels. A retry needs the signer to release the same claim and
+capabilities. The signer checks the release again after the whole upload
+succeeds and before sending the grant. A confirmed grant leaves only the
+delivery notification and cleanup to finish on restart.
+
+Use a relay with the default five-minute retention or longer. The signer
+limits delivery to one minute from the first post, including suspension.
+Resume checks each saved approval separately. The signer rechecks the
+one-hour confirmation before signing and uploading. Starting a grant
+requires at least five seconds left on both the confirmation and delivery
+window. Each poll checks elapsed and wall time. A request already
+handed to the network can still arrive later. If delivery is uncertain,
+check the requesting app before reconnecting. The signer budgets
+100 outstanding messages, including the index and grant, so it can send
+up to 98 pieces (200,704 encrypted bytes). Larger approvals fail before
+upload. Other senders sharing the network can still exhaust the quota.
+
+A companion POST returning 429 or 503, or a grant POST rejected for
+quota (429), defers the approval. Resume honors the relay's retry delay
+in seconds and refreshes the whole companion before another grant attempt.
+An ambiguous grant result stays unconfirmed.
+
+An approval that cannot fit, or a companion POST rejected as too large
+(413), stops automatic delivery. When an unsent approval is abandoned,
+expires or is revoked, the signer tries to delete the piece channels for
+its saved body across all attempts. It leaves the original channel alone
+because the relay has no conditional delete. It also leaves all messages
+alone if a grant may have gone out. Leftover messages expire.
+
+Resume tries queued revocations first and retires expired approvals
+locally. It finishes the live work and releases the signer before waiting
+on relay cleanup. Each resume, approval or revocation call shares one
+cleanup pass across all uploads it retired, even on error. The pass
+interleaves uploads with up to six deletes in flight. It gets five
+seconds plus two seconds per batch of up to six pieces, capped at 39
+seconds in total. Stalled deletes can still occupy all six slots.
+Abandoned messages still on the relay count against the sender's quota.
+A live approval can get a 429 even if cleanup frees space later in the
+same call. The retry delay can outlast the confirmation.
+
+Stopping delivery leaves the published App ID in place. If a new app
+cannot receive its approval and never delivered its app record, it cannot
+renew. Offer the user to revoke it, then the app asks again with a new App
+ID. In this order: revoking goes by client ID, so later it would remove the
+new enrollment too. A revoked App ID cannot be reused.
+
+The client reads up to six pieces at once under one timeout, enforcing
+each expected length as bytes arrive. The original channel must return
+40 to 2,048 bytes including the nonce and tag. The format allows reading up to
+1 MiB. A missing piece leaves the request pending while the messages
+remain available. An acknowledgment checks the index, deletes the pieces
+and deletes the index last. The initial read and final delete each have a
+five-second limit. Piece deletions have five seconds plus two seconds per
+batch of six. Retrying repeats the idempotent deletes while the index is
+present. Retry a failed acknowledgment separately without repeating installation.
+
+The approval and sign-in grant have separate inboxes. The sign-in listener
+can consume the grant before the app saves the session. Neither the saved
+request nor a retrievable approval can restore that grant. If no usable
+session or credential survives, leave enrollment incomplete and require
+an explicit reconnect with a new request.
+
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
@@ -154,9 +252,10 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   `first-account-present`. Show the user why; nothing is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
-  user to correct the device clock). `dispatch_resume` finishes it within an
-  hour of its approval, counted on the device clock: one approved while the
-  clock was off may expire once it is corrected, and the user approves again.
+  user to correct the device clock). `dispatch_resume` can retry delivery
+  for one hour after confirmation, measured on the device clock. Correcting
+  the clock can cause the confirmation to expire. Once it expires, the user
+  must approve again.
 - If the signer stops while sending the grant or loses the relay's reply,
   repeating the approval returns `dispatch-pending/unconfirmed`. Check the
   requesting app before starting a new sign-in. `dispatch_resume` skips this

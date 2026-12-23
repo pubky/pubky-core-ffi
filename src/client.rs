@@ -136,8 +136,10 @@ impl ClientSettings {
 }
 
 pub struct NetworkClient {
-    /// The client in use. Held only to read it or to swap in a built one.
-    state: Mutex<NetworkState>,
+    /// The client in use, or `None` until one is set or first needed: an explicit
+    /// configuration must not start the default network first. Held only to read
+    /// it, to build that default or to swap in a built one.
+    state: Mutex<Option<NetworkState>>,
     /// Held for a whole rebuild, so rebuilds apply in order.
     rebuild_lock: Mutex<()>,
 }
@@ -157,28 +159,33 @@ impl NetworkState {
             http,
         })
     }
+
+    fn initial() -> Self {
+        let settings = ClientSettings::default();
+        #[cfg(test)]
+        if let Some(http) = TEST_HTTP.get() {
+            return Self {
+                settings,
+                client: Arc::new(Pubky::with_client(http.clone())),
+                http: http.clone(),
+            };
+        }
+        Self::build(settings).expect("the default Pubky client must build")
+    }
 }
 
 impl NetworkClient {
     fn new() -> Self {
-        #[cfg(test)]
-        if let Some(http) = TEST_HTTP.get() {
-            return Self {
-                state: Mutex::new(NetworkState {
-                    settings: ClientSettings::default(),
-                    client: Arc::new(Pubky::with_client(http.clone())),
-                    http: http.clone(),
-                }),
-                rebuild_lock: Mutex::new(()),
-            };
-        }
         Self {
-            state: Mutex::new(
-                NetworkState::build(ClientSettings::default())
-                    .expect("the default Pubky client must build"),
-            ),
+            state: Mutex::new(None),
             rebuild_lock: Mutex::new(()),
         }
+    }
+
+    /// Read the client in use, building the default one if none is set.
+    fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
+        let mut state = self.state.lock().unwrap();
+        read(state.get_or_insert_with(NetworkState::initial))
     }
 
     /// Build a client from settings derived from the current ones. Rebuilds
@@ -194,9 +201,9 @@ impl NetworkClient {
             .rebuild_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = self.state.lock().unwrap().settings.clone();
+        let current = self.settings();
         let next = NetworkState::build(update(&current)?)?;
-        *self.state.lock().unwrap() = next;
+        *self.state.lock().unwrap() = Some(next);
         Ok(())
     }
 
@@ -222,16 +229,19 @@ impl NetworkClient {
     }
 
     pub fn get_client(&self) -> Arc<Pubky> {
-        self.state.lock().unwrap().client.clone()
+        self.with_state(|state| state.client.clone())
     }
 
     pub fn get_http_client(&self) -> PubkyHttpClient {
-        self.state.lock().unwrap().http.clone()
+        self.with_state(|state| state.http.clone())
     }
 
-    #[cfg(test)]
     fn settings(&self) -> ClientSettings {
-        self.state.lock().unwrap().settings.clone()
+        let state = self.state.lock().unwrap();
+        state
+            .as_ref()
+            .map(|state| state.settings.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -305,6 +315,23 @@ mod tests {
             ClientSettings::try_from(PubkyClientConfig::default()).unwrap(),
             ClientSettings::default()
         );
+    }
+
+    #[test]
+    fn explicit_configuration_skips_default_and_reuses_client_until_reconfigured() {
+        let network = NetworkClient::new();
+        assert!(network.state.lock().unwrap().is_none());
+        let config = PubkyClientConfig {
+            use_testnet: true,
+            testnet_host: Some("127.0.0.1".into()),
+            ..Default::default()
+        };
+        network.configure(config.clone()).unwrap();
+        let first = network.get_client();
+        let _http = network.get_http_client();
+        assert!(Arc::ptr_eq(&first, &network.get_client()));
+        network.configure(config).unwrap();
+        assert!(!Arc::ptr_eq(&first, &network.get_client()));
     }
 
     #[test]

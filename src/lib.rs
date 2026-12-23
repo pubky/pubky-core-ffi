@@ -4,6 +4,8 @@ mod auth;
 mod auth_flow;
 mod binding_error;
 mod client;
+mod dispatch_client;
+mod dispatch_companion;
 mod dispatch_signer;
 mod events;
 mod grant_features;
@@ -30,6 +32,7 @@ use {
     pubky::{Pubky, PubkyHttpClient},
     std::time::Duration,
 };
+pub use dispatch_client::*;
 pub use events::*;
 pub use grant_features::*;
 pub use keypair::*;
