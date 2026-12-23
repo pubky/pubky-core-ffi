@@ -803,6 +803,7 @@ async fn approve_open(
         earlier
             .retire_claim(store, identity, request, pieces)
             .map_err(pending_error)?;
+        forget_unsigned(signer, store, identity, request)?;
         return Err(refused(
             REFUSED_ORIGIN,
             "the identity is enrolled at another Dispatch than the review showed",
@@ -824,6 +825,7 @@ async fn approve_open(
             earlier
                 .retire_claim(store, identity, request, pieces)
                 .map_err(pending_error)?;
+            forget_unsigned(signer, store, identity, request)?;
             return Err(refused(code, &format!("signer: {error}")));
         }
         return Err(signer_error(error));
@@ -854,19 +856,19 @@ async fn approve_open(
             let review = match signer.review(&request.signed, &request.auth) {
                 Ok(review) => review,
                 Err(error) => {
-                    drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+                    drop_unsigned(signer, store, identity, request)?;
                     return Err(review_error(error));
                 }
             };
             if review.renews && !renewal_shown(signer, &kept, review.app_id)? {
-                drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+                drop_unsigned(signer, store, identity, request)?;
                 return Err(refused(
                     REFUSED_REQUEST,
                     "approving would renew a certificate the review didn't show",
                 ));
             }
             if !at_shown_origin(signer, &kept) {
-                drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+                drop_unsigned(signer, store, identity, request)?;
                 return Err(refused(
                     REFUSED_ORIGIN,
                     "the identity is enrolled at another Dispatch than the review showed",
@@ -985,13 +987,7 @@ async fn resume_open(
                 if !retire_pending(store, identity, &hash, kept.as_ref(), pieces)? {
                     continue;
                 }
-                // It may have recorded its App ID before signing.
-                if let Some(Ok(request)) = kept
-                    .as_ref()
-                    .map(|kept| EnrollmentRequest::parse(&kept.url))
-                {
-                    forget_unsigned(signer, store, identity, &request)?;
-                }
+                forget_dropped(signer, store, identity, kept.as_ref())?;
                 continue;
             }
         };
@@ -1036,8 +1032,12 @@ fn end_resume(
     // Nothing kept can finish while the signer waits for the user. The records of grants that
     // went out, or may have, still keep their requests from a second one.
     for (hash, kept) in pending(store, identity)? {
-        if kept.is_none_or(|kept| kept.grant == GrantDelivery::Unsent) {
+        if kept
+            .as_ref()
+            .is_none_or(|kept| kept.grant == GrantDelivery::Unsent)
+        {
             drop_pending(store, identity, &hash)?;
+            forget_dropped(signer, store, identity, kept.as_ref())?;
         }
     }
     Err(refused(code, &format!("signer: {error}")))
@@ -1162,8 +1162,7 @@ async fn approve(
 ) -> Result<ApprovedRequest, PubkyCoreError> {
     match label_holder(signer, store, identity, request.app_request.body())? {
         Some(LabelHolder::Connected(client_id)) => {
-            drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-            forget_unsigned(signer, store, identity, request)?;
+            drop_unsigned(signer, store, identity, request)?;
             return Err(refused(REFUSED_LABEL_TAKEN, &client_id));
         }
         Some(LabelHolder::Leaving(_)) => {
@@ -1197,8 +1196,7 @@ async fn approve(
     {
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
-            drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-            forget_unsigned(signer, store, identity, request)?;
+            drop_unsigned(signer, store, identity, request)?;
             Err(review_error(error))
         }
         Err(error) => Err(signer_error(error)),
@@ -2826,6 +2824,30 @@ fn was_signed(
 ) -> Result<bool, PubkyCoreError> {
     let noted = store.get(&unsigned_ns(identity), &unsigned_key(client_id, app_id));
     Ok(noted.map_err(store_error)?.is_none())
+}
+
+/// Drop a kept approval that won't be signed.
+fn drop_unsigned(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+) -> Result<(), PubkyCoreError> {
+    drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+    forget_unsigned(signer, store, identity, request)
+}
+
+/// [`forget_unsigned`] for a dropped approval as it was kept.
+fn forget_dropped(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    dropped: Option<&Pending>,
+) -> Result<(), PubkyCoreError> {
+    match dropped.map(|kept| EnrollmentRequest::parse(&kept.url)) {
+        Some(Ok(request)) => forget_unsigned(signer, store, identity, &request),
+        _ => Ok(()),
+    }
 }
 
 /// After an approval of `request` was dropped unsigned: forget the App ID recorded for its client
@@ -5907,6 +5929,38 @@ mod tests {
         );
         assert_eq!(shop.enrolled(), ["shop.example"]);
         shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_takeover_leaves_no_client_id_of_an_approval_it_ended() {
+        for signed in [false, true] {
+            // Whether the user tries again once this install knows of the take-over.
+            for retries in [false, true] {
+                let mut shop = ConnectedShop::new().await;
+                let renewal = shop.link("new.example");
+                shop.fail_to_approve(&renewal, signed).await;
+                assert!(shop.revocable("new.example"));
+                let there = shop.dir.join("there");
+                let there = open_store(there.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+                let other = shop.scripted.take_over(&there, &shop.keypair).await;
+                let error = match retries {
+                    true => {
+                        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+                        let next = shop.link_of(&keys, "next.example");
+                        shop.approve(&next).await.unwrap_err();
+                        shop.approve(&renewal).await.unwrap_err()
+                    }
+                    false => shop.resume().await.unwrap_err(),
+                };
+                assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+                let label = format!("signed: {signed}, retries: {retries}");
+                assert!(!shop.revocable("new.example"), "{label}");
+                assert_eq!(shop.enrolled(), ["shop.example"], "{label}");
+                other.close().await.unwrap();
+                drop(there);
+                shop.close().await;
+            }
+        }
     }
 
     #[tokio::test]
