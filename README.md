@@ -275,6 +275,8 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   user asks for it: the other one stops, and learns it with `other-signer`. Two
   installs that take over by themselves would take the pubky from each other again and
   again.
+- When `dispatch_resume` succeeds for a pubky that has a `dispatch_install_id`, this
+  device signs for it, also when that run finished a take-over.
 - `other-signer` means that another app or device signs for the pubky. After
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.

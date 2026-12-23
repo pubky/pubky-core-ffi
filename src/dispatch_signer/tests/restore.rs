@@ -488,7 +488,10 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
                 let signer = match starts {
                     true => match enrolled.open_key_alone(&store).await {
                         Ok(mut signer) => {
-                            let _ = enrolled.resumed(&store, &mut signer).await;
+                            let resumed = enrolled.resumed(&store, &mut signer).await;
+                            // Success says that this install signs.
+                            let signs = signer.status() == SignerStatus::Signing;
+                            assert_eq!(resumed.is_ok(), signs, "{label}: {resumed:?}");
                             signer
                         }
                         // Stopped before anything was kept.

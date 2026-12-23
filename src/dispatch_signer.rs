@@ -390,7 +390,9 @@ pub fn dispatch_approve_request(
 /// delivered. Call it at each start and from time to time. An empty `store_key` means no store
 /// yet: nothing to do, and nothing is created.
 ///
-/// An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first.
+/// An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
+/// identity with a [`dispatch_install_id`], success also says that this install signs for it: while
+/// another one does, the answer is [`REFUSED_OTHER_SIGNER`].
 #[uniffi::export]
 pub fn dispatch_resume(
     secret_key: String,
