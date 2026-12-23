@@ -5,11 +5,9 @@ use std::future::{poll_fn, Future};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{stream, StreamExt};
 use pubky::{HttpRelayInboxChannel, PubkyHttpClient};
-use reqwest::{Method, StatusCode};
 
-use crate::dispatch_client::relay_error;
 use crate::dispatch_signer::{seal_claim, validation, EnrollmentRequest};
 use crate::{PubkyCoreError, TransportErrorKind};
 
@@ -20,7 +18,6 @@ const PARALLEL: usize = 6;
 // The default relay charges the sender's network for each outstanding message.
 const INBOX_SLOTS: usize = 100;
 // Leave time to collect the first piece before its five-minute relay lifetime ends.
-// Acknowledgment runs while the wallet opens and can retry on the next open.
 const POST_TIMEOUT: Duration = Duration::from_secs(60);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -160,79 +157,15 @@ pub(super) fn check_capacity(size: usize) -> Result<(), PubkyCoreError> {
     Ok(())
 }
 
-// The SDK's generic poll buffers up to 1 MiB per message. Bound each GET
-// instead, even with no Content-Length, and keep channel URLs out of errors.
-async fn read_message(
-    client: &PubkyHttpClient,
-    channel: &HttpRelayInboxChannel,
-    piece_size: Option<usize>,
-) -> Result<Option<Vec<u8>>, PubkyCoreError> {
-    let request = client
-        .request_async(Method::GET, channel.to_url())
-        .await
-        .map_err(relay_error)?;
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) if error.is_timeout() => return Ok(None),
-        Err(error) => return Err(relay_error(error.into())),
-    };
-    read_response(response, piece_size).await
-}
-
-async fn read_response(
-    mut response: reqwest::Response,
-    piece_size: Option<usize>,
-) -> Result<Option<Vec<u8>>, PubkyCoreError> {
-    match response.status() {
-        StatusCode::REQUEST_TIMEOUT => return Ok(None),
-        StatusCode::OK => {}
-        status => {
-            // A busy waiter returns 503 without a delay. Preserve an explicit
-            // delay for the host, just as the SDK does for uploads and ACKs.
-            let mut values = response.headers().get_all("retry-after").iter();
-            let retry_after_secs = values
-                .next()
-                .filter(|_| values.next().is_none())
-                .and_then(|value| pubky::parse_retry_after(value.to_str().ok()?))
-                .map(|delay| delay.as_secs());
-            if status == StatusCode::SERVICE_UNAVAILABLE && retry_after_secs.is_none() {
-                return Ok(None);
-            }
-            return Err(PubkyCoreError::Server {
-                status: status.as_u16(),
-                details: "Dispatch approval relay".into(),
-                retry_after_secs,
-            });
-        }
-    }
-    let limit = piece_size.unwrap_or(PART);
-    let oversized = || PubkyCoreError::Oversized {
-        limit: limit as u64,
-        details: "Dispatch inbox message".into(),
-    };
-    if response
-        .content_length()
-        .is_some_and(|size| size > limit as u64)
+// Preserve retry information without passing relay URLs or response bodies to the host.
+pub(super) fn relay_error(error: pubky::Error) -> PubkyCoreError {
+    let mut error = PubkyCoreError::from(error);
+    if let PubkyCoreError::Server { details, .. } | PubkyCoreError::Transport { details, .. } =
+        &mut error
     {
-        return Err(oversized());
+        *details = "Dispatch approval relay".into();
     }
-    let mut body = Vec::with_capacity(limit);
-    loop {
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) if error.is_timeout() => return Ok(None),
-            Err(error) => return Err(relay_error(error.into())),
-        };
-        if chunk.len() > limit - body.len() {
-            return Err(oversized());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    if piece_size.is_some_and(|expected| body.len() != expected) {
-        return Err(validation("wrong Dispatch approval part length"));
-    }
-    Ok(Some(body))
+    error
 }
 
 struct Index {
@@ -262,22 +195,6 @@ impl Index {
         bytes.extend_from_slice(&(self.count() as u16).to_be_bytes());
         bytes.extend_from_slice(&self.digest);
         bytes
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, PubkyCoreError> {
-        let invalid = || validation("invalid Dispatch approval index");
-        let [b'P', b'K', b'A', b'1', a, b, c, d, hi, lo, rest @ ..] = bytes else {
-            return Err(invalid());
-        };
-        let size = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
-        let count = u16::from_be_bytes([*hi, *lo]) as usize;
-        if !(PART + 1..=MAX_BYTES).contains(&size) || count != size.div_ceil(PART) {
-            return Err(invalid());
-        }
-        Ok(Self {
-            size,
-            digest: rest.try_into().map_err(|_| invalid())?,
-        })
     }
 
     fn channel(
@@ -360,116 +277,11 @@ impl EnrollmentRequest {
         pubky_common::crypto::decrypt(body, &self.auth.secret)
             .map_err(|_| validation("invalid encrypted Dispatch approval"))
     }
-
-    pub(super) async fn read_claim(
-        &self,
-        client: &PubkyHttpClient,
-    ) -> Result<Option<Vec<u8>>, PubkyCoreError> {
-        let Some(body) = read_message(client, &self.claim_channel()?, None).await? else {
-            return Ok(None);
-        };
-        let message = self.open_body(&body)?;
-        // A signed claim always includes a 64-byte signature. The encrypted index
-        // opens to exactly 42 bytes, so a single claim needs no framing change.
-        if message.len() >= 64 {
-            return Ok(Some(message));
-        }
-        let index = Index::decode(&message)?;
-        let mut sealed = vec![0; index.size];
-        let index = &index;
-        let mut reads = stream::iter(0..index.count())
-            .map(|i| async move {
-                let offset = i * PART;
-                let expected = PART.min(index.size - offset);
-                let channel = index.channel(self, i)?;
-                let piece = read_message(client, &channel, Some(expected)).await?;
-                Ok::<_, PubkyCoreError>((offset, piece))
-            })
-            .buffer_unordered(PARALLEL);
-        while let Some((offset, piece)) = reads.try_next().await? {
-            let Some(piece) = piece else { return Ok(None) };
-            sealed[offset..offset + piece.len()].copy_from_slice(&piece);
-        }
-        if blake3::hash(&sealed).as_bytes() != &index.digest {
-            return Err(validation("mismatched Dispatch approval parts"));
-        }
-        self.open_body(&sealed).map(Some)
-    }
-
-    pub(super) async fn ack_claim(&self, client: &PubkyHttpClient) -> Result<(), PubkyCoreError> {
-        let channel = self.claim_channel()?;
-        // Keep the initial check short even when the relay is unavailable.
-        let root = tokio::time::timeout(ACK_TIMEOUT, async {
-            if channel.check_ack(client).await.map_err(relay_error)? != Some(false) {
-                return Ok(None);
-            }
-            let body = read_message(client, &channel, None)
-                .await?
-                .ok_or_else(timed_out)?;
-            self.open_body(&body).map(Some)
-        })
-        .await
-        .map_err(|_| timed_out())??;
-        let Some(message) = root else { return Ok(()) };
-        if message.len() < 64 {
-            let index = Index::decode(&message)?;
-            // Repeated deletes are safe. Budget for every batch even when the
-            // app restarted and has no record of which deletes succeeded.
-            let index = &index;
-            let deletes = stream::iter(0..index.count())
-                .map(|i| async move {
-                    index
-                        .channel(self, i)?
-                        .ack(client)
-                        .await
-                        .map(|_| ())
-                        .map_err(relay_error)
-                })
-                .buffer_unordered(PARALLEL)
-                .try_collect::<()>();
-            tokio::time::timeout(piece_ack_timeout(index.count()), deletes)
-                .await
-                .map_err(|_| timed_out())??;
-        }
-        tokio::time::timeout(ACK_TIMEOUT, channel.ack(client))
-            .await
-            .map_err(|_| timed_out())?
-            .map(|_| ())
-            .map_err(relay_error)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn only_read_timeouts_become_pending() {
-        use std::io::{Error, ErrorKind};
-        let partial = |kind: ErrorKind| {
-            let chunks = stream::iter([Ok("ab"), Err(Error::from(kind))]);
-            http::Response::new(reqwest::Body::wrap_stream(chunks)).into()
-        };
-        for size in [None, Some(3)] {
-            let stalled = partial(ErrorKind::TimedOut);
-            assert_eq!(read_response(stalled, size).await.unwrap(), None);
-            let broken = partial(ErrorKind::ConnectionReset);
-            assert!(read_response(broken, size).await.is_err());
-        }
-        let response = || http::Response::new("ab").into();
-        assert!(matches!(
-            read_response(response(), Some(1)).await,
-            Err(PubkyCoreError::Oversized { .. })
-        ));
-        assert!(matches!(
-            read_response(response(), Some(3)).await,
-            Err(PubkyCoreError::Validation { .. })
-        ));
-        assert_eq!(
-            read_response(response(), Some(2)).await.unwrap().unwrap(),
-            b"ab"
-        );
-    }
 
     #[tokio::test]
     async fn stalled_upload_leaves_room_for_the_next_one() {
@@ -569,28 +381,5 @@ mod tests {
             check_capacity(MAX_BYTES + 1),
             Err(PubkyCoreError::Validation { .. })
         ));
-    }
-
-    #[test]
-    fn validates_the_index_before_fetching_parts() {
-        for size in [PART + 1, PART * 2, PART * 2 + 1, MAX_BYTES] {
-            let index = Index::new(&vec![3; size]).unwrap();
-            let bytes = index.encode();
-            assert_eq!(bytes.len(), 42);
-            let parsed = Index::decode(&bytes).unwrap();
-            assert_eq!(parsed.size, size);
-            assert_eq!(parsed.digest, index.digest);
-            assert_eq!(parsed.count(), size.div_ceil(PART));
-        }
-        let mut bytes = Index::new(&vec![1; PART + 1]).unwrap().encode();
-        assert!(Index::decode(&bytes[..41]).is_err());
-        for offset in [0, 7, 9] {
-            bytes[offset] ^= 1;
-            assert!(Index::decode(&bytes).is_err());
-            bytes[offset] ^= 1;
-        }
-        bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(Index::decode(&bytes).is_err());
-        assert!(Index::new(&vec![0; MAX_BYTES + 1]).is_err());
     }
 }

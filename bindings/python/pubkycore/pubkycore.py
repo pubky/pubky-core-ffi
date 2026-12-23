@@ -501,15 +501,11 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_ack_approval() != 13425:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_auth_url() != 59626:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_await_approval() != 10766:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 22111:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -905,11 +901,6 @@ _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_derive_grant_encryption_key.restype = _UniffiRustBuffer
-_UniffiLib.uniffi_pubkycore_fn_func_dispatch_ack_approval.argtypes = (
-    _UniffiRustBuffer,
-    ctypes.POINTER(_UniffiRustCallStatus),
-)
-_UniffiLib.uniffi_pubkycore_fn_func_dispatch_ack_approval.restype = None
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_app_enrolled.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -927,19 +918,13 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_approve_request.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_approve_request.restype = None
-_UniffiLib.uniffi_pubkycore_fn_func_dispatch_auth_url.argtypes = (
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_enrolled_apps.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
-_UniffiLib.uniffi_pubkycore_fn_func_dispatch_auth_url.restype = _UniffiRustBuffer
-_UniffiLib.uniffi_pubkycore_fn_func_dispatch_await_approval.argtypes = (
-    _UniffiRustBuffer,
-    ctypes.c_uint32,
-    ctypes.POINTER(_UniffiRustCallStatus),
-)
-_UniffiLib.uniffi_pubkycore_fn_func_dispatch_await_approval.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_enrolled_apps.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1586,21 +1571,15 @@ _UniffiLib.uniffi_pubkycore_checksum_func_delete_with_session.restype = ctypes.c
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_ack_approval.argtypes = (
-)
-_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_ack_approval.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_approve_request.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_approve_request.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_auth_url.argtypes = (
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps.argtypes = (
 )
-_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_auth_url.restype = ctypes.c_uint16
-_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_await_approval.argtypes = (
-)
-_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_await_approval.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.restype = ctypes.c_uint16
@@ -4434,17 +4413,6 @@ def derive_grant_encryption_key(session_secret: "str",path: "str") -> "typing.Op
         _UniffiConverterString.lower(path)))
 
 
-def dispatch_ack_approval(auth_url: "str") -> None:
-    """
-    Acknowledge only after the app durably accepts the approval. Safe to retry.
-    """
-
-    _UniffiConverterString.check_lower(auth_url)
-    
-    _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_ack_approval,
-        _UniffiConverterString.lower(auth_url))
-
-
 def dispatch_app_enrolled(client_id: "str",public_key: "str",store_dir: "str",store_key: "str") -> "bool":
     """
     Whether an approval on this device enrolled the app `client_id` for the identity
@@ -4499,39 +4467,25 @@ def dispatch_approve_request(auth_url: "str",secret_key: "str",store_dir: "str",
         _UniffiConverterString.lower(review))
 
 
-def dispatch_auth_url(grant_url: "str",signed_request: "bytes",dispatch_origin: "typing.Optional[str]") -> "str":
+def dispatch_enrolled_apps(public_key: "str",store_dir: "str",store_key: "str") -> "typing.List[str]":
     """
-    Attach Paykit's signed request to the existing shared-secret sign-in.
-    Save the resulting URL in protected storage before opening the signer.
-    It contains the secret and identifies the same inbox across restarts.
-    """
-
-    _UniffiConverterString.check_lower(grant_url)
-    
-    _UniffiConverterBytes.check_lower(signed_request)
-    
-    _UniffiConverterOptionalString.check_lower(dispatch_origin)
-    
-    return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_auth_url,
-        _UniffiConverterString.lower(grant_url),
-        _UniffiConverterBytes.lower(signed_request),
-        _UniffiConverterOptionalString.lower(dispatch_origin)))
-
-
-def dispatch_await_approval(auth_url: "str",timeout_secs: "int") -> "typing.Optional[bytes]":
-    """
-    Read the companion approval from the locally saved Dispatch URL off the UI thread.
-    A timeout leaves the request pending. Pass the original bytes to Paykit for
-    verification before acknowledging. This never starts or consumes a sign-in.
+    The client IDs of the apps that approvals on this device enrolled for the identity
+    `public_key` (z-base-32). They include an app that never used its approval, which the
+    Homeserver doesn't list: [`dispatch_revoke_app`] disconnects it too. One whose revocation is
+    under way isn't listed, nor is one whose approval isn't signed yet. Needs no secret key. An
+    empty `store_key` means no store yet.
     """
 
-    _UniffiConverterString.check_lower(auth_url)
+    _UniffiConverterString.check_lower(public_key)
     
-    _UniffiConverterUInt32.check_lower(timeout_secs)
+    _UniffiConverterString.check_lower(store_dir)
     
-    return _UniffiConverterOptionalBytes.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_await_approval,
-        _UniffiConverterString.lower(auth_url),
-        _UniffiConverterUInt32.lower(timeout_secs)))
+    _UniffiConverterString.check_lower(store_key)
+    
+    return _UniffiConverterSequenceString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_enrolled_apps,
+        _UniffiConverterString.lower(public_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key)))
 
 
 def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> "typing.Optional[str]":
@@ -5193,11 +5147,9 @@ __all__ = [
     "delete_file",
     "delete_with_session",
     "derive_grant_encryption_key",
-    "dispatch_ack_approval",
     "dispatch_app_enrolled",
     "dispatch_approve_request",
-    "dispatch_auth_url",
-    "dispatch_await_approval",
+    "dispatch_enrolled_apps",
     "dispatch_install_id",
     "dispatch_resume",
     "dispatch_review_request",

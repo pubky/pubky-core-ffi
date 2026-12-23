@@ -3718,15 +3718,6 @@ public func deriveGrantEncryptionKey(sessionSecret: String, path: String)throws 
 })
 }
 /**
- * Acknowledge only after the app durably accepts the approval. Safe to retry.
- */
-public func dispatchAckApproval(authUrl: String)throws   {try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
-    uniffi_pubkycore_fn_func_dispatch_ack_approval(
-        FfiConverterString.lower(authUrl),$0
-    )
-}
-}
-/**
  * Whether an approval on this device enrolled the app `client_id` for the identity
  * `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
  * [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
@@ -3764,29 +3755,18 @@ public func dispatchApproveRequest(authUrl: String, secretKey: String, storeDir:
 }
 }
 /**
- * Attach Paykit's signed request to the existing shared-secret sign-in.
- * Save the resulting URL in protected storage before opening the signer.
- * It contains the secret and identifies the same inbox across restarts.
+ * The client IDs of the apps that approvals on this device enrolled for the identity
+ * `public_key` (z-base-32). They include an app that never used its approval, which the
+ * Homeserver doesn't list: [`dispatch_revoke_app`] disconnects it too. One whose revocation is
+ * under way isn't listed, nor is one whose approval isn't signed yet. Needs no secret key. An
+ * empty `store_key` means no store yet.
  */
-public func dispatchAuthUrl(grantUrl: String, signedRequest: Data, dispatchOrigin: String?)throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
-    uniffi_pubkycore_fn_func_dispatch_auth_url(
-        FfiConverterString.lower(grantUrl),
-        FfiConverterData.lower(signedRequest),
-        FfiConverterOptionString.lower(dispatchOrigin),$0
-    )
-})
-}
-/**
- * Read the companion approval from the locally saved Dispatch URL off the UI thread.
- * A timeout leaves the request pending. Pass the original bytes to Paykit for
- * verification before acknowledging. This never starts or consumes a sign-in.
- */
-public func dispatchAwaitApproval(authUrl: String, timeoutSecs: UInt32)throws  -> Data?  {
-    return try  FfiConverterOptionData.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
-    uniffi_pubkycore_fn_func_dispatch_await_approval(
-        FfiConverterString.lower(authUrl),
-        FfiConverterUInt32.lower(timeoutSecs),$0
+public func dispatchEnrolledApps(publicKey: String, storeDir: String, storeKey: String)throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
+    uniffi_pubkycore_fn_func_dispatch_enrolled_apps(
+        FfiConverterString.lower(publicKey),
+        FfiConverterString.lower(storeDir),
+        FfiConverterString.lower(storeKey),$0
     )
 })
 }
@@ -4372,19 +4352,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_ack_approval() != 13425) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_auth_url() != 59626) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_pubkycore_checksum_func_dispatch_await_approval() != 10766) {
+    if (uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 22111) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478) {

@@ -145,31 +145,25 @@ val grants = listGrants(rootSessionSecret)
 val removal = revokeGrant(rootSessionSecret, selectedGrantId)
 ```
 
-## Asking a signer for Paykit enrollment
+## Approving a Paykit enrollment
 
-1. Start one shared-secret `signin_grant` using a retained HTTP(S) inbox
-   ending in `/inbox` or `/inbox/`. Synchronous `/link` URLs cannot deliver
-   an approval. Use the grant's client ID, public key,
-   capabilities and secret with Paykit's `prepareEnrollment`. Pass the grant
-   URL, original signed request bytes and optional Dispatch origin to
-   `dispatch_auth_url`. Save the pending grant state, returned link and
-   enrollment reference in protected storage before opening the signer.
-   Keep the link, derived channel IDs and relay channel URLs out of logs
-   and backups. Disable or redact SDK logs that include full URLs.
-2. Save the sign-in session as soon as it arrives. Independently call
-   `dispatch_await_approval` off the UI thread with the saved link and a
-   positive timeout in seconds. An empty result means the approval is still
-   pending. A timeout before headers or while reading the body, a relay
-   timeout (408) and a busy waiter (503 without a retry delay) all return
-   an empty result. Allow time for the relay's long poll (25 seconds by
-   default). Back off between calls and honor `retry_after_secs` on 429
-   or 503. Stop at the request deadline. Retry reads on the same link
-   after a restart. A matching `dispatch-refused/`
-   callback ends that request.
-3. Have Paykit verify and store the bytes with `acceptApproval` for the
-   selected identity and original enrollment. Only then call
-   `dispatch_ack_approval` with the saved link. Retrying the acknowledgment
-   is safe. Finish enrollment with the saved session.
+An app asks through its shared-secret `signin_grant` link and reads the
+approval with Paykit. This library is the signer's side. The link's relay
+must be a retained HTTP(S) inbox ending in `/inbox` or `/inbox/`.
+
+A shop's label (`paykit_request:<label>`) belongs to one connected app. A
+request of another app for the same label is refused with
+`dispatch-refused/label-taken: <client ID of the connected app>`. The user
+revokes that app first, with `dispatch_revoke_app`. It may never have used
+its approval, and the Homeserver doesn't list it then:
+`dispatch_enrolled_apps` does. Until the Dispatch took that revocation, the
+label isn't free: a request for it is kept and answers `dispatch-pending/retry`.
+An app that already has the label can always renew with it. After a recovery with the identity key alone, the signer may not
+know the labels of the apps connected before, and such a request isn't refused.
+
+The label protects against another shop, not against a wallet: an app with plain
+`paykit_request` can ask for payments under every label, a shop's included. The
+user's own wallet needs that, so such a request is allowed.
 
 The signer sends one encrypted approval up to 2,048 bytes. For larger
 approvals it posts the pieces first, then the encrypted index. It saves the
@@ -220,28 +214,13 @@ renew. Offer the user to revoke it, then the app asks again with a new App
 ID. In this order: revoking goes by client ID, so later it would remove the
 new enrollment too. A revoked App ID cannot be reused.
 
-The client reads up to six pieces at once under one timeout, enforcing
-each expected length as bytes arrive. The original channel must return
-40 to 2,048 bytes including the nonce and tag. The format allows reading up to
-1 MiB. A missing piece leaves the request pending while the messages
-remain available. An acknowledgment checks the index, deletes the pieces
-and deletes the index last. The initial read and final delete each have a
-five-second limit. Piece deletions have five seconds plus two seconds per
-batch of six. Retrying repeats the idempotent deletes while the index is
-present. Retry a failed acknowledgment separately without repeating installation.
-
-The approval and sign-in grant have separate inboxes. The sign-in listener
-can consume the grant before the app saves the session. Neither the saved
-request nor a retrievable approval can restore that grant. If no usable
-session or credential survives, leave enrollment incomplete and require
-an explicit reconnect with a new request.
-
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled`, `dispatch_revoke_app` and `dispatch_install_id` let a
-signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth
-link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
+`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app` and
+`dispatch_install_id` let a signer app approve an app's Pubky Dispatch enrollment
+carried by a Pubky Auth link (Paykit). Their doc comments in
+`src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
@@ -253,8 +232,8 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
   `first-enrollment-expired`, `first-enrollment-changed`,
-  `first-account-present` or `other-signer`. Show the user why; no approval is
-  kept.
+  `first-account-present`, `other-signer` or `label-taken`. Show the user why;
+  no approval is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -274,10 +253,12 @@ link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.
 - Approving the same request again within its hour succeeds without sending
-  anything. The app reads the first answer while the relay has it. After that hour,
-  approving it again signs and sends a new answer. An app that never registered with
-  the first one can't get another: it is refused with `request`. Revoke the app and
-  let it ask again with a new App ID, as described above.
+  anything. The app reads the first answer while the relay has it. The review says
+  so with `approvalSent`: send the user back to the app without asking again. After
+  that hour, approving it again signs and sends a new answer. An app that never
+  registered with the first one can't get another: it is refused with `request`.
+  Revoke the app and let it ask again with a new App ID, as described above. The same
+  request in a link with another relay is refused with `request` too.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
   the app's Homeserver grants by the exact grant IDs the user chose. A grant sent
   just before the revocation can appear in `list_grants` later, once the app uses
