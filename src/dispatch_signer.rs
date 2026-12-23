@@ -832,6 +832,7 @@ async fn approve_open(
     }
     mark_enrolled(store, identity).map_err(pending_error)?;
     save_origin(store, identity, signer, None).map_err(pending_error)?;
+    note_signed(signer, store, identity)?;
     // An app the user disconnected keeps its label until the Dispatch took the revocation: try
     // that again first, before the review, which it changes.
     let body = request.app_request.body();
@@ -947,6 +948,7 @@ async fn resume_open(
             return end_resume(signer, store, identity, error, failure);
         }
     }
+    note_signed(signer, store, identity)?;
     // A revocation that failed holds back only a request for its app's label, as [`approve`] says.
     for (hash, _) in pending(store, identity)? {
         // The rows before may have taken a while: the user can have confirmed this one again.
@@ -2824,6 +2826,25 @@ fn was_signed(
 ) -> Result<bool, PubkyCoreError> {
     let noted = store.get(&unsigned_ns(identity), &unsigned_key(client_id, app_id));
     Ok(noted.map_err(store_error)?.is_none())
+}
+
+/// Record the App IDs of the kept approvals the signer signed: a call that stopped before the
+/// version was published left them noted only.
+fn note_signed(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+) -> Result<(), PubkyCoreError> {
+    for (hash, kept) in pending(store, identity)? {
+        let request = kept.map(|kept| EnrollmentRequest::parse(&kept.url));
+        let (Some(Ok(request)), Some(approved)) =
+            (request, signer.approved(&hash).map_err(signer_error)?)
+        else {
+            continue;
+        };
+        remember_app(store, identity, &request.auth.client_id, approved.app_id)?;
+    }
+    Ok(())
 }
 
 /// Drop a kept approval that won't be signed.
@@ -5961,6 +5982,25 @@ mod tests {
                 shop.close().await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_published_after_its_hour_keeps_its_client_id() {
+        let mut shop = ConnectedShop::new().await;
+        let listed = shop.signer.apps().unwrap()[0].listed_cert;
+        let renewal = shop.link("new.example");
+        shop.fail_to_approve(&renewal, true).await;
+        let hash = EnrollmentRequest::parse(&renewal).unwrap().hash;
+        let kept = kept_approval(&shop.store, &shop.identity, &hash);
+        let mut kept = kept.unwrap().unwrap();
+        kept.saved_at -= PENDING_TTL_SECS + 1;
+        save_pending(&shop.store, &shop.identity, &hash, &kept).unwrap();
+
+        assert_eq!(shop.resume().await.unwrap(), 0);
+        assert_ne!(shop.signer.apps().unwrap()[0].listed_cert, listed);
+        assert!(shop.revocable("new.example"));
+        assert_eq!(shop.enrolled(), ["new.example", "shop.example"]);
+        shop.close().await;
     }
 
     #[tokio::test]
