@@ -234,8 +234,12 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-changed`,
-  `first-account-present`, `other-signer`, `label-taken` or `restore`. Show the user
-  why; no approval is kept.
+  `first-account-present`, `other-signer`, `label-taken`, `restore` or `store`. Show the
+  user why; no approval is kept.
+- `store` can come from every call: the store in `store_dir` was made with another key or
+  is damaged, and stays so. Go on with an empty folder and a new key, and call
+  `dispatch_restore`. An error without a code can clear up, as when the folder can't be
+  reached.
 - `link` also means that the app and this signer are on versions that write the request
   differently. Both sides have to move to Paykit v0.2.0-rc6 or newer together.
 - An approval kept after a failure that may clear up starts with

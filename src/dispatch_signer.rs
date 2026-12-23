@@ -61,7 +61,7 @@ use pubky_dispatch_signer::{
     IdentityKeyring, IdentitySecret, Protocols, Refusal, SecretVault, Signer, SignerEnv,
     SignerError, SignerStatus, UserConfirmed, VaultError,
 };
-use pubky_dispatch_store_sqlite::{SqliteStore, StoreKey};
+use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreError, StoreKey};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -148,6 +148,10 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
 /// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
+/// The store in `store_dir` can't be read with `store_key`: it was made with another key, or it is
+/// damaged. It stays so. With an empty folder and a new key, [`dispatch_restore`] sets the signer up
+/// again.
+pub const REFUSED_STORE: &str = "store";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
 pub const PENDING_RETRY: &str = "retry";
@@ -1955,8 +1959,11 @@ fn open_store(store_dir: &str, store_key: &str) -> Result<Arc<SqliteStore>, Pubk
     // The store creates its folder itself, readable by this user only.
     SqliteStore::open(&dir, StoreKey::from_bytes(*key))
         .map(Arc::new)
-        .map_err(|error| PubkyCoreError::State {
-            details: format!("signer store: {error}"),
+        .map_err(|error| match error {
+            SqliteStoreError::WrongKeyOrCorrupt => refused(REFUSED_STORE, &error.to_string()),
+            _ => PubkyCoreError::State {
+                details: format!("signer store: {error}"),
+            },
         })
 }
 
@@ -4016,6 +4023,45 @@ mod tests {
         let error = approved.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-pubky: "), "{error}");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_store_that_never_opens_again_has_its_own_code() {
+        let secret = hex::encode(Keypair::random().secret_key());
+        let identity = Keypair::random().public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-store-test-{}", unix_now_nanos()));
+        let calls = |path: &std::path::Path, key: &str| {
+            let (path, key) = (path.to_str().unwrap().to_owned(), key.repeat(32));
+            let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let me = || (secret.clone(), path.clone(), key.clone());
+            let (review, enrolled) = (identity.clone(), identity.clone());
+            let app = "to.bitkit".to_owned();
+            [
+                dispatch_review_request(link, review, path.clone(), key.clone()).map(drop),
+                dispatch_enrolled_apps(enrolled, path.clone(), key.clone()).map(drop),
+                dispatch_revoke_app(app, me().0, me().1, me().2).map(drop),
+                dispatch_resume(me().0, me().1, me().2).map(drop),
+                dispatch_restore(me().0, me().1, me().2, None, None).map(drop),
+            ]
+            .map(|answer| answer.unwrap_err().to_string())
+        };
+        let store = dir.join("store");
+        drop(open_store(store.to_str().unwrap(), &"ab".repeat(32)).unwrap());
+        for error in calls(&store, "cd") {
+            assert!(error.contains("dispatch-refused/store: "), "{error}");
+        }
+        let _ = std::fs::remove_file(store.join("store.sqlite-wal"));
+        std::fs::write(store.join("store.sqlite"), [7; 8192]).unwrap();
+        for error in calls(&store, "ab") {
+            assert!(error.contains("dispatch-refused/store: "), "{error}");
+        }
+        // One that can't be reached may open later.
+        std::fs::write(dir.join("file"), "").unwrap();
+        for error in calls(&dir.join("file/store"), "ab") {
+            assert!(error.contains("signer store: "), "{error}");
+            assert!(!error.contains("dispatch-refused/"), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
