@@ -901,8 +901,11 @@ async fn resume_one(
             // approval's own, not a renewal nobody confirmed.
             let mut kept = kept;
             if kept.consent.is_none() {
+                let read = kept.clone();
                 kept.consent = Some(review.consent());
-                save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
+                let _kept = kept_lock();
+                put_pending_as_read(store, identity, &request.hash, &read, &kept)
+                    .map_err(pending_error)?;
             }
             if let Err(error) =
                 remember_app_to_sign(store, identity, &request.auth.client_id, review.app_id)
@@ -1863,6 +1866,7 @@ impl Pending {
             return Ok((saved.caps == caps && request.open_body(&bytes)? == claim).then_some(bytes));
         }
         let bytes = seal_claim(claim, secret)?;
+        let read = self.clone();
         // Consent can predate this link. Save the first upload's destination
         // with its body without extending the original confirmation.
         self.url.clone_from(&request.url);
@@ -1872,7 +1876,7 @@ impl Pending {
         });
         let _kept = kept_lock();
         stop_revoked(store, identity, request)?;
-        put_pending(store, identity, &request.hash, self)?;
+        put_pending_as_read(store, identity, &request.hash, &read, self)?;
         Ok(Some(bytes))
     }
 
@@ -1951,6 +1955,30 @@ fn put_pending(
     store.commit(batch).map_err(store_error)
 }
 
+/// [`put_pending`] for an attempt that read the approval as `read`: a fresh confirmation of the
+/// same request since then stays, and the next attempt goes on from it. One that is gone was
+/// revoked, which the caller checks.
+fn put_pending_as_read(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    hash: &[u8; 32],
+    read: &Pending,
+    kept: &Pending,
+) -> Result<(), PubkyCoreError> {
+    let now = kept_approval(store, identity, hash)?;
+    if now.is_some() && !same_approval(now.as_ref(), Some(read)) {
+        return Err(validation(
+            "the user confirmed this request again meanwhile",
+        ));
+    }
+    put_pending(store, identity, hash, kept)
+}
+
+fn same_approval(one: Option<&Pending>, other: Option<&Pending>) -> bool {
+    let bytes = |kept: Option<&Pending>| kept.and_then(|kept| serde_json::to_vec(kept).ok());
+    bytes(one) == bytes(other)
+}
+
 fn drop_pending(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -2002,8 +2030,7 @@ fn update_pending_as_read(
 ) -> Result<bool, PubkyCoreError> {
     let _kept = kept_lock();
     let now = kept_approval(store, identity, hash)?;
-    let same = |kept: Option<&Pending>| kept.and_then(|kept| serde_json::to_vec(kept).ok());
-    if same(now.as_ref()) != same(read) {
+    if !same_approval(now.as_ref(), read) {
         return Ok(false);
     }
     if let Some(kept) = replacement {
@@ -4318,6 +4345,13 @@ mod tests {
 
     /// An inbox relay on loopback that takes every post: its URL, and how many it took.
     async fn loopback_relay() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        watched_relay(|_| {}).await
+    }
+
+    /// [`loopback_relay`], with `watch` told the path of each post before it is answered.
+    async fn watched_relay(
+        mut watch: impl FnMut(&str) + Send + 'static,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4341,6 +4375,8 @@ mod tests {
                     }
                 }
                 taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let read = String::from_utf8_lossy(&read);
+                watch(read.split(' ').nth(1).unwrap_or_default());
                 let _ = socket
                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                     .await;
@@ -4359,7 +4395,10 @@ mod tests {
         let keypair = Keypair::random();
         let identity = keypair.public_key().z32();
         let (mut signer, _) = scripted_signer(&store, &keypair).await;
-        let (relay, posts) = loopback_relay().await;
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        let watch = move |path: &str| seen.lock().unwrap().push(path.to_owned());
+        let (relay, posts) = watched_relay(watch).await;
         let keep = |grant, age| {
             let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
             let mut kept =
@@ -4370,10 +4409,20 @@ mod tests {
             save_pending(&store, &identity, &hash, &kept).unwrap();
             (kept.url, hash)
         };
-        keep(GrantDelivery::Unsent, 0);
+        let (link, _) = keep(GrantDelivery::Unsent, 0);
         let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
         assert_eq!(resumed.unwrap(), 1);
-        // Its claim and its grant.
+        // Its claim, then exactly one grant and nothing more.
+        let secret = EnrollmentRequest::parse(&link).unwrap().auth.secret;
+        let claim = format!("/inbox/{}", claim_channel_id(&secret));
+        let grant = URL_SAFE_NO_PAD.encode(blake3::hash(&secret).as_bytes());
+        let grant = format!("/inbox/{grant}");
+        {
+            let paths = paths.lock().unwrap();
+            assert_eq!(paths[paths.len() - 2..], [claim.clone(), grant.clone()]);
+            assert_eq!(paths.iter().filter(|path| **path == grant).count(), 1);
+            assert_eq!(paths.iter().filter(|path| **path == claim).count(), 1);
+        }
         let sent = posts.load(SeqCst);
         // Granted by an earlier call: only the signer's record is left, within the hour or not.
         keep(GrantDelivery::Sent, 0);
@@ -4408,6 +4457,81 @@ mod tests {
         assert!(error.contains("dispatch-pending/unconfirmed: "), "{error}");
         assert_eq!(posts.load(SeqCst), sent);
         signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_attempt_leaves_a_fresh_confirmation_of_its_request_alone() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-fresh-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, _) = scripted_signer(&store, &keypair).await;
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let mut read = Pending::confirmed(&link);
+        read.origin_shown = Some(DISPATCH_ORIGIN.into());
+        // The user confirms it again as its hour ends.
+        let mut fresh = read.clone();
+        read.saved_at -= PENDING_TTL_SECS - 30;
+        fresh.saved_at += 31;
+        save_pending(&store, &identity, &hash, &fresh).unwrap();
+        let unchanged = || {
+            let kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+            serde_json::to_vec(&kept).unwrap() == serde_json::to_vec(&fresh).unwrap()
+        };
+
+        // The attempt read the one before: at its first upload, and before it signs.
+        let upload = read
+            .clone()
+            .prepare_claim(&store, &identity, &request, &[3; 80], "caps");
+        assert!(unchanged());
+        assert!(upload.is_err());
+        let error = resume_one(
+            &mut signer,
+            &keypair,
+            &store,
+            &identity,
+            &request,
+            read,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(unchanged());
+        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        assert!(signer.certificates().unwrap().is_empty());
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_during_an_upload_stops_the_rest_of_it() {
+        let dir = std::env::temp_dir().join(format!("dispatch-upload-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let (asked, revoke) = (EnrollmentRequest::parse(&link).unwrap(), store.clone());
+        let (relay, posts) = watched_relay(move |_| {
+            set_revoking(&revoke, "me", &asked.auth.client_id, true).unwrap();
+        })
+        .await;
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let mut kept = Pending::confirmed(&link);
+        save_pending(&store, "me", &hash, &kept).unwrap();
+        let mut pieces = Vec::new();
+        let upload = kept.post_claim(&store, "me", &request, &[3; 20 * 2048], "caps", &mut pieces);
+        let error = upload.await.map(drop).unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/request: "), "{error}");
+        // The first six were on their way together.
+        assert!(posts.load(std::sync::atomic::Ordering::SeqCst) <= 6);
+        assert!(kept_approval(&store, "me", &hash).unwrap().is_none());
+        assert_eq!(pieces.iter().map(Vec::len).sum::<usize>(), 21);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
