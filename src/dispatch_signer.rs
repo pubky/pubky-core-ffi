@@ -47,6 +47,7 @@ use pubky::{
     PubkySession,
 };
 use pubky_dispatch_client::clock::SystemClock;
+use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, TransportError};
 use pubky_dispatch_core::enc::{app_id_bytes, unb64_array, zbase32_decode, zbase32_encode};
@@ -1991,8 +1992,12 @@ fn open_store(store_dir: &str, store_key: &str) -> Result<Arc<SqliteStore>, Pubk
     // The store creates its folder itself, readable by this user only.
     SqliteStore::open(&dir, StoreKey::from_bytes(*key))
         .map(Arc::new)
-        .map_err(|error| match error {
+        .map_err(|error| match &error {
             SqliteStoreError::WrongKeyOrCorrupt => refused(REFUSED_STORE, &error.to_string()),
+            // A header of another type is damaged as well. The store has only this text for it.
+            SqliteStoreError::Sqlite(text) if text.starts_with("Invalid column type") => {
+                refused(REFUSED_STORE, text)
+            }
             _ => PubkyCoreError::State {
                 details: format!("signer store: {error}"),
             },
@@ -3402,6 +3407,7 @@ fn refusal_code(error: &SignerError) -> Option<&'static str> {
         SignerError::NotNamed { .. } => REFUSED_OTHER_SIGNER,
         SignerError::Refused(Refusal::FirstAccountPresent) => REFUSED_FIRST_ACCOUNT_PRESENT,
         SignerError::Refused(Refusal::FirstEnrollmentHeld) => REFUSED_FIRST_ENROLLMENT_CHANGED,
+        SignerError::Store(StoreError::Corrupt) => REFUSED_STORE,
         SignerError::Records(_)
         | SignerError::StoredData(_)
         | SignerError::Alarm(_)
@@ -3447,9 +3453,12 @@ fn pending_error(error: PubkyCoreError) -> PubkyCoreError {
     }
 }
 
-fn store_error(error: pubky_dispatch_client::error::StoreError) -> PubkyCoreError {
-    PubkyCoreError::State {
-        details: format!("signer store: {error}"),
+fn store_error(error: StoreError) -> PubkyCoreError {
+    match error {
+        StoreError::Corrupt => refused(REFUSED_STORE, &error.to_string()),
+        _ => PubkyCoreError::State {
+            details: format!("signer store: {error}"),
+        },
     }
 }
 
@@ -4126,7 +4135,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_that_never_opens_again_has_its_own_code() {
+    fn a_store_that_is_never_read_again_has_its_own_code() {
         let secret = hex::encode(Keypair::random().secret_key());
         let identity = Keypair::random().public_key().z32();
         let dir = std::env::temp_dir().join(format!("dispatch-store-test-{}", unix_now_nanos()));
@@ -4142,9 +4151,46 @@ mod tests {
                 dispatch_revoke_app(app, me().0, me().1, me().2).map(drop),
                 dispatch_resume(me().0, me().1, me().2).map(drop),
                 dispatch_restore(me().0, me().1, me().2, None, None).map(drop),
+                dispatch_install_id(me().0, me().1, me().2).map(drop),
             ]
             .map(|answer| answer.unwrap_err().to_string())
         };
+        // Behind the header, or in the type of its value.
+        for behind in [true, false] {
+            let store = dir.join(format!("behind-{behind}"));
+            drop(open_store(store.to_str().unwrap(), &"ab".repeat(32)).unwrap());
+            let file = store.join("store.sqlite");
+            let mut bytes = std::fs::read(&file).unwrap();
+            if behind {
+                // The first page has the schema, the next two the header and its index.
+                let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+                bytes[3 * page..].fill(7);
+            } else {
+                // A record starts with its own size and the types of its values: here a text of six
+                // bytes and a blob, whose type is one less than that of a text as long.
+                let typed = |at: &usize| bytes[at - 4..at - 2] == [4, 25];
+                let mut named =
+                    (4..bytes.len() - 6).filter(|&at| bytes[at..].starts_with(b"header"));
+                let at = named.find(typed).unwrap();
+                bytes[at - 1] += 1;
+            }
+            std::fs::write(&file, bytes).unwrap();
+            for error in calls(&store, "ab") {
+                assert!(
+                    error.contains("dispatch-refused/store: "),
+                    "{behind}: {error}"
+                );
+            }
+        }
+        // What may clear up has no such code.
+        for error in [
+            StoreError::Unavailable,
+            StoreError::Full,
+            StoreError::Unknown,
+        ] {
+            let answers = [store_error(error.clone()), signer_error(error.into())];
+            assert!(!answers.iter().any(is_refusal), "{answers:?}");
+        }
         let store = dir.join("store");
         drop(open_store(store.to_str().unwrap(), &"ab".repeat(32)).unwrap());
         for error in calls(&store, "cd") {
