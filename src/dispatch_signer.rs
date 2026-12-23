@@ -1334,10 +1334,11 @@ async fn resume_one(
             // Sign only what the user confirmed (signer host guide 3.2): their saved choice,
             // or, saved before the review, a first approval with nothing to renew. A choice to
             // renew a certificate that was replaced since doesn't apply any more, unless they
-            // confirmed the request again and saw the new one.
+            // confirmed the request again and saw the new one. Other terms never do.
             let saved = kept.consent.as_ref();
             let review = match saved.and_then(|consent| consent.apply_to(review.clone()).ok()) {
                 Some(review) => Some(review),
+                None if saved.is_some_and(|saved| !same_terms(saved, &review.consent())) => None,
                 None if review.renews => {
                     renewal_shown(signer, &kept, review.app_id)?.then_some(review)
                 }
@@ -3063,6 +3064,18 @@ fn renewal_shown(
         .find(|app| app.app_id == app_id)
         .and_then(|app| app.listed_cert);
     Ok(shown_renewal_of(kept, listed))
+}
+
+/// Whether both consents are to the same terms, whatever certificate each of them renews.
+fn same_terms(one: &ApprovalConsent, other: &ApprovalConsent) -> bool {
+    let terms = |consent: &ApprovalConsent| {
+        let mut terms = serde_json::to_value(consent).ok()?;
+        for renewal in ["renews", "listed_cert"] {
+            terms.as_object_mut()?.remove(renewal)?;
+        }
+        Some(terms)
+    };
+    terms(one).is_some() && terms(one) == terms(other)
 }
 
 /// Whether the user confirmed renewing `listed`, the certificate listed now.
@@ -6983,6 +6996,42 @@ mod tests {
             let hash = EnrollmentRequest::parse(&replaced).unwrap().hash;
             let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
             assert_eq!(kept.is_some(), confirms);
+            assert_eq!(shop.enrolled(), ["shop.example"]);
+            shop.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_is_signed_on_resume_only_with_the_terms_the_user_confirmed() {
+        // Also when they confirmed it again, for the certificate that is listed now.
+        for confirms in [false, true] {
+            let mut shop = ConnectedShop::new().await;
+            let renewal = shop.link("shop.example");
+            shop.fail_to_approve(&renewal, false).await;
+            if confirms {
+                let newer = shop.link("shop.example");
+                shop.approve(&newer).await.unwrap();
+                confirm(&shop.signer, &shop.store, &shop.identity, &renewal).unwrap();
+            }
+            // The app was updated since, and its protocol gives the same scopes one permission more.
+            let (store, identity) = (&shop.store, &shop.identity);
+            let hash = EnrollmentRequest::parse(&renewal).unwrap().hash;
+            let mut kept = kept_approval(store, identity, &hash).unwrap().unwrap();
+            let mut consent = serde_json::to_value(&kept.consent).unwrap();
+            consent["permissions"]
+                .as_array_mut()
+                .unwrap()
+                .pop()
+                .unwrap();
+            kept.consent = serde_json::from_value(consent).unwrap();
+            save_pending(store, identity, &hash, &kept).unwrap();
+
+            let listed = shop.signer.apps().unwrap()[0].listed_cert;
+            assert_eq!(shop.resume().await, Ok(0), "confirms: {confirms}");
+            let now = shop.signer.apps().unwrap()[0].listed_cert;
+            assert_eq!(now, listed, "confirms: {confirms}");
+            let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
+            assert!(kept.is_none(), "confirms: {confirms}");
             assert_eq!(shop.enrolled(), ["shop.example"]);
             shop.close().await;
         }
