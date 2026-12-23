@@ -818,6 +818,61 @@ async fn a_restore_leaves_an_install_that_took_over_meanwhile_alone() {
 }
 
 #[tokio::test]
+async fn an_install_that_takes_over_at_any_moment_of_a_restore_keeps_signing() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    // Whether it wrote its own backup as well.
+    for backs_up in [true, false] {
+        let mut moment = 0;
+        loop {
+            let enrolled = Enrolled::new(false).await;
+            let store = enrolled.store("after");
+            let env = enrolled.scripted.env(&enrolled.store("other"));
+            let keypair = enrolled.keypair.clone();
+            let (reads, other) = (AtomicUsize::new(0), Arc::new(std::sync::Mutex::new(None)));
+            let taken = other.clone();
+            let read = move |_: &str| {
+                if reads.fetch_add(1, SeqCst) == moment {
+                    let (env, keyring) = (env.clone(), keyring(&keypair).unwrap());
+                    let takes = std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Runtime::new().unwrap();
+                        runtime.block_on(async {
+                            let confirmed = UserConfirmed::shown_and_confirmed();
+                            let mut other = match Signer::restore_new(env, keyring, confirmed).await
+                            {
+                                // The restore has signed, and is about to write its backup.
+                                Err(SignerError::Refused(Refusal::StaleBackup)) => return None,
+                                other => other.unwrap(),
+                            };
+                            if backs_up {
+                                other.resume().await.unwrap();
+                            }
+                            let install = other.install_id();
+                            other.close().await.unwrap();
+                            Some(install)
+                        })
+                    });
+                    *taken.lock().unwrap() = takes.join().unwrap();
+                }
+                None
+            };
+            let (signer, signs) = enrolled.restore(&store, read, |_| None).await;
+            close_any(signer).await;
+            let Some(other) = *other.lock().unwrap() else {
+                assert_eq!(signs.unwrap(), Signs::This);
+                assert!(moment > 2);
+                enrolled.end().await;
+                break;
+            };
+            let label = format!("moment: {moment}, backs up: {backs_up}, {signs:?}");
+            assert_eq!(enrolled.named().await, other, "{label}");
+            enrolled.end().await;
+            moment += 1;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_restore_that_finds_another_install_or_no_account_ends_the_one_before() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
