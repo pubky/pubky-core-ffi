@@ -239,17 +239,22 @@ an explicit reconnect with a new request.
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled` and `dispatch_revoke_app` let a signer app approve an
-app's Pubky Dispatch enrollment carried by a Pubky Auth link (Paykit). Their
-doc comments in `src/dispatch_signer.rs` say what each does.
+`dispatch_app_enrolled`, `dispatch_revoke_app` and `dispatch_install_id` let a
+signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth
+link (Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
   folder) out of backups.
+- `dispatch_install_id` returns 16 bytes in lowercase hex. `signer` in the
+  pubky's `identity.json` has them as base64url without padding: decode both and
+  compare the bytes.
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
-  `signature`, `link`, `origin`, `request`, `first-enrollment-held` or
-  `first-account-present`. Show the user why; nothing is kept.
+  `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
+  `first-enrollment-expired`, `first-enrollment-changed`,
+  `first-account-present` or `other-signer`. Show the user why; no approval is
+  kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -261,14 +266,28 @@ doc comments in `src/dispatch_signer.rs` say what each does.
   requesting app before starting a new sign-in. `dispatch_resume` skips this
   approval without counting it as delivered, and keeps it past its hour: only
   revoking the app removes it.
-- `first-enrollment-held` and `first-account-present` don't clear up on this
-  device yet: tell the user instead of offering the approval again.
+- After `first-enrollment-held`, approving again tries the first enrollment once
+  more. `first-enrollment-expired`, `first-enrollment-changed`,
+  `first-account-present` and `other-signer` don't clear up on this device yet:
+  tell the user instead of offering the approval again.
+- `other-signer` means that another app or device signs for the pubky. After
+  `first-enrollment-changed` that is likely but not certain: the Dispatch also
+  answers so when its accounts were replaced and nobody signs for the pubky.
+- Approving the same request again within its hour succeeds without sending
+  anything. The app reads the first answer while the relay has it. After that hour,
+  approving it again signs and sends a new answer. An app that never registered with
+  the first one can't get another: it is refused with `request`. Revoke the app and
+  let it ask again with a new App ID, as described above.
 - When the user revokes an app, call `dispatch_revoke_app` first, then revoke
   the app's Homeserver grants by the exact grant IDs the user chose. A grant sent
   just before the revocation can appear in `list_grants` later, once the app uses
   it. Never pick grants to revoke by `client_id` and time: a newer approval of the
   same app can have the same `issued_at`. The user revokes such a grant like any
   other in the list. The revoked approval's App ID stays revoked at the Dispatch.
+- `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
+  user revokes it on the device or in the app that manages the pubky. The
+  revocation stays kept here. `dispatch_resume` returns the same refusal until
+  this device signs for the pubky again, then finishes it.
 
 ## Building the SDK
 

@@ -511,11 +511,13 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_await_approval() != 10766:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 46676:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 15018:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 33718:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -938,6 +940,13 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_await_approval.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_await_approval.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_resume.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1592,6 +1601,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_auth_url.restype = ctypes.c_u
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_await_approval.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_await_approval.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_resume.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_resume.restype = ctypes.c_uint16
@@ -4522,6 +4534,27 @@ def dispatch_await_approval(auth_url: "str",timeout_secs: "int") -> "typing.Opti
         _UniffiConverterUInt32.lower(timeout_secs)))
 
 
+def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> "typing.Optional[str]":
+    """
+    The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
+    first approval. Keep it in device-only secure storage beside `store_key`: if the records in
+    `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
+    The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
+    padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
+    """
+
+    _UniffiConverterString.check_lower(secret_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    return _UniffiConverterOptionalString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id,
+        _UniffiConverterString.lower(secret_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key)))
+
+
 def dispatch_resume(secret_key: "str",store_dir: "str",store_key: "str") -> "int":
     """
     Finish the approvals of this identity that were confirmed but not delivered, then run the
@@ -4569,7 +4602,9 @@ def dispatch_revoke_app(client_id: "str",secret_key: "str",store_dir: "str",stor
     """
     Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
     `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
-    whether there was one. A revocation cut short goes on at [`dispatch_resume`].
+    whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
+    refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
+    then the app stays enrolled, and the user revokes it where the identity is managed.
     """
 
     _UniffiConverterString.check_lower(client_id)
@@ -5163,6 +5198,7 @@ __all__ = [
     "dispatch_approve_request",
     "dispatch_auth_url",
     "dispatch_await_approval",
+    "dispatch_install_id",
     "dispatch_resume",
     "dispatch_review_request",
     "dispatch_revoke_app",

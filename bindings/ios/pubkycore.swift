@@ -3791,6 +3791,22 @@ public func dispatchAwaitApproval(authUrl: String, timeoutSecs: UInt32)throws  -
 })
 }
 /**
+ * The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
+ * first approval. Keep it in device-only secure storage beside `store_key`: if the records in
+ * `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
+ * The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
+ * padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
+ */
+public func dispatchInstallId(secretKey: String, storeDir: String, storeKey: String)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
+    uniffi_pubkycore_fn_func_dispatch_install_id(
+        FfiConverterString.lower(secretKey),
+        FfiConverterString.lower(storeDir),
+        FfiConverterString.lower(storeKey),$0
+    )
+})
+}
+/**
  * Finish the approvals of this identity that were confirmed but not delivered, then run the
  * signer's periodic work (signer host guide 2.14, 3.1, 3.2). Returns how many approvals it
  * delivered. Call it at each start and from time to time. An empty `store_key` means no store
@@ -3824,7 +3840,9 @@ public func dispatchReviewRequest(authUrl: String, publicKey: String, storeDir: 
 /**
  * Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
  * `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
- * whether there was one. A revocation cut short goes on at [`dispatch_resume`].
+ * whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
+ * refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
+ * then the app stays enrolled, and the user revokes it where the identity is managed.
  */
 public func dispatchRevokeApp(clientId: String, secretKey: String, storeDir: String, storeKey: String)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
@@ -4369,13 +4387,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_dispatch_await_approval() != 10766) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_pubkycore_checksum_func_dispatch_resume() != 46676) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 15018) {
+    if (uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 33718) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398) {
