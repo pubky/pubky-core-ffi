@@ -556,11 +556,11 @@ fn outdated(error: &SignerError) -> bool {
 /// Here some more things don't pass by waiting: an account that its Dispatch doesn't serve as the
 /// signed copies say, and one that needs a newer signer.
 pub(super) fn restore_error(error: SignerError) -> PubkyCoreError {
-    use KeyRecoveryStop::{DispatchCopy, NotServing, ServiceBehind, UnknownMembers};
+    use KeyRecoveryStop::{DispatchCopy, NotServing, ServiceBehind};
     match &error {
         SignerError::Refused(
             Refusal::FirstEnrollmentUnavailable
-            | Refusal::KeyRecovery(DispatchCopy | NotServing | ServiceBehind { .. } | UnknownMembers),
+            | Refusal::KeyRecovery(DispatchCopy | NotServing | ServiceBehind { .. }),
         ) => refused(REFUSED_RESTORE, &format!("signer: {error}")),
         _ => signer_error(error),
     }

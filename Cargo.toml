@@ -30,11 +30,11 @@ pubky-common = "0.20.0"
 bip39 = { version = "2.2.0", features = ["rand"] }
 # Pubky Dispatch enrollment signing with Paykit's protocol rules (src/dispatch_signer.rs).
 # The Dispatch revision is the one paykit-lib pins, so the build has one Dispatch.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "d28009d9f1590005e13422b0e4f0d86688b3e3b8" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "d28009d9f1590005e13422b0e4f0d86688b3e3b8", features = ["tokio"] }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "d28009d9f1590005e13422b0e4f0d86688b3e3b8" }
-pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "d28009d9f1590005e13422b0e4f0d86688b3e3b8" }
-paykit-lib = { git = "https://github.com/pubky/paykit-rs", tag = "v0.2.0-rc6", features = ["signer"] }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "bcbbd7a010743987854c3e11c3b4269dca129446" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "bcbbd7a010743987854c3e11c3b4269dca129446", features = ["tokio"] }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "bcbbd7a010743987854c3e11c3b4269dca129446" }
+pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "bcbbd7a010743987854c3e11c3b4269dca129446" }
+paykit-lib = { git = "https://github.com/pubky/paykit-rs", tag = "v0.2.0-rc7", features = ["signer"] }
 blake3 = "1"
 crypto_secretbox = "0.1"
 zeroize = "1"
@@ -57,7 +57,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 webpki-roots = "1"
 
 [dev-dependencies]
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "d28009d9f1590005e13422b0e4f0d86688b3e3b8", features = ["approval-inbox", "test-support"] }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "bcbbd7a010743987854c3e11c3b4269dca129446", features = ["approval-inbox", "test-support"] }
 # For the relay TLS tests in src/relay_tls.rs.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 webpki-roots = "1"

@@ -1273,7 +1273,6 @@ fn only_a_failure_that_may_clear_up_is_worth_another_try() {
         seen_version: 2,
     };
     let stops = [
-        KeyRecoveryStop::UnknownMembers,
         KeyRecoveryStop::NotServing,
         KeyRecoveryStop::DispatchCopy,
         behind,

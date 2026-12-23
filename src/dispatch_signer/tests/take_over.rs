@@ -304,6 +304,10 @@ async fn an_interrupted_take_over_reads_what_changed_since() {
 
 #[tokio::test]
 async fn a_kept_revocation_reaches_every_app_that_a_take_over_inherits() {
+    restore::on_runtime(kept_revocation_reaches_inherited_apps()).await;
+}
+
+async fn kept_revocation_reaches_inherited_apps() {
     // The revocation goes on at the next start, or as the user revokes the app once more.
     for starts in [true, false] {
         let label = format!("starts: {starts}");

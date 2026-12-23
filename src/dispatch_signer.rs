@@ -3412,7 +3412,10 @@ fn refusal_code(error: &SignerError) -> Option<&'static str> {
         | SignerError::StoredData(_)
         | SignerError::Alarm(_)
         | SignerError::Refused(
-            Refusal::Erased | Refusal::UnreadableBackup | Refusal::HomeserverCopyUnreadable,
+            Refusal::Erased
+            | Refusal::UnreadableBackup
+            | Refusal::HomeserverCopyUnreadable
+            | Refusal::WrittenByLaterVersion,
         ) => REFUSED_RESTORE,
         _ => return None,
     })
@@ -7230,7 +7233,6 @@ mod tests {
         use pubky_dispatch_core::http::ErrorCode;
 
         const LATER: Option<&str> = Some("dispatch-pending/retry: ");
-        const CHANGED: Option<&str> = Some("dispatch-refused/first-enrollment-changed: ");
         let refused = |code, current| Fault::Error {
             path: "/v1/enroll".into(),
             code,
@@ -7252,13 +7254,11 @@ mod tests {
             (vec![unsigned()], [LATER, None], None, 2),
             // Once per approval, not until it works.
             (vec![too_large(), unsigned()], [LATER, LATER], None, 2),
-            // The Dispatch's time doesn't show that it expired, so it may still be taken.
-            (vec![binding("expired")], [LATER, None], None, 2),
+            // The Dispatch says that it can't take it any more: a new one is sent at once.
+            (vec![binding("expired")], [None, None], None, 2),
+            (vec![binding("changed")], [None, None], None, 2),
             // It did expire meanwhile: the second approval sends it, then a new one.
             (vec![too_large()], [LATER, None], Some(HOUR_MS), 3),
-            // Not sent again: it would only be refused the same way. The Dispatch says so also
-            // when nobody signs for the pubky yet.
-            (vec![binding("changed")], [CHANGED, CHANGED], None, 1),
         ] {
             let dir = std::env::temp_dir().join(format!("dispatch-held-test-{}", unix_now_nanos()));
             let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
@@ -7291,6 +7291,53 @@ mod tests {
                 .iter()
                 .filter(|sent| sent.path_and_query == "/v1/enroll");
             assert_eq!(sent.count(), enrolls);
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_first_enrollment_is_signed_again_for_the_dispatch_as_it_is_now() {
+        use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch, DISPATCH_ORIGIN};
+
+        let (relay, _) = loopback_relay().await;
+        // Its operator set it up again meanwhile, with the same key or a new one.
+        for service in [[9; 32], [8; 32]] {
+            let dir = std::env::temp_dir().join(format!("dispatch-new-test-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let scripted = Scripted::new(&keypair);
+            let router = Arc::new(Router::new());
+            router.add_dispatch(DISPATCH_ORIGIN, &scripted.dispatch);
+            let mut signer = scripted.create_over(&store, &keypair, router.clone()).await;
+            scripted.dispatch.fail_next(Fault::Unreachable {
+                path: "/v1/enroll".into(),
+                after: 0,
+            });
+            let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            let approved = confirm_and_approve(&mut signer, &keypair, &store, &link).await;
+            let error = approved.unwrap_err().to_string();
+            assert!(error.contains("dispatch-pending/retry: "), "{error}");
+            scripted.clock.advance_ms(60 * 60 * 1000);
+            let key = pubky_dispatch_core::keys::IdentityKey::from_secret(keypair.secret());
+            let clock = scripted.clock.clone();
+            let dispatch = ScriptedDispatch::unenrolled_at_in_store(
+                &key,
+                service,
+                clock,
+                DISPATCH_ORIGIN,
+                [3; 16],
+            );
+            router.add_dispatch(DISPATCH_ORIGIN, &dispatch);
+            let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            confirm_and_approve(&mut signer, &keypair, &store, &link)
+                .await
+                .unwrap();
+            let named = dispatch.identity_doc().unwrap().body().signer;
+            assert_eq!(named, signer.install_id());
             signer.close().await.unwrap();
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
