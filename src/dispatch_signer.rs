@@ -1107,14 +1107,14 @@ async fn resume_open(
         }
     }
     if let Err(error) = resumed {
-        return end_resume(signer, store, identity, error, None);
+        return end_resume(signer, store, identity, error, None, pieces);
     }
     let mut delivered = 0;
     // A revocation, done or failed, may leave the signer's newest version unpublished: finish
     // it before anything else is signed, or stop here.
     if !revocations.is_empty() {
         if let Err(error) = signer.resume().await {
-            return end_resume(signer, store, identity, error, failure);
+            return end_resume(signer, store, identity, error, failure, pieces);
         }
     }
     note_signed(signer, store, identity)?;
@@ -1174,14 +1174,14 @@ async fn resume_open(
                 // As above: the next approval is read against a published version, or waits.
                 failure.get_or_insert(error);
                 if let Err(error) = signer.resume().await {
-                    return end_resume(signer, store, identity, error, failure);
+                    return end_resume(signer, store, identity, error, failure, pieces);
                 }
             }
         }
     }
     // This also finds out when another install took over earlier.
     if let Err(error) = signer.run_due().await {
-        return end_resume(signer, store, identity, error, None);
+        return end_resume(signer, store, identity, error, None, pieces);
     }
     match failure {
         Some(error) => Err(error),
@@ -1196,6 +1196,7 @@ fn end_resume(
     identity: &str,
     error: SignerError,
     failure: Option<PubkyCoreError>,
+    pieces: &mut Abandoned,
 ) -> Result<u32, PubkyCoreError> {
     let Some(code) = stopped_for_user(signer, &error) else {
         return Err(failure.unwrap_or_else(|| signer_error(error)));
@@ -1206,8 +1207,8 @@ fn end_resume(
         if kept
             .as_ref()
             .is_none_or(|kept| kept.grant == GrantDelivery::Unsent)
+            && retire_pending(store, identity, &hash, kept.as_ref(), pieces)?
         {
-            drop_pending(store, identity, &hash)?;
             forget_dropped(signer, store, identity, kept.as_ref())?;
         }
     }
@@ -6563,6 +6564,38 @@ mod tests {
         let revoked = revoke_open(signer, store, identity, "other.example", pieces).await;
         assert!(revoked.unwrap());
         assert_eq!(shop.enrolled(), ["new.example", "shop.example"]);
+        shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_takeover_ends_an_approval_with_the_pieces_it_uploaded() {
+        let mut shop = ConnectedShop::new().await;
+        let renewal = shop.link("new.example");
+        shop.fail_to_approve(&renewal, true).await;
+        let (link, hash) = client_link("other.example", &["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let sealed = Pending::confirmed(&link)
+            .prepare_claim(&shop.store, &shop.identity, &request, &[3; 3000], "caps")
+            .unwrap()
+            .unwrap();
+        let there = open_store(shop.dir.join("there").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let other = shop.scripted.take_over(&there, &shop.keypair).await;
+
+        let (signer, store, identity) = (&mut shop.signer, &shop.store, &shop.identity);
+        let pieces = &mut Vec::new();
+        let resumed = resume_open(signer, &shop.keypair, store, identity, pieces).await;
+        let error = resumed.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+        assert!(kept_approval(store, identity, &hash).unwrap().is_none());
+        let urls = |pieces: Vec<HttpRelayInboxChannel>| {
+            let urls = pieces.iter().map(|piece| piece.to_url());
+            urls.collect::<Vec<_>>()
+        };
+        let uploaded = urls(request.piece_channels(&sealed).collect());
+        assert!(!uploaded.is_empty());
+        assert_eq!(urls(pieces.drain(..).flatten().collect()), uploaded);
+        other.close().await.unwrap();
+        drop(there);
         shop.close().await;
     }
 
