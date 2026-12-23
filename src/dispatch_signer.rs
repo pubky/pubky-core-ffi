@@ -751,6 +751,7 @@ async fn approve_open(
     kept.renews_shown = earlier.renews_shown;
     kept.renews_certificate_shown = earlier.renews_certificate_shown.clone();
     kept.origin_shown = earlier.origin_shown.clone();
+    kept.adds_client = earlier.adds_client;
     let sent = earlier.grant == GrantDelivery::Sent;
     // Keep the saved body and grant on the relay they were approved for.
     if (sent || earlier.sealed_claim.is_some()) && !earlier.has_relay_of(request) {
@@ -837,7 +838,8 @@ async fn approve_open(
             // A revocation that came in while the signer resumed stops it before anything is
             // recorded for the app.
             stop_if_revoking(store, identity, request, pieces).map_err(pending_error)?;
-            kept.consent = Some(review.consent());
+            kept.consent_to(store, identity, request, &review)
+                .map_err(pending_error)?;
             save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
             approve(signer, store, identity, request, &kept, review, pieces).await?
         }
@@ -945,11 +947,10 @@ async fn resume_open(
                     continue;
                 }
                 // It may have recorded its App ID before signing.
-                if let Some(Ok(request)) = kept
-                    .as_ref()
-                    .map(|kept| EnrollmentRequest::parse(&kept.url))
-                {
-                    forget_unlisted(signer, store, identity, &request)?;
+                if let Some(kept) = &kept {
+                    if let Ok(request) = EnrollmentRequest::parse(&kept.url) {
+                        forget_unlisted(signer, store, identity, &request, kept)?;
+                    }
                 }
                 continue;
             }
@@ -1019,7 +1020,7 @@ async fn resume_one(
                 Err(_) => {
                     drop_pending_as_read(store, identity, &request.hash, Some(&kept))
                         .map_err(pending_error)?;
-                    forget_unlisted(signer, store, identity, request)?;
+                    forget_unlisted(signer, store, identity, request, &kept)?;
                     return Ok(false);
                 }
             };
@@ -1042,7 +1043,7 @@ async fn resume_one(
             let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
                 drop_pending_as_read(store, identity, &request.hash, Some(&kept))
                     .map_err(pending_error)?;
-                forget_unlisted(signer, store, identity, request)?;
+                forget_unlisted(signer, store, identity, request, &kept)?;
                 return Ok(false);
             };
             stop_if_revoking(store, identity, request, pieces).map_err(pending_error)?;
@@ -1051,7 +1052,8 @@ async fn resume_one(
             let mut kept = kept;
             if kept.consent.is_none() {
                 let read = kept.clone();
-                kept.consent = Some(review.consent());
+                kept.consent_to(store, identity, request, &review)
+                    .map_err(pending_error)?;
                 kept.replaces_sent = false;
                 let _kept = kept_lock();
                 stop_revoked(store, identity, request).map_err(pending_error)?;
@@ -1100,7 +1102,7 @@ async fn approve(
     match label_holder(signer, store, identity, request.app_request.body())? {
         Some(LabelHolder::Connected(client_id)) => {
             drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-            forget_unlisted(signer, store, identity, request)?;
+            forget_unlisted(signer, store, identity, request, kept)?;
             return Err(refused(REFUSED_LABEL_TAKEN, &client_id));
         }
         Some(LabelHolder::Leaving(_)) => {
@@ -1111,7 +1113,6 @@ async fn approve(
         None => {}
     }
     let (client_id, app_id) = (&request.auth.client_id, review.app_id);
-    let known = enrolled_apps(store, identity, client_id).map_err(pending_error)?;
     // Before signing: an approval that lists the app and then fails must still be found when
     // the user revokes it.
     if let Err(error) = remember_app_to_sign(store, identity, client_id, app_id) {
@@ -1136,12 +1137,7 @@ async fn approve(
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
             drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-            if renews && !known.contains(&app_id) {
-                // Another client's app: this one got no certificate for it.
-                forget_app(store, identity, client_id, app_id)?;
-            } else {
-                forget_unlisted(signer, store, identity, request)?;
-            }
+            forget_unlisted(signer, store, identity, request, kept)?;
             Err(review_error(error))
         }
         Err(error) => Err(signer_error(error)),
@@ -2012,6 +2008,9 @@ struct Pending {
     /// It replaced an approval whose grant was sent, and isn't signed yet ([`held_claim`]).
     #[serde(default)]
     replaces_sent: bool,
+    /// It renews an app that wasn't recorded for its client ID before.
+    #[serde(default)]
+    adds_client: bool,
 }
 
 impl Pending {
@@ -2027,7 +2026,22 @@ impl Pending {
             origin_shown: None,
             renews_certificate_shown: None,
             replaces_sent: false,
+            adds_client: false,
         }
+    }
+
+    /// Note that the user consented to `review`, before it is signed.
+    fn consent_to(
+        &mut self,
+        store: &Arc<SqliteStore>,
+        identity: &str,
+        request: &EnrollmentRequest,
+        review: &AppReview,
+    ) -> Result<(), PubkyCoreError> {
+        let recorded = enrolled_apps(store, identity, &request.auth.client_id)?;
+        self.adds_client |= review.renews && !recorded.contains(&review.app_id);
+        self.consent = Some(review.consent());
+        Ok(())
     }
 
     /// Whether its link reaches the app where `request`, the same request, does: by the same
@@ -2239,6 +2253,9 @@ fn keep_confirmed(
         replaced => {
             confirmed.replaces_sent = replaced.as_ref().is_some_and(|earlier| {
                 earlier.replaces_sent || earlier.grant == GrantDelivery::Sent
+            });
+            confirmed.adds_client = replaced.as_ref().is_some_and(|earlier| {
+                earlier.adds_client && earlier.grant == GrantDelivery::Unsent
             });
             put_pending(store, identity, hash, &confirmed)?;
             Ok(replaced)
@@ -2721,20 +2738,23 @@ fn record_app(
 }
 
 /// After an approval of `request` was dropped unsigned: forget the App ID it recorded, unless
-/// the signer lists it, so neither a review nor a revocation reads it as enrolled.
+/// the signer lists it, so neither a review nor a revocation reads it as enrolled. The App ID of
+/// a renewal is listed anyway: its client ID is forgotten when only this approval added it.
 fn forget_unlisted(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &EnrollmentRequest,
+    kept: &Pending,
 ) -> Result<(), PubkyCoreError> {
     let app_id = request.app_request.body().app_id;
     let listed = signer
         .apps()
         .map_err(signer_error)?
-        .iter()
-        .any(|app| app.app_id == app_id && app.listed_cert.is_some());
-    if listed {
+        .into_iter()
+        .find(|app| app.app_id == app_id)
+        .and_then(|app| app.listed_cert);
+    if listed.is_some() && !(kept.adds_client && shown_renewal_of(kept, listed)) {
         return Ok(());
     }
     forget_app(store, identity, &request.auth.client_id, app_id)
@@ -3380,9 +3400,15 @@ mod tests {
                 &client,
                 request.app_request.body().app_id,
             )?;
-            let forgotten = forget_unlisted(&signer, &store, &identity, &request)
-                .and_then(|()| enrolled_apps(&store, &identity, &client))
-                .map(|apps| apps.is_empty());
+            let forgotten = forget_unlisted(
+                &signer,
+                &store,
+                &identity,
+                &request,
+                &Pending::confirmed(&link),
+            )
+            .and_then(|()| enrolled_apps(&store, &identity, &client))
+            .map(|apps| apps.is_empty());
             close(signer, home, &store, &identity, forgotten).await
         })
         .unwrap();
@@ -5468,6 +5494,81 @@ mod tests {
         let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
         assert_eq!(resumed.unwrap(), 1);
         assert!(signed(&signer));
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_comes_to_nothing_leaves_no_other_client_enrolled() {
+        use pubky_dispatch_core::keys::AppKeys;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-client-test-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+        let store = open_store(&path, &key).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let enrolled =
+            || dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let (relay, _) = loopback_relay().await;
+        let link = |keys: &AppKeys, client: &str, scopes: &[&str]| {
+            let (link, _) = app_link(keys, client, scopes);
+            link.replace("https://httprelay.pubky.app/inbox/", &relay)
+        };
+        let [shop, other] = [(); 2].map(|()| AppKeys::generate().unwrap());
+        let label = ["paykit_request:n4d8qk2r7xwbz3tc", SHOP[1], SHOP[2]];
+        let first = link(&shop, "shop.example", &SHOP);
+        confirm_and_approve(&mut signer, &keypair, &store, &first)
+            .await
+            .unwrap();
+        join(&dispatch, &shop, &signer);
+        let listed = signer.apps().unwrap()[0].listed_cert;
+
+        // The shop's app renews under two other client IDs, and the Dispatch can't be read.
+        let renewals = ["late.example", "new.example"].map(|client| link(&shop, client, &label));
+        for renewal in &renewals {
+            dispatch.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/apps".into(),
+                after: 0,
+            });
+            let failed = confirm_and_approve(&mut signer, &keypair, &store, renewal).await;
+            let error = failed.unwrap_err().to_string();
+            assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        }
+        assert_eq!(signer.apps().unwrap()[0].listed_cert, listed);
+        assert_eq!(enrolled(), ["late.example", "new.example", "shop.example"]);
+        // The hour of one is over, and another app gets the label the other one asks for.
+        let late = EnrollmentRequest::parse(&renewals[0]).unwrap();
+        let mut kept = kept_approval(&store, &identity, &late.hash)
+            .unwrap()
+            .unwrap();
+        kept.saved_at -= PENDING_TTL_SECS + 1;
+        save_pending(&store, &identity, &late.hash, &kept).unwrap();
+        confirm_and_approve(
+            &mut signer,
+            &keypair,
+            &store,
+            &link(&other, "other.example", &label),
+        )
+        .await
+        .unwrap();
+        let refused = confirm_and_approve(&mut signer, &keypair, &store, &renewals[1]).await;
+        let error = refused.unwrap_err().to_string();
+        assert!(
+            error.contains("dispatch-refused/label-taken: other.example"),
+            "{error}"
+        );
+        let after_refusal = enrolled();
+        let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+        assert_eq!(resumed.unwrap(), 0);
+        assert_eq!(
+            [after_refusal, enrolled()],
+            [
+                vec!["late.example", "other.example", "shop.example"],
+                vec!["other.example", "shop.example"],
+            ]
+        );
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
