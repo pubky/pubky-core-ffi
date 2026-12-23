@@ -193,17 +193,14 @@ pub fn dispatch_review_request(
         } else {
             let store = open_store(&store_dir, &store_key)?;
             stop_revoked(&store, &identity, &request)?;
-            // Listed by the signer is a renewal too, whichever client the app named then.
+            // What the signer lists, whichever client the app named then. An App ID recorded for
+            // an approval that wasn't signed yet renews nothing.
             let certificate = noted_listed(&store, &identity, &body.app_id)?;
-            let renews = certificate.is_some()
-                || enrolled_apps(&store, &identity, &request.auth.client_id)?
-                    .contains(&body.app_id);
-            let certificate = certificate.map(hex::encode);
             (
                 load_origin(&store, &identity)?,
                 is_enrolled(&store, &identity)?,
-                renews,
-                certificate,
+                certificate.is_some(),
+                certificate.map(hex::encode),
             )
         };
         let dispatch_origin = origin
@@ -2503,19 +2500,9 @@ mod tests {
         );
         mark_enrolled(&open_store(dir.to_str().unwrap(), &key).unwrap(), &identity).unwrap();
         assert_eq!(review(&key)["enrolled"], true);
-        // A renewal shows only for an App ID an approval on this device enrolled.
         assert_eq!(review(&key)["renews"], false);
         let request = EnrollmentRequest::parse(&link).unwrap();
-        remember_app(
-            &open_store(dir.to_str().unwrap(), &key).unwrap(),
-            &identity,
-            &request.auth.client_id,
-            request.app_request.body().app_id,
-        )
-        .unwrap();
-        assert_eq!(review(&key)["renews"], true);
         // It names the certificate it replaces, as last noted from the signer.
-        assert_eq!(review(&key)["renewsCertificate"], serde_json::Value::Null);
         let cert = [7u8; 32];
         put_listed(
             &open_store(dir.to_str().unwrap(), &key).unwrap(),
@@ -2526,14 +2513,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(review(&key)["renewsCertificate"], hex::encode(cert));
         // Listed by the signer, it renews even without this client's record of it.
-        forget_apps(
-            &open_store(dir.to_str().unwrap(), &key).unwrap(),
-            &identity,
-            &request.auth.client_id,
-        )
-        .unwrap();
         assert_eq!(
             (
                 review(&key)["renews"].clone(),
@@ -3716,6 +3696,55 @@ mod tests {
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_first_approval_stopped_by_the_clock_is_not_a_renewal() {
+        use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, START_MS};
+
+        let dir = std::env::temp_dir().join(format!("dispatch-clock-test-{}", unix_now_nanos()));
+        let path = dir.to_str().unwrap().to_owned();
+        let key = "cd".repeat(32);
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let client_id = request.auth.client_id.clone();
+        let error = run({
+            let (path, key, identity, link) =
+                (path.clone(), key.clone(), identity.clone(), link.clone());
+            async move {
+                let store = open_store(&path, &key)?;
+                // A clock of this device, apart from the Dispatch's.
+                let scripted = Scripted {
+                    clock: Arc::new(pubky_dispatch_client::clock::TestClock::new(START_MS)),
+                    ..Scripted::new(&keypair)
+                };
+                let mut signer = scripted.create(&store, &keypair).await;
+                signer.resume().await.unwrap();
+                scripted.clock.advance_ms(3_600_000);
+                let mut kept = Pending::confirmed(&link);
+                kept.origin_shown = Some(DISPATCH_ORIGIN.into());
+                save_pending(&store, &identity, &request.hash, &kept)?;
+                let shown = DISPATCH_ORIGIN;
+                let approved =
+                    approve_open(&mut signer, &keypair, &store, &identity, &request, shown).await;
+                note_listed(&store, &identity, &signer)?;
+                signer.close().await.map_err(signer_error)?;
+                approved
+            }
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("dispatch-pending/clock: "), "{error}");
+
+        let review = dispatch_review_request(link, identity.clone(), path.clone(), key.clone());
+        let review: serde_json::Value = serde_json::from_str(&review.unwrap()).unwrap();
+        assert_eq!(review["renews"], false);
+        assert_eq!(review["renewsCertificate"], serde_json::Value::Null);
+        // Revoking it still finds what may have been signed.
+        assert!(dispatch_app_enrolled(client_id, identity, path, key).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
