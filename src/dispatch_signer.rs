@@ -464,33 +464,9 @@ pub fn dispatch_revoke_app(
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
-        // Keep the user's decision first: an approval in flight checks it before it is kept,
-        // at each step of signing and posting, and before granting, and if this call can't
-        // finish, `dispatch_resume` does.
-        let (had, revoked) = {
-            let _kept = kept_lock();
-            let had = !enrolled_apps(&store, &identity, &client_id)?.is_empty()
-                || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
-                || revoking(&store, &identity, &client_id)?;
-            if had {
-                put_revoking(&store, &identity, &client_id, true)?;
-                // The App IDs kept now are never approved again, whatever drops their records
-                // before this call gets to them (an expiry, a resume).
-                let mut apps = enrolled_apps(&store, &identity, &client_id)?;
-                apps.extend(
-                    kept_for_app(&store, &identity, &client_id, &[])?
-                        .into_iter()
-                        .map(|(_, app_id, _)| app_id),
-                );
-                mark_revoked(&store, &identity, &apps)?;
-                (true, apps)
-            } else {
-                (false, Vec::new())
-            }
-        };
-        if !had {
+        let Some(revoked) = keep_revocation(&store, &identity, &client_id)? else {
             return Ok(false);
-        }
+        };
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
         let Some(mut signer) = open_signer(&store, &keypair, &home).await? else {
             // No signer: nothing was signed, so dropping what is kept is the whole revocation.
@@ -500,6 +476,38 @@ pub fn dispatch_revoke_app(
         let outcome = revoke_open(&mut signer, &store, &identity, &client_id, pieces).await;
         close(signer, home, &store, &identity, outcome).await
     }))
+}
+
+/// Keep the user's decision to revoke the app `client_id` before anything else: an approval in
+/// flight checks it before it is kept, at each step of signing and posting, and before granting,
+/// and if the call can't finish, `dispatch_resume` does. Returns the App IDs it is about, or
+/// `None` when there is nothing to revoke.
+fn keep_revocation(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+) -> Result<Option<Vec<[u8; 16]>>, PubkyCoreError> {
+    let _kept = kept_lock();
+    let mut apps = enrolled_apps(store, identity, client_id)?;
+    let confirmed = kept_for_app(store, identity, client_id, &[])?;
+    if apps.is_empty() && confirmed.is_empty() && !revoking(store, identity, client_id)? {
+        return Ok(None);
+    }
+    // An approval may be waiting to renew an app that is connected under another client ID. It is
+    // the same app, so the signer has to revoke it: whatever drops that approval, the record stays.
+    for (_, app_id, _) in &confirmed {
+        if noted_listed(store, identity, app_id)?.is_some()
+            || !clients_of(store, identity, app_id)?.is_empty()
+        {
+            record_app(store, identity, client_id, *app_id)?;
+        }
+    }
+    put_revoking(store, identity, client_id, true)?;
+    // The App IDs kept now are never approved again, whatever drops their records before the
+    // caller gets to them (an expiry, a resume).
+    apps.extend(confirmed.into_iter().map(|(_, app_id, _)| app_id));
+    mark_revoked(store, identity, &apps)?;
+    Ok(Some(apps))
 }
 
 // Retirement is local. Even an early return finishes the live work and
@@ -2573,6 +2581,19 @@ fn enrolled_apps(
         .as_chunks::<16>()
         .0
         .to_vec())
+}
+
+/// The client IDs recorded for one App ID.
+fn clients_of(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    app_id: &[u8; 16],
+) -> Result<Vec<String>, PubkyCoreError> {
+    Ok(scan_all(store, &apps_ns(identity))?
+        .into_iter()
+        .filter(|(_, app_ids)| app_ids.as_chunks::<16>().0.contains(app_id))
+        .filter_map(|(client_id, _)| String::from_utf8(client_id).ok())
+        .collect())
 }
 
 fn remember_app(
@@ -5110,6 +5131,64 @@ mod tests {
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn revoking_an_app_ends_the_one_that_its_waiting_approval_would_renew() {
+        let (relay, _) = loopback_relay().await;
+        // Whether the new client ID also has an app of its own, and whether an approval in flight
+        // drops what it kept before the signer revokes.
+        for (own, in_flight) in [(false, false), (false, true), (true, false), (true, true)] {
+            let label = format!("own: {own}, in flight: {in_flight}");
+            let dir = std::env::temp_dir().join(format!("dispatch-alias-{}", unix_now_nanos()));
+            let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+            let store = open_store(&path, &key).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+            let generate = pubky_dispatch_core::keys::AppKeys::generate;
+            let (keys, own_keys) = (generate().unwrap(), generate().unwrap());
+            let link = |keys, client, scopes: &[&str]| {
+                let (link, _) = app_link(keys, client, scopes);
+                link.replace("https://httprelay.pubky.app/inbox/", &relay)
+            };
+            let mut connected = vec![(&keys, link(&keys, "shop.example", &SHOP))];
+            let own_link = link(
+                &own_keys,
+                "shop.renamed",
+                &["paykit_pay", "paykit_contacts"],
+            );
+            connected.extend(own.then_some((&own_keys, own_link)));
+            for (keys, link) in connected {
+                confirm_and_approve(&mut signer, &keypair, &store, &link)
+                    .await
+                    .unwrap();
+                join(&dispatch, keys, &signer);
+            }
+            // The app connects again under its new client ID, and that stops once it is confirmed.
+            let again = link(&keys, "shop.renamed", &SHOP);
+            let request = confirm(&signer, &store, &identity, &again).unwrap();
+
+            let revoked = keep_revocation(&store, &identity, "shop.renamed").unwrap();
+            assert!(revoked.unwrap().contains(&keys.app_id_bytes()), "{label}");
+            let pieces = &mut Vec::new();
+            if in_flight {
+                stop_if_revoking(&store, &identity, &request, pieces).unwrap_err();
+            }
+            let revoked = revoke_open(&mut signer, &store, &identity, "shop.renamed", pieces);
+            assert!(revoked.await.unwrap(), "{label}");
+            let mut apps = signer.apps().unwrap();
+            apps.retain(|app| app.listed_cert.is_some());
+            assert!(apps.is_empty(), "{label}: {apps:?}");
+            for client in ["shop.example", "shop.renamed"] {
+                let (path, key) = (path.clone(), key.clone());
+                let left = dispatch_app_enrolled(client.into(), identity.clone(), path, key);
+                assert!(!left.unwrap(), "{label}: {client}");
+            }
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
