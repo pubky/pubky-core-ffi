@@ -163,7 +163,7 @@ pub(super) async fn finish_restored(
 
 /// Whether a call of [`restore_signer`] was interrupted once the signer's records had it. Until it
 /// is finished, the clients of the apps it took over aren't known.
-fn restoring(
+pub(super) fn restoring(
     store: &Arc<SqliteStore>,
     identity: &str,
     signer: &Signer,

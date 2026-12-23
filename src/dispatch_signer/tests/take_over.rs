@@ -1,8 +1,10 @@
 use pubky_dispatch_client::testing::Fault;
 
-use super::restore::{self, close_any, Enrolled};
+use pubky_dispatch_core::records::IDENTITY_PATH;
+
+use super::restore::{self, close_any, Enrolled, Failed};
 use super::*;
-use crate::dispatch_signer::restore::{restore, Replaces, Signs};
+use crate::dispatch_signer::restore::{finish_restored, restore, Replaces, Signs};
 
 #[tokio::test]
 async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_takes_it_back() {
@@ -143,6 +145,73 @@ async fn an_interrupted_take_over_reads_what_changed_since() {
         assert_eq!(signs.unwrap(), Signs::This, "{label}");
         let reconnect = enrolled.signs(&ring, signer.unwrap(), &label).await;
         assert!(reconnect.is_empty(), "{label}");
+        enrolled.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_kept_revocation_reaches_every_app_that_a_take_over_inherits() {
+    // The revocation goes on at the next start, or as the user revokes the app once more.
+    for starts in [true, false] {
+        let label = format!("starts: {starts}");
+        let mut enrolled = Enrolled::new(true).await;
+        let (store, identity) = (enrolled.store("after"), enrolled.identity());
+        enrolled.restored(&store, &label).await;
+        // The other one takes it back, and connects apps that this install doesn't know.
+        enrolled = take_back(enrolled).await;
+        let again = enrolled.connect("to.bitkit").await;
+        let late = enrolled.connect("late.example").await;
+        // The user revoked both clients here meanwhile.
+        let clients = ["to.bitkit", "late.example"];
+        for client in clients {
+            put_revoking(&store, &identity, client, true).unwrap();
+        }
+        let unpublished = |path: &str| (path == IDENTITY_PATH).then_some(Failed::Unsent);
+        let (signer, signs) = enrolled.restore(&store, |_| None, unpublished).await;
+        signs.unwrap_err();
+        close_any(signer).await;
+
+        // The grants can't be read the first time, so the inherited apps stay unknown.
+        let mut signer = enrolled.open(&store).await.unwrap();
+        let failed = async || Err(validation("offline"));
+        let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+        finished.unwrap_err();
+        let pieces = &mut Vec::new();
+        if starts {
+            let keypair = &enrolled.keypair;
+            let resumed = resume_open(&mut signer, keypair, &store, &identity, pieces).await;
+            resumed.unwrap_err();
+        }
+        for client in clients {
+            if !starts {
+                let revoked = revoke_open(&mut signer, &store, &identity, client, pieces).await;
+                revoked.unwrap_err();
+            }
+            let kept = revoking(&store, &identity, client).unwrap();
+            assert!(kept, "{label}: {client}");
+        }
+
+        if starts {
+            enrolled.resumed(&store, &mut signer).await.unwrap();
+        } else {
+            let grants = async || Ok(enrolled.grants.clone());
+            let finished = finish_restored(&store, &identity, &mut signer, grants).await;
+            finished.unwrap();
+        }
+        for client in clients {
+            if !starts {
+                let revoked = revoke_open(&mut signer, &store, &identity, client, pieces).await;
+                assert!(revoked.unwrap(), "{label}: {client}");
+            }
+            let kept = revoking(&store, &identity, client).unwrap();
+            assert!(!kept, "{label}: {client}");
+            let known = enrolled_apps(&store, &identity, client).unwrap();
+            assert!(known.is_empty(), "{label}: {client}");
+        }
+        for app_id in [enrolled.app_id, again, late] {
+            enrolled.assert_removed(&app_id, &label);
+        }
+        signer.close().await.unwrap();
         enrolled.end().await;
     }
 }

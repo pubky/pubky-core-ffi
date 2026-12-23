@@ -73,7 +73,7 @@ use crate::{
 };
 
 mod restore;
-use restore::{active_grants, finish_restored, restore_signer, Replaces};
+use restore::{active_grants, finish_restored, restore_signer, restoring, Replaces};
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
@@ -710,7 +710,9 @@ async fn revoke_open(
 ) -> Result<bool, PubkyCoreError> {
     // Nothing signed for the app: dropping what was kept is the whole revocation. A resume
     // that finished it meanwhile leaves nothing to do, and a fresh approval since stays.
-    finish_unsigned_revocation(store, identity, client_id, None)?;
+    if !restoring(store, identity, signer)? {
+        finish_unsigned_revocation(store, identity, client_id, None)?;
+    }
     if !revoking(store, identity, client_id)? {
         return Ok(true);
     }
@@ -728,7 +730,8 @@ async fn revoke_open(
 ///
 /// `published`: the signer's newest version was published before this. When it wasn't, an app
 /// not listed may only be waiting to be published, so the revocation stays kept for
-/// [`dispatch_resume`].
+/// [`dispatch_resume`]. So it does until an interrupted restore is finished, which can bring more
+/// App IDs of the client.
 async fn revoke_kept(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
@@ -762,6 +765,11 @@ async fn revoke_kept(
     drop_kept_for_app(store, identity, client_id, &apps, pieces)?;
     if let Some(error) = failure {
         return Err(error);
+    }
+    if restoring(store, identity, signer)? {
+        return Err(pending_error(validation(
+            "the revocation finishes once the interrupted restore did",
+        )));
     }
     // A renewal under another client's ID may have recorded the same App ID there: it is
     // gone from the Dispatch for every client. One write, so a crash leaves all or none.
@@ -956,8 +964,10 @@ async fn resume_open(
     // A signer just created here is bound to its origin before anything can fail.
     save_origin(store, identity, signer, None).map_err(pending_error)?;
     // A revocation with nothing signed for the app is done without the Dispatch.
-    for client_id in revoking_apps(store, identity)? {
-        finish_unsigned_revocation(store, identity, &client_id, None)?;
+    if !restoring(store, identity, signer)? {
+        for client_id in revoking_apps(store, identity)? {
+            finish_unsigned_revocation(store, identity, &client_id, None)?;
+        }
     }
     let resumed = signer.resume().await;
     if resumed.is_ok() {
