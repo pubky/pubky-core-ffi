@@ -4,6 +4,7 @@ mod auth;
 mod auth_flow;
 mod binding_error;
 mod client;
+mod dispatch_signer;
 mod events;
 mod grant_features;
 mod keypair;

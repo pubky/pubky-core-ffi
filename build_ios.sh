@@ -2,7 +2,17 @@
 
 set -e  # Exit immediately if a command exits with a non-zero status.
 
+# Keep the paths of the machine that builds out of the libraries.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build"
+
 echo "Starting iOS build process..."
+
+# Renames the bundled SQLite's symbols below. Checked first, while the previous build is in place.
+sysroot="$(rustc --print sysroot)"
+objcopy="$sysroot/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-objcopy"
+if ! DYLD_FALLBACK_LIBRARY_PATH="$sysroot/lib" "$objcopy" --version > /dev/null 2>&1; then
+    echo "rust-objcopy is missing. Install it with: rustup component add llvm-tools-preview"; exit 1
+fi
 
 # Remove previous builds and ensure clean state
 echo "Cleaning previous builds..."
@@ -36,6 +46,26 @@ rustup target add aarch64-apple-ios-sim aarch64-apple-ios
 echo "Building for iOS targets..."
 cargo build --release --target=aarch64-apple-ios-sim
 cargo build --release --target=aarch64-apple-ios
+
+# Give the bundled SQLite names of its own: an app that links its own SQLite or SQLCipher
+# statically would otherwise fail to link on duplicate sqlite3_* symbols, or share one copy.
+# The archive keeps its separate members, so the app's linker still drops what it doesn't use.
+echo "Renaming bundled SQLite symbols..."
+rename_sqlite() {
+    local lib="target/$1/release/libpubkycore.a" out="target/$1/release/renamed"
+    rm -rf "$out" && mkdir -p "$out"
+    nm -gU "$lib" 2>/dev/null | awk '$3 ~ /^_sqlite3/ { print $3, "_pubkycore" $3 }' | sort -u > "$out/names.txt"
+    # Without debug information and bitcode, which no app links: with them a slice comes close to
+    # GitHub's file size limit.
+    DYLD_FALLBACK_LIBRARY_PATH="$sysroot/lib" "$objcopy" --strip-debug \
+        --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline \
+        --redefine-syms="$out/names.txt" "$lib" "$out/libpubkycore.a"
+    if nm -g "$out/libpubkycore.a" 2>/dev/null | grep -q ' _sqlite3'; then
+        echo "SQLite symbols keep their names in $1"; exit 1
+    fi
+}
+rename_sqlite aarch64-apple-ios-sim
+rename_sqlite aarch64-apple-ios
 
 # Generate Swift bindings
 echo "Generating Swift bindings..."
@@ -84,8 +114,8 @@ done
 # Create XCFramework
 echo "Creating XCFramework..."
 xcodebuild -create-xcframework \
-    -library ./target/aarch64-apple-ios-sim/release/libpubkycore.a -headers "bindings/ios/ios-arm64-sim/Headers" \
-    -library ./target/aarch64-apple-ios/release/libpubkycore.a -headers "bindings/ios/ios-arm64/Headers" \
+    -library ./target/aarch64-apple-ios-sim/release/renamed/libpubkycore.a -headers "bindings/ios/ios-arm64-sim/Headers" \
+    -library ./target/aarch64-apple-ios/release/renamed/libpubkycore.a -headers "bindings/ios/ios-arm64/Headers" \
     -output "bindings/ios/PubkyCore.xcframework" \
     || { echo "Failed to create XCFramework"; exit 1; }
 
