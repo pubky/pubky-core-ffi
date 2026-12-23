@@ -958,6 +958,11 @@ async fn approve_open(
     if sent {
         return finish_delivery(signer, store, identity, &request.hash).await;
     }
+    // Without the kept approval nothing says that the app got the claim of the one it replaced.
+    if earlier.replaces_sent {
+        let delivered = signer.claim_delivered(&request.hash).await;
+        delivered.map_err(signer_error)?;
+    }
     // Before the signer finishes, or an approval it already signed is delivered, at a Dispatch
     // other than the one the user just saw.
     if !at_origin(signer, shown) {
@@ -6616,6 +6621,42 @@ mod tests {
             error.contains("dispatch-refused/label-taken: shop.example"),
             "{error}"
         );
+        shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_answered_claim_is_never_sent_again_after_another_dispatch_was_shown() {
+        let mut shop = ConnectedShop::new().await;
+        let link = shop.link("shop.example");
+        shop.approve(&link).await.unwrap();
+        // The call that sent the grant stopped before the signer dropped its claim.
+        join(&shop.scripted.dispatch, &shop.keys, &shop.signer);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let review = shop.signer.review(&request.signed, &request.auth).unwrap();
+        shop.signer.approve(review).await.unwrap();
+        join(&shop.scripted.dispatch, &shop.keys, &shop.signer);
+        let listed = shop.signer.apps().unwrap()[0].listed_cert;
+
+        an_hour_passes()();
+        confirm(&shop.signer, &shop.store, &shop.identity, &link).unwrap();
+        let (signer, store, identity) = (&mut shop.signer, &shop.store, &shop.identity);
+        let shown = "https://elsewhere.example";
+        let pieces = &mut Vec::new();
+        let approved = approve_open(
+            signer,
+            &shop.keypair,
+            store,
+            identity,
+            &request,
+            shown,
+            pieces,
+        );
+        let error = approved.await.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/origin: "), "{error}");
+
+        // What the user confirms at the right one is signed, as the app has the claim before.
+        shop.approve(&link).await.unwrap();
+        assert_ne!(shop.signer.apps().unwrap()[0].listed_cert, listed);
         shop.close().await;
     }
 
