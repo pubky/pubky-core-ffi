@@ -1530,7 +1530,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 12576.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 41597.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 10145.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_restore() != 57145.toShort()) {
@@ -4669,9 +4669,10 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * first approval. Keep it in device-only secure storage beside `store_key`: if the records in
          * `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
          * The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-         * padding: decode both and compare the bytes. Read it again after each approval, and after
-         * [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
-         * new ID. Sends nothing.
+         * padding: decode both and compare the bytes. Read it again after each approval, after
+         * [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`, and after a
+         * [`dispatch_resume`] that succeeded, which may have finished one of them: a new install has a new
+         * ID. Sends nothing.
          */
     @Throws(PubkyCoreException::class) fun `dispatchInstallId`(`secretKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String): kotlin.String? {
             return FfiConverterOptionalString.lift(

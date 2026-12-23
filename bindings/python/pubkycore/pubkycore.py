@@ -507,7 +507,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 12576:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 41597:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 10145:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_restore() != 57145:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -4529,9 +4529,10 @@ def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> 
     first approval. Keep it in device-only secure storage beside `store_key`: if the records in
     `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
     The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-    padding: decode both and compare the bytes. Read it again after each approval, and after
-    [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
-    new ID. Sends nothing.
+    padding: decode both and compare the bytes. Read it again after each approval, after
+    [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`, and after a
+    [`dispatch_resume`] that succeeded, which may have finished one of them: a new install has a new
+    ID. Sends nothing.
     """
 
     _UniffiConverterString.check_lower(secret_key)

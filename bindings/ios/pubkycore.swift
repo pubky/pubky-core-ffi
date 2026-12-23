@@ -3783,9 +3783,10 @@ public func dispatchEnrolledApps(publicKey: String, storeDir: String, storeKey: 
  * first approval. Keep it in device-only secure storage beside `store_key`: if the records in
  * `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
  * The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
- * padding: decode both and compare the bytes. Read it again after each approval, and after
- * [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
- * new ID. Sends nothing.
+ * padding: decode both and compare the bytes. Read it again after each approval, after
+ * [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`, and after a
+ * [`dispatch_resume`] that succeeded, which may have finished one of them: a new install has a new
+ * ID. Sends nothing.
  */
 public func dispatchInstallId(secretKey: String, storeDir: String, storeKey: String)throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
@@ -4439,7 +4440,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 12576) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 41597) {
+    if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 10145) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_restore() != 57145) {
