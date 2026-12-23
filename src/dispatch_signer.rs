@@ -30,8 +30,9 @@
 //! 32-byte `store_key` (hex): keep the key in device-bound storage that isn't backed up, apart from
 //! the identity key, and exclude `store_dir` from backups.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -2162,6 +2163,45 @@ impl RootHomeserver {
             })
             .await
     }
+
+    /// Write or delete the file at `path` in its turn, to the end also when nobody waits for it
+    /// any more.
+    async fn write<W>(
+        &self,
+        path: String,
+        write: impl FnOnce(PubkySession) -> W,
+    ) -> Result<(), TransportError>
+    where
+        W: std::future::Future<Output = Result<(), TransportError>> + Send + 'static,
+    {
+        let write = write(self.session().await?.clone());
+        let turn = write_turn(self.keypair.public_key().z32(), path);
+        let turn = turn.lock_owned().await;
+        let written = tokio::spawn(async move {
+            let _turn = turn;
+            write.await
+        });
+        let written = written.await;
+        written.map_err(|error| TransportError::Other(error.to_string()))?
+    }
+}
+
+/// The turn to write the file at `path` of `identity`, one for all calls of this process. An
+/// approval can end while its write is on the way ([`while_approved`]), and if that landed after
+/// a later one, it would undo it: each write waits here for the earlier ones to end.
+fn write_turn(identity: String, path: String) -> Arc<tokio::sync::Mutex<()>> {
+    type Turns = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+    static TURNS: LazyLock<std::sync::Mutex<Turns>> = LazyLock::new(Default::default);
+    let mut turns = TURNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    turns.retain(|_, turn| turn.strong_count() > 0);
+    let kept = turns.entry((identity, path)).or_default();
+    kept.upgrade().unwrap_or_else(|| {
+        let turn = Arc::default();
+        *kept = Arc::downgrade(&turn);
+        turn
+    })
 }
 
 async fn sign_in(client: &Pubky, keypair: &Keypair) -> Result<PubkySession, TransportError> {
@@ -2193,27 +2233,21 @@ impl Homeserver for RootHomeserver {
 
     fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
         let path = path.to_owned();
-        Box::pin(async move {
-            let session = self.session().await?;
-            session
-                .storage()
-                .put(path, bytes)
-                .await
-                .map(|_| ())
-                .map_err(transport_error)
-        })
+        Box::pin(self.write(path.clone(), async move |session| {
+            let put = session.storage().put(path, bytes).await;
+            put.map(|_| ()).map_err(transport_error)
+        }))
     }
 
     fn delete(&self, path: &str) -> BoxFuture<'_, Result<(), TransportError>> {
         let path = path.to_owned();
-        Box::pin(async move {
-            let session = self.session().await?;
+        Box::pin(self.write(path.clone(), async move |session| {
             match session.storage().delete(path).await {
                 Ok(_) => Ok(()),
                 Err(error) if is_missing(&error) => Ok(()),
                 Err(error) => Err(transport_error(error)),
             }
-        })
+        }))
     }
 }
 
@@ -3673,6 +3707,33 @@ mod tests {
         let ended = within(given_up.recv()).await.unwrap();
         assert!(ended.starts_with("DELETE /auth/"), "{ended}");
         assert!(within(session.signout()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_write_starts_only_once_the_one_before_it_has_ended() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        const PATH: &str = "/pub/test/record.json";
+
+        let keypair = Keypair::random();
+        let (mut builder, _given_up) = stalling_homeserver(&keypair).await;
+        builder.request_timeout(LIMIT);
+        let client = Pubky::with_client(builder.build().unwrap());
+        // The first requests aren't answered.
+        assert!(sign_in(&client, &keypair).await.is_err());
+        let session = sign_in(&client, &keypair).await.unwrap();
+        let home = RootHomeserver {
+            keypair,
+            session: tokio::sync::OnceCell::new_with(Some(session)),
+        };
+        assert!(home.get(PATH).await.is_err());
+
+        for first in [home.put(PATH, vec![1; 100]), home.delete(PATH)] {
+            let started = std::time::Instant::now();
+            // Nobody waits for it any more, as when the user revokes the app meanwhile.
+            assert!(tokio::time::timeout(LIMIT / 2, first).await.is_err());
+            home.put(PATH, vec![2; 100]).await.unwrap();
+            assert!(started.elapsed() >= LIMIT);
+        }
     }
 
     #[test]
