@@ -881,11 +881,12 @@ fn first_to_enroll(
             Err(error) => return Err(error),
         }
         // Without a Dispatch its review showed it can never start.
-        if !kept.is_some_and(|kept| match signer {
-            Some(signer) => at_shown_origin(signer, &kept),
+        if !kept.as_ref().is_some_and(|kept| match signer {
+            Some(signer) => at_shown_origin(signer, kept),
             None => kept.origin_shown.is_some(),
         }) {
-            drop_pending(store, identity, &hash)?;
+            // One that the user confirmed since goes on by itself.
+            retire_pending(store, identity, &hash, kept.as_ref(), pieces)?;
         } else if first.is_none() {
             first = Some(request);
         }
@@ -7257,6 +7258,36 @@ mod tests {
             assert_eq!(left.is_none(), revoked);
         }
         signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_first_enrollment_leaves_what_the_user_confirmed_meanwhile() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-newer-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let identity = Keypair::random().public_key().z32();
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        // Nothing starts for one whose review showed no Dispatch.
+        let mut kept = Pending::confirmed(&link);
+        save_pending(&store, &identity, &hash, &kept).unwrap();
+        kept.origin_shown = Some(DISPATCH_ORIGIN.into());
+        std::thread::scope(|scope| {
+            let lock = kept_lock();
+            let first = scope.spawn(|| {
+                first_to_enroll(&store, &identity, None, &mut Vec::new())
+                    .map(|first| first.is_some())
+            });
+            // It read the first confirmation, and waits to drop it.
+            std::thread::sleep(Duration::from_millis(500));
+            put_pending(&store, &identity, &hash, &kept).unwrap();
+            drop(lock);
+            first.join().unwrap().unwrap();
+        });
+        let left = kept_approval(&store, &identity, &hash).unwrap();
+        assert!(same_approval(left.as_ref(), Some(&kept)));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
