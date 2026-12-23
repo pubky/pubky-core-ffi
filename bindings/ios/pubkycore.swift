@@ -3722,8 +3722,9 @@ public func deriveGrantEncryptionKey(sessionSecret: String, path: String)throws 
  * `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
  * [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
  *
- * While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
- * is `true` for every app: [`dispatch_revoke_app`] finds out.
+ * While a restore or take-over is unfinished, or [`dispatch_enrolled_apps`] lists an app by its App
+ * ID, that app can be anyone's, and the answer is `true` for every app: [`dispatch_revoke_app`]
+ * finds out.
  */
 public func dispatchAppEnrolled(clientId: String, publicKey: String, storeDir: String, storeKey: String)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
@@ -3767,7 +3768,7 @@ public func dispatchApproveRequest(authUrl: String, secretKey: String, storeDir:
  * A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
  * as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
  * as `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client
- * ID.
+ * ID, also once the client ID is known.
  */
 public func dispatchEnrolledApps(publicKey: String, storeDir: String, storeKey: String)throws  -> [String]  {
     return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
@@ -4431,13 +4432,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 21008) {
+    if (uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 62004) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 12576) {
+    if (uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 17309) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 10145) {

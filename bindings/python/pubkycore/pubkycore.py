@@ -501,11 +501,11 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 21008:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 62004:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 12576:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 17309:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 10145:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -4446,8 +4446,9 @@ def dispatch_app_enrolled(client_id: "str",public_key: "str",store_dir: "str",st
     `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
     [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
 
-    While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
-    is `true` for every app: [`dispatch_revoke_app`] finds out.
+    While a restore or take-over is unfinished, or [`dispatch_enrolled_apps`] lists an app by its App
+    ID, that app can be anyone's, and the answer is `true` for every app: [`dispatch_revoke_app`]
+    finds out.
     """
 
     _UniffiConverterString.check_lower(client_id)
@@ -4508,7 +4509,7 @@ def dispatch_enrolled_apps(public_key: "str",store_dir: "str",store_key: "str") 
     A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
     as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
     as `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client
-    ID.
+    ID, also once the client ID is known.
     """
 
     _UniffiConverterString.check_lower(public_key)
