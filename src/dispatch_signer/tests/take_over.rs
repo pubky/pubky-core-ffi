@@ -370,3 +370,62 @@ async fn a_take_over_that_lost_the_dispatch_is_finished_or_undone_at_the_next_st
 async fn a_take_over_that_could_not_publish_is_finished_at_the_next_start() {
     restore::not_published(true).await;
 }
+
+#[tokio::test]
+async fn a_queued_revocation_waits_until_a_take_over_is_finished() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    // An install that signed before is told that another one does now.
+    for (signed_before, code) in [
+        (false, "dispatch-pending/retry: "),
+        (true, "dispatch-refused/other-signer: "),
+    ] {
+        let label = format!("signed before: {signed_before}");
+        let mut enrolled = Enrolled::new(true).await;
+        let (store, identity) = (enrolled.store("ring"), enrolled.identity());
+        if signed_before {
+            enrolled.restored(&store, &label).await;
+            enrolled = take_back(enrolled).await;
+        }
+        let app_id = enrolled.connect("late.example").await;
+        // The take-over stops at its second read of the backup, before the signer has it.
+        let reads = AtomicUsize::new(0);
+        let unread = move |path: &str| {
+            let later = path == SIGNER_BACKUP_PATH && reads.fetch_add(1, SeqCst) > 0;
+            later.then(|| Err(restore::offline()))
+        };
+        let (signer, signs) = enrolled.restore(&store, unread, |_| None).await;
+        signs.unwrap_err();
+        close_any(signer).await;
+
+        let revoke = async |grants: Vec<GrantInfo>| {
+            let env = enrolled.scripted.env(&store);
+            let (keypair, pieces) = (&enrolled.keypair, &mut Vec::new());
+            let grants = || std::future::ready(Ok(grants.clone()));
+            let client = "late.example";
+            let revoked = revoke_app(env, &store, keypair, client, grants, pieces).await;
+            let error = revoked.expect_err(&label).to_string();
+            assert!(error.contains(code), "{label}: {error}");
+            assert!(revoking(&store, &identity, client).unwrap(), "{label}");
+        };
+        revoke(enrolled.grants.clone()).await;
+        // The host goes on with the grants. The next take-over finds no backup, and only asks.
+        let (signer, signs) = enrolled.key_alone(&store, None).await;
+        assert!(matches!(signs, Ok(Signs::Losing { .. })), "{label}");
+        close_any(signer).await;
+        revoke(Vec::new()).await;
+
+        // With the backup it goes on, and the next start revokes the app.
+        enrolled.grants.clear();
+        enrolled.restored(&store, &label).await;
+        let mut signer = enrolled.open(&store).await.unwrap();
+        enrolled.resumed(&store, &mut signer).await.unwrap();
+        signer.close().await.unwrap();
+        enrolled.assert_removed(&app_id, &label);
+        assert!(
+            !revoking(&store, &identity, "late.example").unwrap(),
+            "{label}"
+        );
+        enrolled.end().await;
+    }
+}

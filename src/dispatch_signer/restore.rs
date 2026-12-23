@@ -269,6 +269,7 @@ pub(super) async fn restore(
             }
         },
     };
+    let interrupted = unfinished(store, identity)?;
     let own = here.as_ref().map(Signer::install_id);
     let may_replace = |survey: &KeyRecoverySurvey| {
         let named = match replaces {
@@ -292,8 +293,12 @@ pub(super) async fn restore(
         let (accepted, lost) = if key_alone {
             let lost = lost_in(&survey);
             if let Some(losing) = unconfirmed(&survey, &lost, grants, confirmed) {
-                // Nothing began, and the user may leave it at that.
-                put_apps(RESTORING_NS, store, identity, None)?;
+                // Nothing began, and the user may leave it at that. Only a revocation that waits
+                // since an earlier call goes on waiting until one is finished.
+                let _kept = kept_lock();
+                if !interrupted || revoking_apps(store, identity)?.is_empty() {
+                    put_apps(RESTORING_NS, store, identity, None)?;
+                }
                 return Ok(losing);
             }
             let accepted = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);

@@ -641,15 +641,16 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
     let identity = &keypair.public_key().z32();
     // Before the host takes the client's grants away: only they name its apps that an unfinished
     // restore took over. The error has no code, as nothing is kept.
-    if unfinished(store, identity)? {
-        let grants = grants().await.map_err(|error| PubkyCoreError::State {
-            details: format!("the client's apps aren't known: {error}"),
-        })?;
-        for app_id in apps_of(&grants, client_id) {
-            remember_app(store, identity, client_id, app_id)?;
+    let brought = match unfinished(store, identity)? {
+        true => {
+            let grants = grants().await.map_err(|error| PubkyCoreError::State {
+                details: format!("the client's apps aren't known: {error}"),
+            })?;
+            apps_of(&grants, client_id)
         }
-    }
-    let Some(revoked) = keep_revocation(store, identity, client_id)? else {
+        false => Vec::new(),
+    };
+    let Some(revoked) = keep_revocation(store, identity, client_id, &brought)? else {
         return Ok(false);
     };
     let Some(mut signer) = open_signer(env, keypair).await? else {
@@ -671,14 +672,21 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
 
 /// Keep the user's decision to revoke the app `client_id` before anything else: an approval in
 /// flight checks it before it is kept, at each step of signing and posting, and before granting,
-/// and if the call can't finish, `dispatch_resume` does. Returns the App IDs it is about, or
-/// `None` when there is nothing to revoke.
+/// and if the call can't finish, `dispatch_resume` does. `brought` are its apps that an unfinished
+/// restore took over. Returns the App IDs it is about, or `None` when there is nothing to revoke.
 fn keep_revocation(
     store: &Arc<SqliteStore>,
     identity: &str,
     client_id: &str,
+    brought: &[[u8; 16]],
 ) -> Result<Option<Vec<[u8; 16]>>, PubkyCoreError> {
     let _kept = kept_lock();
+    // With the revocation: a restore that ends after only asking looks for one.
+    if unfinished(store, identity)? {
+        for app_id in brought {
+            record_app(store, identity, client_id, *app_id, true)?;
+        }
+    }
     let mut apps = enrolled_apps(store, identity, client_id)?;
     let confirmed = kept_for_app(store, identity, client_id, &[])?;
     if apps.is_empty() && confirmed.is_empty() && !revoking(store, identity, client_id)? {
