@@ -483,12 +483,18 @@ pub(super) fn note_restored(
             remember_app(store, identity, client_id, *app_id)?;
         }
     }
-    for app in apps
+    // Another install may have revoked an app, and later dropped what named it as removed.
+    let left = apps
         .iter()
-        .filter(|app| app.standing == AppStanding::Removed)
-    {
-        for client_id in clients_of(store, identity, &app.app_id)? {
-            forget_app(store, identity, &client_id, app.app_id)?;
+        .filter(|app| app.standing != AppStanding::Removed);
+    let left: Vec<[u8; 16]> = left.map(|app| app.app_id).collect();
+    for (client_id, app_ids) in scan_all(store, &apps_ns(identity))? {
+        let client_id = String::from_utf8_lossy(&client_id);
+        for app_id in app_ids.as_chunks::<16>().0 {
+            // An approval notes its app before it is signed.
+            if !left.contains(app_id) && !unsigned(store, identity, &client_id, app_id)? {
+                forget_app(store, identity, &client_id, *app_id)?;
+            }
         }
     }
     let mut lost = apps_in(LOST_NS, store, identity)?.unwrap_or_default();

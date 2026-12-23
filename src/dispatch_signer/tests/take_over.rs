@@ -319,23 +319,30 @@ async fn an_app_that_the_install_before_revoked_is_not_enrolled_after_a_take_ove
     let mut enrolled = Enrolled::new(true).await;
     let (store, identity) = (enrolled.store("after"), enrolled.identity());
     let gone = enrolled.connect("gone.example").await;
+    let purged = enrolled.connect("purged.example").await;
     enrolled.restored(&store, "first").await;
-    let known = enrolled_apps(&store, &identity, "gone.example").unwrap();
-    assert_eq!(known, [gone]);
-    // The other one takes it back and revokes both apps. One connects again.
+    for (client, app_id) in [("gone.example", gone), ("purged.example", purged)] {
+        let known = enrolled_apps(&store, &identity, client).unwrap();
+        assert_eq!(known, [app_id]);
+    }
+    // The other one takes it back and revokes all three apps. One connects again, and one isn't
+    // even listed as removed any more.
     enrolled = take_back(enrolled).await;
-    for app_id in [enrolled.app_id, gone] {
+    for app_id in [enrolled.app_id, gone, purged] {
         let confirmed = UserConfirmed::shown_and_confirmed();
         let revoked = enrolled.first.revoke(app_id, None, confirmed).await;
         revoked.unwrap();
     }
+    enrolled.first.purge_removed(purged).await.unwrap();
     let again = enrolled.connect("to.bitkit").await;
 
     assert!(enrolled.restored(&store, "again").await.is_empty());
     let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
     assert_eq!(known, [again]);
-    let known = enrolled_apps(&store, &identity, "gone.example").unwrap();
-    assert!(known.is_empty());
+    for client in ["gone.example", "purged.example"] {
+        let known = enrolled_apps(&store, &identity, client).unwrap();
+        assert!(known.is_empty(), "{client}");
+    }
     enrolled.end().await;
 }
 
