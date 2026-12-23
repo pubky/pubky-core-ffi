@@ -591,7 +591,9 @@ pub fn dispatch_enrolled_apps(
             .map_err(|_| validation("an enrolled app's client ID isn't text"))?;
         let mut connected = false;
         for app_id in app_ids.as_chunks::<16>().0 {
-            connected |= was_signed(&store, &identity, &client_id, app_id)?;
+            // An app that is being revoked under another of its client IDs is on its way out, too.
+            connected |= was_signed(&store, &identity, &client_id, app_id)?
+                && !revoked(&store, &identity, app_id)?;
         }
         if connected && !revoking(&store, &identity, &client_id)? {
             enrolled.push(client_id);
@@ -5836,6 +5838,45 @@ mod tests {
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn an_app_being_revoked_is_listed_under_none_of_its_client_ids() {
+        use pubky_dispatch_core::keys::AppKeys;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-leaving-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+        let store = open_store(&path, &key).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let (relay, _) = loopback_relay().await;
+        let [shop, other] = [(); 2].map(|()| AppKeys::generate().unwrap());
+        // One app renewed under two more client IDs, and one of these has another app, too.
+        let clients = ["shop.example", "shop.renamed", "shop.both"];
+        let approvals = clients.map(|client| (&shop, client));
+        for (keys, client) in approvals.into_iter().chain([(&other, "shop.both")]) {
+            let (link, _) = app_link(keys, client, &["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            confirm_and_approve(&mut signer, &keypair, &store, &link)
+                .await
+                .unwrap();
+            join(&dispatch, keys, &signer);
+        }
+        signer.close().await.unwrap();
+        let enrolled = || {
+            let mut apps =
+                dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
+            apps.sort();
+            apps
+        };
+        assert_eq!(enrolled(), ["shop.both", "shop.example", "shop.renamed"]);
+        // The user disconnects it, and the Dispatch can't be reached.
+        let kept = keep_revocation(&store, &identity, "shop.example", None).unwrap();
+        assert!(matches!(kept, Revocation::Kept(_)));
+        assert_eq!(enrolled(), ["shop.both"]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
