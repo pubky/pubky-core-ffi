@@ -382,6 +382,12 @@ fn store_busy<T>(result: &Result<T, PubkyCoreError>) -> bool {
     })
 }
 
+/// The deepest calls run on the library's runtime, as they do for a host. In a debug build they
+/// don't fit the stack of a test's thread.
+pub(super) async fn on_runtime(test: impl std::future::Future<Output = ()> + Send + 'static) {
+    crate::TOKIO_RUNTIME.spawn(test).await.unwrap();
+}
+
 pub(super) async fn close_any(signer: Option<Signer>) {
     if let Some(signer) = signer {
         signer.close().await.unwrap();
@@ -390,7 +396,7 @@ pub(super) async fn close_any(signer: Option<Signer>) {
 
 #[tokio::test]
 async fn without_a_usable_backup_the_key_alone_restores_only_once_the_user_accepted_the_loss() {
-    without_a_usable_backup(false).await;
+    on_runtime(without_a_usable_backup(false)).await;
 }
 
 pub(super) async fn without_a_usable_backup(take_over: bool) {
@@ -479,7 +485,7 @@ async fn an_app_revoked_before_a_restore_is_not_to_connect_again() {
 
 #[tokio::test]
 async fn an_accepted_loss_that_was_interrupted_is_finished_or_asked_again() {
-    accepted_loss_interrupted(false, false).await;
+    on_runtime(accepted_loss_interrupted(false, false)).await;
 }
 
 /// `signed_before` as for [`dispatch_lost`]: an app that connected since would be lost.

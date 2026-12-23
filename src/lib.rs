@@ -83,8 +83,17 @@ pub fn switch_network(use_testnet: bool) -> Vec<String> {
     }
 }
 
-static TOKIO_RUNTIME: Lazy<Arc<Runtime>> =
-    Lazy::new(|| Arc::new(Runtime::new().expect("Failed to create Tokio runtime")));
+/// The stack of every runtime thread. The deepest signer call needs about 0.3 MiB in a release
+/// build and 1.9 MiB in a debug one, where Tokio's default of 2 MiB leaves no room.
+const THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+static TOKIO_RUNTIME: Lazy<Arc<Runtime>> = Lazy::new(|| {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(THREAD_STACK_BYTES)
+        .enable_all()
+        .build();
+    Arc::new(runtime.expect("Failed to create Tokio runtime"))
+});
 
 #[derive(Default)]
 struct GrantAuthFlowSlot {
