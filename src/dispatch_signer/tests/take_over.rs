@@ -114,17 +114,17 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
 
 #[tokio::test]
 async fn without_a_usable_backup_the_key_alone_takes_over_only_once_the_user_accepted_the_loss() {
-    restore::without_a_usable_backup(true).await;
+    restore::on_runtime(restore::without_a_usable_backup(true)).await;
 }
 
 #[tokio::test]
 async fn an_accepted_loss_that_was_interrupted_is_finished_or_asked_again() {
-    restore::accepted_loss_interrupted(true, false).await;
+    restore::on_runtime(restore::accepted_loss_interrupted(true, false)).await;
 }
 
 #[tokio::test]
 async fn an_accepted_loss_is_named_after_a_take_over_by_an_install_that_signed_before() {
-    restore::accepted_loss_interrupted(true, true).await;
+    restore::on_runtime(restore::accepted_loss_interrupted(true, true)).await;
 }
 
 #[tokio::test]

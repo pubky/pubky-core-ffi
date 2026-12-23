@@ -230,10 +230,11 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   compare the bytes.
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
-  `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
-  `first-enrollment-expired`, `first-enrollment-changed`,
+  `signature`, `link`, `origin`, `request`, `first-enrollment-changed`,
   `first-account-present`, `other-signer`, `label-taken` or `restore`. Show the user
   why; no approval is kept.
+- `link` also means that the app and this signer are on versions that write the request
+  differently. Both sides have to move to Paykit v0.2.0-rc6 or newer together.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -245,11 +246,11 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   requesting app before starting a new sign-in. `dispatch_resume` skips this
   approval without counting it as delivered, and keeps it past its hour: only
   revoking the app removes it.
-- After `first-enrollment-held`, approving again tries the first enrollment once
-  more. `first-enrollment-expired` doesn't clear up on this device yet: tell the
-  user instead of offering the approval again. After `first-enrollment-changed`,
-  `first-account-present` and `other-signer`, this device can only approve once the
-  user has it take over, or once `dispatch_restore` brought its own signer back.
+- A first enrollment that the Dispatch didn't take answers `dispatch-pending/retry`.
+  `dispatch_resume` goes on with it while the approval holds, and after that the next
+  approval does. After `first-enrollment-changed`, `first-account-present` and
+  `other-signer`, this device can only approve once the user has it take over, or once
+  `dispatch_restore` brought its own signer back.
 - `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
   by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
   `identity.json` names that ID, and returns `other` for a pubky that another app or
