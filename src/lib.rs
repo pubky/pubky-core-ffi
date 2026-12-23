@@ -3,6 +3,7 @@
 mod auth;
 mod auth_flow;
 mod binding_error;
+mod client;
 mod dispatch_client;
 mod dispatch_companion;
 mod dispatch_signer;
@@ -20,6 +21,17 @@ mod utils;
 pub use auth::*;
 pub use auth_flow::*;
 pub use binding_error::*;
+use client::NETWORK_CLIENT;
+pub use client::{get_pubky_client, get_pubky_http_client, NetworkClient};
+// The native regression suite (tests/native/mobile) is mounted in this module
+// and reaches these through `super::*`.
+#[cfg(test)]
+#[allow(unused_imports)]
+use {
+    client::TEST_HTTP,
+    pubky::{Pubky, PubkyHttpClient},
+    std::time::Duration,
+};
 pub use dispatch_client::*;
 pub use events::*;
 pub use grant_features::*;
@@ -43,164 +55,34 @@ use pubky::pkarr::Timestamp;
 use pubky::pkarr::{dns, SignedPacket};
 use pubky::recovery_file;
 use pubky::{
-    AuthFlowKind, Capabilities, ClientId, GrantId, GrantManager, Pubky, PubkyGrantAuthFlow,
-    PubkyHttpClient, PubkySession, PublicKey,
+    AuthFlowKind, Capabilities, ClientId, GrantId, GrantManager, PubkyGrantAuthFlow, PubkySession,
+    PublicKey,
 };
 use serde_json::json;
 use std::str;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio;
 use tokio::runtime::Runtime;
-
-pub struct NetworkClient {
-    state: Mutex<Option<NetworkState>>,
-}
-
-struct NetworkState {
-    client: Arc<Pubky>,
-    http: PubkyHttpClient,
-}
-
-impl NetworkState {
-    fn new(http: PubkyHttpClient) -> Self {
-        Self {
-            client: Arc::new(Pubky::with_client(http.clone())),
-            http,
-        }
-    }
-}
-
-impl NetworkClient {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(None),
-        }
-    }
-
-    fn install(&self, http: PubkyHttpClient) {
-        let state = NetworkState::new(http);
-        *self.state.lock().unwrap() = Some(state);
-    }
-
-    // An explicit configuration must not start the default network first.
-    fn with_state<T>(&self, read: impl FnOnce(&NetworkState) -> T) -> T {
-        let mut guard = self.state.lock().unwrap();
-        let state = guard.get_or_insert_with(|| {
-            #[cfg(test)]
-            if let Some(http) = TEST_HTTP.get() {
-                return NetworkState::new(http.clone());
-            }
-            NetworkState::new(PubkyHttpClient::new().unwrap())
-        });
-        read(state)
-    }
-
-    pub fn switch_network(&self, use_testnet: bool) {
-        let http = if use_testnet {
-            PubkyHttpClient::testnet().unwrap()
-        } else {
-            PubkyHttpClient::new().unwrap()
-        };
-
-        self.install(http);
-    }
-
-    pub fn configure(&self, config: PubkyClientConfig) -> Result<(), PubkyCoreError> {
-        let mut builder = PubkyHttpClient::builder();
-
-        if let Some(host) = config.testnet_host.as_deref() {
-            builder.testnet_with_host(host);
-        } else if config.use_testnet {
-            builder.testnet();
-        }
-
-        if let Some(timeout) = config.request_timeout_ms {
-            builder.request_timeout(Duration::from_millis(timeout));
-        }
-        if let Some(timeout) = config.read_timeout_ms {
-            builder.read_timeout(Duration::from_millis(timeout));
-        }
-        if let Some(max) = config.pool_max_idle_per_host {
-            let max = usize::try_from(max).map_err(|_| PubkyCoreError::Validation {
-                details: "pool_max_idle_per_host exceeds the platform limit".to_string(),
-            })?;
-            builder.pool_max_idle_per_host(max);
-        }
-        if let Some(limit) = config.max_error_body_bytes {
-            let limit = usize::try_from(limit).map_err(|_| PubkyCoreError::Validation {
-                details: "max_error_body_bytes exceeds the platform limit".to_string(),
-            })?;
-            builder.max_error_body_bytes(limit);
-        }
-        if let Some(extra) = config.user_agent_extra {
-            builder.user_agent_extra(extra);
-        }
-
-        self.install(builder.build()?);
-        Ok(())
-    }
-
-    pub fn get_client(&self) -> Arc<Pubky> {
-        self.with_state(|state| Arc::clone(&state.client))
-    }
-
-    pub fn get_http_client(&self) -> PubkyHttpClient {
-        self.with_state(|state| state.http.clone())
-    }
-}
-
-#[cfg(test)]
-mod network_client_tests {
-    use super::*;
-
-    #[test]
-    fn explicit_configuration_skips_default_and_reuses_client_until_reconfigured() {
-        let network = NetworkClient::new();
-        assert!(network.state.lock().unwrap().is_none());
-        let config = PubkyClientConfig {
-            use_testnet: true,
-            testnet_host: Some("127.0.0.1".into()),
-            ..Default::default()
-        };
-        network.configure(config.clone()).unwrap();
-        let first = network.get_client();
-        let _http = network.get_http_client();
-        assert!(Arc::ptr_eq(&first, &network.get_client()));
-        network.configure(config).unwrap();
-        assert!(!Arc::ptr_eq(&first, &network.get_client()));
-    }
-}
-
-// Inject an ephemeral client before the first binding call in isolated tests.
-#[cfg(test)]
-static TEST_HTTP: std::sync::OnceLock<PubkyHttpClient> = std::sync::OnceLock::new();
-
-static NETWORK_CLIENT: Lazy<NetworkClient> = Lazy::new(NetworkClient::new);
-
-pub fn get_pubky_client() -> Arc<Pubky> {
-    NETWORK_CLIENT.get_client()
-}
-
-pub fn get_pubky_http_client() -> PubkyHttpClient {
-    NETWORK_CLIENT.get_http_client()
-}
 
 #[uniffi::export]
 pub fn configure_client(config: PubkyClientConfig) -> Result<(), PubkyCoreError> {
     NETWORK_CLIENT.configure(config)
 }
 
+// Keeps the other settings from `configure_client`. On failure the current
+// client stays in use.
 #[uniffi::export]
 pub fn switch_network(use_testnet: bool) -> Vec<String> {
-    NETWORK_CLIENT.switch_network(use_testnet);
-    create_response_vector(
-        false,
-        format!(
-            "Switched to {} network",
-            if use_testnet { "testnet" } else { "default" }
+    match NETWORK_CLIENT.switch_network(use_testnet) {
+        Ok(()) => create_response_vector(
+            false,
+            format!(
+                "Switched to {} network",
+                if use_testnet { "testnet" } else { "default" }
+            ),
         ),
-    )
+        Err(error) => create_response_vector(true, format!("Failed to switch network: {error}")),
+    }
 }
 
 static TOKIO_RUNTIME: Lazy<Arc<Runtime>> =
