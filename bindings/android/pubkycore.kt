@@ -1521,7 +1521,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 21008.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269.toShort()) {
@@ -1542,7 +1542,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 33718.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 20355.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_take_over_signing() != 5412.toShort()) {
@@ -4607,6 +4607,9 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * Whether an approval on this device enrolled the app `client_id` for the identity
          * `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
          * [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
+         *
+         * While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
+         * is `true` for every app: [`dispatch_revoke_app`] finds out.
          */
     @Throws(PubkyCoreException::class) fun `dispatchAppEnrolled`(`clientId`: kotlin.String, `publicKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
@@ -4756,6 +4759,9 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
          * refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
          * then the app stays enrolled, and the user revokes it where the identity is managed.
+         *
+         * Revoke the app's Homeserver grants only after a result or a `dispatch-pending` error. After any
+         * other error nothing may be kept, and an unfinished restore needs the grants to know the app.
          */
     @Throws(PubkyCoreException::class) fun `dispatchRevokeApp`(`clientId`: kotlin.String, `secretKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
