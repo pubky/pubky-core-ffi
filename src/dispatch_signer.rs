@@ -1000,19 +1000,19 @@ async fn approve_open(
             let review = match signer.review(&request.signed, &request.auth) {
                 Ok(review) => review,
                 Err(error) => {
-                    drop_unsigned(signer, store, identity, request)?;
+                    drop_unsigned(signer, store, identity, request, &earlier)?;
                     return Err(review_error(error));
                 }
             };
             if review.renews && !renewal_shown(signer, &kept, review.app_id)? {
-                drop_unsigned(signer, store, identity, request)?;
+                drop_unsigned(signer, store, identity, request, &earlier)?;
                 return Err(refused(
                     REFUSED_REQUEST,
                     "approving would renew a certificate the review didn't show",
                 ));
             }
             if !at_shown_origin(signer, &kept) {
-                drop_unsigned(signer, store, identity, request)?;
+                drop_unsigned(signer, store, identity, request, &earlier)?;
                 return Err(refused(
                     REFUSED_ORIGIN,
                     "the identity is enrolled at another Dispatch than the review showed",
@@ -1022,7 +1022,12 @@ async fn approve_open(
             // recorded for the app.
             stop_if_revoking(store, identity, request, pieces).map_err(pending_error)?;
             kept.consent = Some(review.consent());
-            save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
+            {
+                let _kept = kept_lock();
+                stop_revoked(store, identity, request).map_err(pending_error)?;
+                put_pending_as_read(store, identity, &request.hash, &earlier, &kept)
+                    .map_err(pending_error)?;
+            }
             approve(signer, store, identity, request, &kept, review, pieces).await?
         }
     };
@@ -1330,7 +1335,7 @@ async fn approve(
 ) -> Result<ApprovedRequest, PubkyCoreError> {
     match label_holder(signer, store, identity, request.app_request.body())? {
         Some(LabelHolder::Connected(client_id)) => {
-            drop_unsigned(signer, store, identity, request)?;
+            drop_unsigned(signer, store, identity, request, kept)?;
             return Err(refused(REFUSED_LABEL_TAKEN, &client_id));
         }
         Some(LabelHolder::Leaving(_)) => {
@@ -1364,7 +1369,7 @@ async fn approve(
     {
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
-            drop_unsigned(signer, store, identity, request)?;
+            drop_unsigned(signer, store, identity, request, kept)?;
             Err(review_error(error))
         }
         Err(error) => Err(signer_error(error)),
@@ -3068,14 +3073,15 @@ fn note_signed(
     Ok(())
 }
 
-/// Drop a kept approval that won't be signed.
+/// Drop a kept approval that won't be signed, as the caller read it as `kept`.
 fn drop_unsigned(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &EnrollmentRequest,
+    kept: &Pending,
 ) -> Result<(), PubkyCoreError> {
-    drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+    drop_pending_as_read(store, identity, &request.hash, Some(kept)).map_err(pending_error)?;
     forget_unsigned(signer, store, identity, request)
 }
 
@@ -7253,6 +7259,68 @@ mod tests {
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_approval_leaves_what_the_user_confirmed_meanwhile() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        // Whether the approval would be signed, or refused for the Dispatch its review showed.
+        for refused in [false, true] {
+            let dir = std::env::temp_dir().join(format!("dispatch-again-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let scripted = Scripted::new(&keypair);
+            let waiting = Arc::new(Waiting {
+                dispatch: scripted.dispatch.transport(),
+                until: std::sync::Mutex::new(None),
+            });
+            let mut signer = scripted
+                .create_over(&store, &keypair, waiting.clone())
+                .await;
+            let (relay, _) = loopback_relay().await;
+            let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            let request = EnrollmentRequest::parse(&link).unwrap();
+            let mut kept = Pending::confirmed(&link);
+            kept.origin_shown = Some(match refused {
+                true => "https://elsewhere.example".into(),
+                false => DISPATCH_ORIGIN.into(),
+            });
+            save_pending(&store, &identity, &hash, &kept).unwrap();
+            // The user confirms it again while the signer enrolls the identity.
+            kept.saved_at += 1;
+            kept.origin_shown = Some(DISPATCH_ORIGIN.into());
+            let (saved, me, newer) = (store.clone(), identity.clone(), kept.clone());
+            waiting.before_next_answer(async move {
+                let save = move || save_pending(&saved, &me, &hash, &newer).unwrap();
+                tokio::task::spawn_blocking(save).await.unwrap();
+            });
+            let (shown, pieces) = (DISPATCH_ORIGIN, &mut Vec::new());
+            let approved = approve_open(
+                &mut signer,
+                &keypair,
+                &store,
+                &identity,
+                &request,
+                shown,
+                pieces,
+            );
+            let _ = approved.await;
+            let left = kept_approval(&store, &identity, &hash).unwrap();
+            assert!(
+                same_approval(left.as_ref(), Some(&kept)),
+                "refused: {refused}"
+            );
+            // The newer one is signed and delivered as confirmed.
+            let resumed =
+                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+            assert_eq!(resumed.unwrap(), 1);
+            signer.close().await.unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
