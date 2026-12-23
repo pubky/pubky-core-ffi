@@ -234,6 +234,10 @@ pub(super) async fn restore(
     };
     let mut resumed = Ok(());
     if let Some(signer) = here {
+        // Restoring enrolls nobody: that takes an approval.
+        if matches!(replaces, Replaces::Remembered(_)) && enrolls_first(signer) {
+            return Ok(Signs::None);
+        }
         let restoring = restoring(store, identity, signer)?;
         resumed = go_on(signer, restoring).await;
     }

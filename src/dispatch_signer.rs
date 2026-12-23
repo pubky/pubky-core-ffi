@@ -393,7 +393,8 @@ pub fn dispatch_approve_request(
 ///
 /// An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
 /// identity with a [`dispatch_install_id`], success also says that this install signs for it: while
-/// another one does, the answer is [`REFUSED_OTHER_SIGNER`].
+/// another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
+/// the identity ended before that, success only says that nothing is left to do until the next one.
 #[uniffi::export]
 pub fn dispatch_resume(
     secret_key: String,
@@ -459,7 +460,7 @@ pub fn dispatch_resume(
 /// Returns JSON:
 /// - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
 ///   `other` when another install signs for the identity and nothing was done; or `none` when the
-///   identity has no Dispatch account;
+///   identity has no Dispatch account, or one that only the next approval sets up;
 /// - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
 ///   until the user connects them again;
 /// - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
@@ -735,6 +736,11 @@ async fn revoke_open(
     }
     if !revoking(store, identity, client_id)? {
         return Ok(true);
+    }
+    // What is left are apps of an account that another install set up: a take-over reaches them,
+    // and not this install's own first enrollment, which takes an approval.
+    if enrolls_first(signer) {
+        return Err(pending_error(validation("a restore is unfinished")));
     }
     // Finish what an earlier call left, or revoke refuses with a flow in progress. The cutoff
     // at the Dispatch is tried even when that fails (a Homeserver that doesn't take the newest

@@ -61,9 +61,10 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
     signer.close().await.unwrap();
     let enrolled = Enrolled::on(scripted, keypair, true).await;
 
-    // Restoring without the tap of the user changes nothing, the first time and later.
+    // Restoring without the tap of the user changes nothing: before the next approval, which finds
+    // the other one's account, and after.
     let env = enrolled.scripted.env(&ring);
-    for _ in 0..2 {
+    for approved in [false, true, true] {
         let (mut here, replaces) = (None, Replaces::Remembered(None));
         let signs = restore(
             &mut here,
@@ -75,10 +76,16 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
             None,
         )
         .await;
-        let error = signs.unwrap_err().to_string();
-        let changed = "dispatch-refused/first-enrollment-changed: ";
-        assert!(error.contains(changed), "{error}");
-        here.unwrap().close().await.unwrap();
+        let mut signer = here.unwrap();
+        if approved {
+            let error = signs.unwrap_err().to_string();
+            let changed = "dispatch-refused/first-enrollment-changed: ";
+            assert!(error.contains(changed), "{error}");
+        } else {
+            assert_eq!(signs.unwrap(), Signs::None);
+            signer.resume().await.unwrap_err();
+        }
+        signer.close().await.unwrap();
         assert_eq!(enrolled.named().await, enrolled.first.install_id());
     }
 

@@ -359,6 +359,44 @@ async fn an_identity_without_a_dispatch_account_has_nothing_to_restore() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn a_restore_leaves_a_first_enrollment_to_an_approval() {
+    let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    // The approval that made the signer ended before the identity was enrolled.
+    let signer = scripted.create(&store, &keypair).await;
+    signer.close().await.unwrap();
+    let (mut here, replaces) = (None, Replaces::Remembered(None));
+    let env = scripted.env(&store);
+    let signs = restore(&mut here, &env, &store, &keypair, &replaces, &[], None).await;
+    assert_eq!(signs.unwrap(), Signs::None);
+    assert!(scripted.dispatch.identity_doc().is_none());
+    here.unwrap().close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_revocation_leaves_a_first_enrollment_to_an_approval() {
+    let dir = std::env::temp_dir().join(format!("dispatch-revoke-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let keypair = Keypair::random();
+    let (scripted, identity) = (Scripted::new(&keypair), keypair.public_key().z32());
+    // The app came with a take-over that didn't get far, and an approval made the signer since.
+    remember_app(&store, &identity, "app.example", [7; 16]).unwrap();
+    put_revoking(&store, &identity, "app.example", true).unwrap();
+    let mut signer = scripted.create(&store, &keypair).await;
+    let pieces = &mut Vec::new();
+    let revoked = revoke_open(&mut signer, &store, &identity, "app.example", pieces).await;
+    let error = revoked.unwrap_err().to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    assert!(revoking(&store, &identity, "app.example").unwrap());
+    assert!(scripted.dispatch.identity_doc().is_none());
+    signer.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn no_backup(path: &str) -> Option<Read> {
     (path == SIGNER_BACKUP_PATH).then_some(Ok(None))
 }
