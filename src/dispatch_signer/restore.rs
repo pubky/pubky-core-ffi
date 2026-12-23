@@ -7,7 +7,7 @@ use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::enc::zbase32_decode;
 use pubky_dispatch_core::records::{app_record_path, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
-    AppFate, BackupFound, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey,
+    AppFate, AppSummary, BackupFound, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey,
     RestoreConfirmed,
 };
 
@@ -577,14 +577,23 @@ pub(super) fn note_restored(
     let listed = apps
         .iter()
         .filter(|app| app.standing == AppStanding::Listed);
-    let listed: Vec<[u8; 16]> = listed.map(|app| app.app_id).collect();
-    for app_id in &listed {
-        if let Some(client_id) = owner(grants, app_id) {
+    let listed: Vec<&AppSummary> = listed.collect();
+    for app in &listed {
+        let app_id = &app.app_id;
+        // The listed certificate may be a renewal's, under a new client ID. Its grant went out
+        // within the hour of that approval.
+        let renewed = app.cert.as_ref().and_then(|cert| {
+            let approved = cert.issued_at() / 1000;
+            first_granted(grants, app_id, approved..=approved + PENDING_TTL_SECS)
+        });
+        for client_id in owner(grants, app_id).into_iter().chain(renewed) {
             remember_app(store, identity, client_id, *app_id)?;
-        } else if clients_of(store, identity, app_id)?.is_empty() {
+        }
+        if clients_of(store, identity, app_id)?.is_empty() {
             remember_app(store, identity, &unnamed_app(app_id), *app_id)?;
         }
     }
+    let listed: Vec<[u8; 16]> = listed.iter().map(|app| app.app_id).collect();
     // Another install may have revoked an app, and later dropped what named it as removed.
     let left = apps
         .iter()
@@ -648,9 +657,19 @@ pub(super) fn apps_of(grants: &[GrantInfo], client_id: &str) -> Vec<[u8; 16]> {
 /// The client that got the first grant naming the app's record. Clients choose the paths they ask
 /// for, and an App ID is known to no other before its app asks.
 fn owner<'a>(grants: &'a [GrantInfo], app_id: &[u8; 16]) -> Option<&'a str> {
+    first_granted(grants, app_id, 0..=u64::MAX)
+}
+
+/// The client that got the first grant naming the app's record in the time `issued`.
+fn first_granted<'a>(
+    grants: &'a [GrantInfo],
+    app_id: &[u8; 16],
+    issued: std::ops::RangeInclusive<u64>,
+) -> Option<&'a str> {
     let named = format!("{}:", app_record_path(app_id));
     grants
         .iter()
+        .filter(|grant| issued.contains(&grant.issued_at))
         .filter(|grant| {
             let mut capabilities = grant.capabilities.split(',');
             capabilities.any(|capability| capability.starts_with(&named))

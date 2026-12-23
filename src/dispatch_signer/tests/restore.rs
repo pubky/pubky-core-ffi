@@ -1380,3 +1380,49 @@ async fn a_revocation_that_meets_the_start_of_a_restore_is_kept() {
     enrolled.assert_removed(&enrolled.app_id, "after the restore");
     enrolled.end().await;
 }
+
+#[tokio::test]
+async fn an_app_that_renewed_under_a_new_client_id_is_revoked_by_either_after_a_restore() {
+    for client in ["old.example", "new.example"] {
+        let mut enrolled = Enrolled::new(false).await;
+        let (relay, _) = loopback_relay().await;
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let app_id = keys.app_id_bytes();
+        let first = enrolled.store("first");
+        let grant = |client_id: &str, issued_at: u64| GrantInfo {
+            grant_id: pubky::GrantId::generate(),
+            client_id: client_id.into(),
+            capabilities: format!("{}:rw", app_record_path(&app_id)),
+            issued_at,
+            expires_at: 0,
+            kind: Default::default(),
+            parent_id: None,
+        };
+        for client_id in ["old.example", "new.example"] {
+            let (link, _) = app_link(&keys, client_id, &["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            confirm_and_approve(&mut enrolled.first, &enrolled.keypair, &first, &link)
+                .await
+                .unwrap();
+            join(&enrolled.scripted.dispatch, &keys, &enrolled.first);
+            let apps = enrolled.first.apps().unwrap();
+            let app = apps.iter().find(|app| app.app_id == app_id).unwrap();
+            let issued_at = app.cert.as_ref().unwrap().issued_at() / 1000;
+            // Other apps copy the path, before the renewal and after it.
+            enrolled
+                .grants
+                .push(grant("copies.the.path", issued_at + 5));
+            enrolled.grants.push(grant(client_id, issued_at + 1));
+            enrolled.scripted.clock.advance_ms(30 * 24 * 60 * 60 * 1000);
+        }
+        let store = enrolled.store("after");
+        assert!(enrolled.restored(&store, client).await.is_empty());
+        let mut listed = enrolled.lists("after");
+        listed.sort();
+        assert_eq!(listed, ["new.example", "old.example", "to.bitkit"]);
+        assert!(enrolled.revokes(&store, client).await.unwrap());
+        enrolled.assert_removed(&app_id, client);
+        assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+        enrolled.end().await;
+    }
+}
