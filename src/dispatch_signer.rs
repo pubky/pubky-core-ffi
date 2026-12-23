@@ -5381,18 +5381,26 @@ mod tests {
                 .unwrap();
             join(&dispatch, keys, &signer);
         }
-        // Another shop's label is refused, and so is a renewal before the app used the last one.
-        // The client that asked for it isn't enrolled.
-        let unused = link(&shop, "shop.example", &SHOP);
-        confirm_and_approve(&mut signer, &keypair, &store, &unused)
+        // Another shop's label is refused, and so is a renewal for an app that never used its
+        // first approval. The client that asked for it isn't enrolled.
+        let (unused, plain) = (
+            AppKeys::generate().unwrap(),
+            ["paykit_request", SHOP[1], SHOP[2]],
+        );
+        let first = link(&unused, "unused.example", &plain);
+        confirm_and_approve(&mut signer, &keypair, &store, &first)
             .await
             .unwrap();
-        for (scopes, code) in [(&label, TAKEN), (&SHOP, "dispatch-refused/request: ")] {
-            let renewal = link(&shop, "new.example", scopes);
+        for (keys, scopes, code) in [
+            (&shop, &label, TAKEN),
+            (&unused, &plain, "dispatch-refused/request: "),
+        ] {
+            let renewal = link(keys, "new.example", scopes);
             let refused = confirm_and_approve(&mut signer, &keypair, &store, &renewal).await;
             let error = refused.unwrap_err().to_string();
             assert!(error.contains(code), "{error}");
-            assert_eq!(enrolled(), ["other.example", "shop.example"]);
+            let clients = ["other.example", "shop.example", "unused.example"];
+            assert_eq!(enrolled(), clients);
         }
         signer.close().await.unwrap();
         drop(store);
@@ -6211,6 +6219,7 @@ mod tests {
         let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
         let review = signer.review(&request.signed, &request.auth).unwrap();
         kept.consent = Some(review.consent());
+        save_pending(&store, &identity, &hash, &kept).unwrap();
         let approved = signer.approve(review).await.unwrap();
         let upload = kept
             .prepare_claim(&store, &identity, &request, &approved.claim, &approved.caps)
