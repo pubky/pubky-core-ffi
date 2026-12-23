@@ -368,6 +368,13 @@ pub fn dispatch_resume(
                 // expired or no longer reads.
                 let mut first = None;
                 for (hash, kept) in pending(&store, &identity)? {
+                    // Another call created the signer meanwhile, and the app may have its grant.
+                    if kept
+                        .as_ref()
+                        .is_some_and(|kept| kept.grant != GrantDelivery::Unsent)
+                    {
+                        continue;
+                    }
                     let live = kept.as_ref().and_then(|kept| {
                         let request = EnrollmentRequest::parse(&kept.url).ok()?;
                         request.check_signer(&identity).ok()?;
@@ -445,6 +452,7 @@ pub fn dispatch_app_enrolled(
         .map_err(|_| validation("not a Pubky public key"))?
         .z32();
     let store = open_store(&store_dir, &store_key)?;
+    let _kept = kept_lock();
     // An approval kept but not signed yet counts too: revoking must stop it.
     Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty()
         || !kept_for_app(&store, &identity, &client_id)?.is_empty()
@@ -773,7 +781,9 @@ async fn resume_open(
             return Err(failure.unwrap_or_else(|| signer_error(error)));
         }
     }
-    for (hash, kept) in pending(store, identity)? {
+    for (hash, _) in pending(store, identity)? {
+        // The rows before may have taken a while: the user can have confirmed this one again.
+        let kept = kept_approval(store, identity, &hash)?;
         match kept.as_ref().map(|kept| kept.grant) {
             // The app may have its grant: kept past its hour, so that the same request never
             // gets a second one.
@@ -866,7 +876,8 @@ async fn resume_one(
             let review = match signer.review(&request.signed, &request.auth) {
                 Ok(review) => review,
                 Err(_) => {
-                    drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+                    drop_pending_as_read(store, identity, &request.hash, Some(&kept))
+                        .map_err(pending_error)?;
                     forget_unlisted(signer, store, identity, request)?;
                     return Ok(false);
                 }
@@ -888,7 +899,8 @@ async fn resume_one(
                 )));
             }
             let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
-                drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+                drop_pending_as_read(store, identity, &request.hash, Some(&kept))
+                    .map_err(pending_error)?;
                 forget_unlisted(signer, store, identity, request)?;
                 return Ok(false);
             };
@@ -3145,6 +3157,31 @@ mod tests {
     }
 
     #[test]
+    fn resume_without_a_signer_keeps_the_record_of_a_grant_that_may_have_gone_out() {
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-grant-test-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap().to_owned(), "cd".repeat(32));
+        let mut hashes = Vec::new();
+        for grant in [GrantDelivery::Unconfirmed, GrantDelivery::Sent] {
+            let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let mut kept = Pending::confirmed(&link);
+            kept.grant = grant;
+            kept.saved_at -= PENDING_TTL_SECS;
+            save_pending(&open_store(&path, &key).unwrap(), &identity, &hash, &kept).unwrap();
+            hashes.push(hash);
+        }
+        let resumed = dispatch_resume(hex::encode(keypair.secret_key()), path.clone(), key.clone());
+        assert_eq!(resumed.unwrap(), 0);
+        let store = open_store(&path, &key).unwrap();
+        for hash in &hashes {
+            assert!(kept_approval(&store, &identity, hash).unwrap().is_some());
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn resume_without_a_signer_finishes_revocations_and_drops_expired_approvals() {
         let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
         let request = EnrollmentRequest::parse(&link).unwrap();
@@ -4573,7 +4610,7 @@ mod tests {
         let mut read = Pending::confirmed(&link);
         read.origin_shown = Some(DISPATCH_ORIGIN.into());
         // The user confirms it again as its hour ends.
-        let mut fresh = read.clone();
+        let (mut fresh, mut elsewhere) = (read.clone(), read.clone());
         read.saved_at -= PENDING_TTL_SECS - 30;
         fresh.saved_at += 31;
         save_pending(&store, &identity, &hash, &fresh).unwrap();
@@ -4602,7 +4639,70 @@ mod tests {
         .to_string();
         assert!(unchanged());
         assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        // The one before could never go on: its review showed another Dispatch.
+        elsewhere.origin_shown = Some("https://other.dispatch.example".into());
+        let resumed = resume_one(
+            &mut signer,
+            &keypair,
+            &store,
+            &identity,
+            &request,
+            elsewhere,
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(!resumed.unwrap());
+        assert!(unchanged());
         assert!(signer.certificates().unwrap().is_empty());
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_resume_goes_on_with_what_the_user_confirmed_while_it_sent_another_approval() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-again-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let (mut signer, _) = scripted_signer(&store, &keypair).await;
+        // The store scans by request hash.
+        let mut rows = ["one.example", "two.example"]
+            .map(|client| client_link(client, &["paykit_pay", "paykit_contacts"]));
+        rows.sort_by_key(|(_, hash)| *hash);
+        let [(first, first_hash), (second, second_hash)] = rows;
+
+        let confirmed_again = Arc::new(std::sync::Mutex::new(None));
+        let (saved, me, taken) = (store.clone(), identity.clone(), confirmed_again.clone());
+        let (relay, _) = watched_relay(move |_| {
+            if let Some(kept) = taken.lock().unwrap().take() {
+                save_pending(&saved, &me, &second_hash, &kept).unwrap();
+            }
+        })
+        .await;
+        let confirmed = |link: &str, origin: &str| {
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            let mut kept = Pending::confirmed(&link);
+            kept.origin_shown = Some(origin.into());
+            kept
+        };
+        *confirmed_again.lock().unwrap() = Some(confirmed(&second, DISPATCH_ORIGIN));
+        let before = [
+            (first_hash, confirmed(&first, DISPATCH_ORIGIN)),
+            (
+                second_hash,
+                confirmed(&second, "https://other.dispatch.example"),
+            ),
+        ];
+        for (hash, kept) in &before {
+            save_pending(&store, &identity, hash, kept).unwrap();
+        }
+        let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+        assert!(confirmed_again.lock().unwrap().is_none());
+        assert_eq!(resumed.unwrap(), 2);
+        assert_eq!(signer.certificates().unwrap().len(), 2);
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -4712,7 +4812,7 @@ mod tests {
             let request = EnrollmentRequest::parse(&link).unwrap();
             let mut kept = Pending::confirmed(&link);
             if !revoked {
-                kept.saved_at -= PENDING_TTL_SECS - 2;
+                kept.saved_at -= PENDING_TTL_SECS - 8;
             }
             save_pending(&store, &identity, &hash, &kept).unwrap();
             let review = signer.review(&request.signed, &request.auth).unwrap();
