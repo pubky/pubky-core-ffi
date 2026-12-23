@@ -2820,9 +2820,10 @@ fn is_enrolled(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCo
 }
 
 fn unix_time() -> Duration {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    #[cfg(test)]
+    let since = since.map(|since| since + tests::ahead());
+    since.unwrap_or_default()
 }
 
 fn unix_now() -> u64 {
@@ -3323,6 +3324,23 @@ mod tests {
 
     mod restore;
     mod take_over;
+
+    thread_local! {
+        /// How many seconds the time this library reads is ahead in the test on this thread.
+        static AHEAD: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+    }
+
+    pub(super) fn ahead() -> Duration {
+        Duration::from_secs(AHEAD.with(|ahead| ahead.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    /// Ends the hour of every approval kept until then in the test on this thread.
+    fn an_hour_passes() -> impl FnOnce() + Send + 'static {
+        let ahead = AHEAD.with(Arc::clone);
+        move || {
+            ahead.fetch_add(PENDING_TTL_SECS, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn claim_channel_matches_the_companion_claims_rule() {
@@ -7199,21 +7217,18 @@ mod tests {
         ] {
             let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
             let request = EnrollmentRequest::parse(&link).unwrap();
-            let mut kept = Pending::confirmed(&link);
-            if !revoked {
-                kept.saved_at -= PENDING_TTL_SECS - 8;
-            }
+            let kept = Pending::confirmed(&link);
             save_pending(&store, &identity, &hash, &kept).unwrap();
             let review = signer.review(&request.signed, &request.auth).unwrap();
-            let (late, saved, me) = (kept.clone(), store.clone(), identity.clone());
+            let (saved, me, expire) = (store.clone(), identity.clone(), an_hour_passes());
             let client_id = request.auth.client_id.clone();
             waiting.before_next_answer(async move {
                 if revoked {
                     let save = move || set_revoking(&saved, &me, &client_id, true).unwrap();
                     tokio::task::spawn_blocking(save).await.unwrap();
-                }
-                while !revoked && late.is_live(unix_now()) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                } else {
+                    expire();
+                    tokio::task::yield_now().await;
                 }
             });
             let pieces = &mut Vec::new();
@@ -7265,20 +7280,20 @@ mod tests {
                 kept.origin_shown = Some(DISPATCH_ORIGIN.into());
                 kept.saved_at -= age;
                 save_pending(&store, &identity, &hash, &kept).unwrap();
-                (EnrollmentRequest::parse(&kept.url).unwrap(), kept)
+                EnrollmentRequest::parse(&kept.url).unwrap()
             };
 
             // The approval ends while the signer looks for the identity's account.
-            let (request, kept) = keep(if revoked { 0 } else { PENDING_TTL_SECS - 2 });
-            let (late, saved, me) = (kept.clone(), store.clone(), identity.clone());
+            let request = keep(0);
+            let (saved, me, expire) = (store.clone(), identity.clone(), an_hour_passes());
             let client_id = request.auth.client_id.clone();
             waiting.before_next_answer(async move {
                 if revoked {
                     let save = move || set_revoking(&saved, &me, &client_id, true).unwrap();
                     tokio::task::spawn_blocking(save).await.unwrap();
-                }
-                while !revoked && late.is_live(unix_now()) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                } else {
+                    expire();
+                    tokio::task::yield_now().await;
                 }
             });
             let shown = DISPATCH_ORIGIN;
