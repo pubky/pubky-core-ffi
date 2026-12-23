@@ -285,7 +285,10 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
 - `dispatch_restore` and `dispatch_take_over_signing` answer `restore` also when the records
   are in the middle of another step, or when the Dispatch needs a newer signer or doesn't
   serve the account as the signed copies say. A Dispatch that is busy or fails for a moment
-  can give the same answer, so let the user try again later all the same.
+  can give the same answer, so let the user try again later all the same. A take-over also
+  answers so when this device's own unfinished first enrollment is for another Dispatch than
+  the account. Then let the user approve a request: that finds the account and is refused with
+  `other-signer` or `first-enrollment-changed`, and the take-over goes on after that.
 - `dispatch_take_over_signing` has this device sign for a pubky that another app or
   device signs for, and is otherwise like `dispatch_restore`. Call it only when the
   user asks for it: the other one stops, and learns it with `other-signer`. Two

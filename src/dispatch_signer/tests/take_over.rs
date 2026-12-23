@@ -159,6 +159,48 @@ async fn a_first_enrollment_gives_way_to_an_account_at_another_dispatch() {
 }
 
 #[tokio::test]
+async fn a_first_enrollment_for_another_dispatch_gives_way_once_an_approval_met_the_account() {
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
+
+    const OTHER: &str = "https://other.example";
+    let enrolled = Enrolled::new(true).await;
+    let (store, keypair) = (enrolled.store("here"), &enrolled.keypair);
+    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(keypair.secret());
+    let clock = enrolled.scripted.clock.clone();
+    let router = Arc::new(Router::new());
+    router.add_dispatch(DISPATCH_ORIGIN, &enrolled.scripted.dispatch);
+    router.add_dispatch(
+        OTHER,
+        &ScriptedDispatch::unenrolled_at(&key, [7; 32], clock, OTHER),
+    );
+    let env = SignerEnv {
+        transport: router.clone(),
+        ..enrolled.scripted.env(&store)
+    };
+    let signer = Signer::create(env.clone(), keyring(keypair).unwrap(), OTHER).await;
+    signer.unwrap().close().await.unwrap();
+    for approved in [false, true] {
+        let (mut here, replaces) = (None, Replaces::Any);
+        let grants = &enrolled.grants;
+        let signs = restore(&mut here, &env, &store, keypair, &replaces, grants, None).await;
+        let mut signer = here.unwrap();
+        if approved {
+            assert_eq!(signs.unwrap(), Signs::This);
+            assert_eq!(enrolled.named().await, signer.install_id());
+        } else {
+            let error = signs.unwrap_err().to_string();
+            assert!(error.contains("dispatch-refused/restore: "), "{error}");
+            // Nothing was sent to the other one, unless an approval does.
+            assert!(!router.log().iter().any(|sent| sent.ends_with("/v1/enroll")));
+            let error = signer.resume().await.err();
+            assert!(stopped_for_user(&signer, &error.unwrap()).is_some());
+        }
+        signer.close().await.unwrap();
+    }
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn a_first_enrollment_that_never_started_gives_way_to_a_take_over() {
     let keypair = Keypair::random();
     let scripted = Scripted::new(&keypair);
