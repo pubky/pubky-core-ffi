@@ -73,7 +73,7 @@ use crate::{
 };
 
 mod restore;
-use restore::{restore_signer, Replaces};
+use restore::{active_grants, finish_restored, restore_signer, Replaces};
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
@@ -471,6 +471,11 @@ pub fn dispatch_resume(
             }
         };
         let outcome = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+        let restored = finish_restored(&store, &identity, &signer, async || {
+            active_grants(&home).await
+        })
+        .await;
+        let outcome = outcome.and_then(|delivered| restored.map(|()| delivered));
         close(signer, home, &store, &identity, outcome).await
     }))
 }
@@ -482,48 +487,65 @@ pub fn dispatch_resume(
 /// It restores only when the newest `identity.json` names `remembered`, the ID that
 /// [`dispatch_install_id`] gave before, or this install. The signer's backup is used. Only when that
 /// is missing, unreadable or still stale at a second try does it go on with the identity key alone.
+/// That can revoke connected apps, and then it asks first.
 ///
 /// Returns JSON:
-/// - `state`: `signing`, `other` when another install signs for the identity and nothing was done,
-///   or `none` when the identity has no Dispatch account;
-/// - `reconnect`: the client IDs of the apps that still have a Homeserver grant and no Dispatch
-///   enrollment any more, so the user connects them again.
+/// - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
+///   `other` when another install signs for the identity and nothing was done; or `none` when the
+///   identity has no Dispatch account;
+/// - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
+///   until the user connects them again;
+/// - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
+///   as `confirmed` once the user accepted that. It is good for exactly what was shown: if the
+///   account changed since, the answer is `confirm` again, with what would be lost now.
+///
+/// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
+/// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty.
 ///
 /// After an error or an interruption, call it again: it finishes what it started. A version it
-/// signed before that, [`dispatch_resume`] delivers too.
-#[uniffi::export]
+/// signed before that, [`dispatch_resume`] delivers too. After `signing`, read
+/// [`dispatch_install_id`] again.
+#[uniffi::export(default(confirmed = None))]
 pub fn dispatch_restore(
     secret_key: String,
     store_dir: String,
     store_key: String,
     remembered: Option<String>,
+    confirmed: Option<String>,
 ) -> Result<String, PubkyCoreError> {
     let replaces = Replaces::Remembered(remembered);
-    run(restore_signer(secret_key, store_dir, store_key, replaces))
+    run(restore_signer(
+        secret_key, store_dir, store_key, replaces, confirmed,
+    ))
 }
 
 /// Take the identity of `secret_key` over from the app or device that signs for it now. That one
-/// stops signing, and the apps the user connected stay connected. Call it only as the user's own
-/// action, which confirms it.
+/// stops signing, and the apps the user connected stay connected, unless the answer is `confirm`.
+/// Call it only as the user's own action, which confirms it.
 ///
 /// Also the way on after `other-signer`, `first-account-present` and `first-enrollment-changed`.
 /// It goes on, answers and is called again like [`dispatch_restore`], except that `state` is never
 /// `other`.
-#[uniffi::export]
+#[uniffi::export(default(confirmed = None))]
 pub fn dispatch_take_over_signing(
     secret_key: String,
     store_dir: String,
     store_key: String,
+    confirmed: Option<String>,
 ) -> Result<String, PubkyCoreError> {
     let replaces = Replaces::Any;
-    run(restore_signer(secret_key, store_dir, store_key, replaces))
+    run(restore_signer(
+        secret_key, store_dir, store_key, replaces, confirmed,
+    ))
 }
 
 /// The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
 /// first approval. Keep it in device-only secure storage beside `store_key`: if the records in
 /// `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
 /// The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-/// padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
+/// padding: decode both and compare the bytes. Read it again after each approval, and after
+/// [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
+/// new ID. Sends nothing.
 #[uniffi::export]
 pub fn dispatch_install_id(
     secret_key: String,

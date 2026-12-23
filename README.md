@@ -252,9 +252,15 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
 - `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
   by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
   `identity.json` names that ID, and returns `other` for a pubky that another app or
-  device signs for. The connected apps stay connected, except those whose client IDs
-  are in `reconnect`: the signer's backup couldn't be used, and the user connects them
-  again. After an error or an interruption, call it again; it finishes what it started.
+  device signs for. The connected apps stay connected as long as the signer's backup
+  can be used. After an error or an interruption, call it again; it finishes what it
+  started. After `signing`, read `dispatch_install_id` again.
+- `confirm` means that the backup can't be used, that going on revokes connected
+  apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
+  accepted that, call again with `survey` as `confirmed`; if the account changed
+  meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps that
+  the user has to connect again. Apps are found by their active Homeserver grants: one
+  without a grant is revoked too, and neither list can name it.
 - The code `restore` means that trying again later doesn't help by itself: the signer's
   records are damaged, hold an alarm or are in the middle of another step, or the
   Dispatch needs a newer signer or doesn't serve the account as the signed copies say.
