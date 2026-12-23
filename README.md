@@ -246,10 +246,11 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   requesting app before starting a new sign-in. `dispatch_resume` skips this
   approval without counting it as delivered, and keeps it past its hour: only
   revoking the app removes it.
-- A first enrollment that the Dispatch didn't take answers `dispatch-pending/retry`, and
-  `dispatch_resume` goes on with it. After `first-enrollment-changed`,
-  `first-account-present` and `other-signer`, this device can only approve once the
-  user has it take over, or once `dispatch_restore` brought its own signer back.
+- A first enrollment that the Dispatch didn't take answers `dispatch-pending/retry`.
+  `dispatch_resume` goes on with it while the approval holds, and after that the next
+  approval does. After `first-enrollment-changed`, `first-account-present` and
+  `other-signer`, this device can only approve once the user has it take over, or once
+  `dispatch_restore` brought its own signer back.
 - `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
   by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
   `identity.json` names that ID, and returns `other` for a pubky that another app or
@@ -276,7 +277,9 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   installs that take over by themselves would take the pubky from each other again and
   again.
 - When `dispatch_resume` succeeds for a pubky that has a `dispatch_install_id`, this
-  device signs for it, also when that run finished a take-over.
+  device signs for it, also when that run finished a take-over. The exception is a first
+  approval that ended before it enrolled the pubky: only the next approval goes on with
+  that, and `dispatch_restore` answers `none` until then.
 - `other-signer` means that another app or device signs for the pubky. After
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.
@@ -339,6 +342,9 @@ Android). JNA 5.6.0 cannot compile them.
 ```
 ./build.sh ios
 ```
+
+The iOS build needs `rust-objcopy` from the Rust toolchain. If the build says that
+it is missing, install it with `rustup component add llvm-tools-preview`.
 
 ### To build only Android bindings:
 ```

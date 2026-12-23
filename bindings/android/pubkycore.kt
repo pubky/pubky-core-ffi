@@ -1527,16 +1527,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 50975.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 22111.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 41597.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_restore() != 61540.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_restore() != 44749.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 18623.toShort()) {
+    if (lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 24852.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917.toShort()) {
@@ -4646,7 +4646,8 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * The client IDs of the apps that approvals on this device enrolled for the identity
          * `public_key` (z-base-32). They include an app that never used its approval, which the
          * Homeserver doesn't list: [`dispatch_revoke_app`] disconnects it too. One whose revocation is
-         * under way isn't listed. Needs no secret key. An empty `store_key` means no store yet.
+         * under way isn't listed, nor is one whose approval isn't signed yet. Needs no secret key. An
+         * empty `store_key` means no store yet.
          */
     @Throws(PubkyCoreException::class) fun `dispatchEnrolledApps`(`publicKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
@@ -4690,7 +4691,7 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * Returns JSON:
          * - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
          * `other` when another install signs for the identity and nothing was done; or `none` when the
-         * identity has no Dispatch account;
+         * identity has no Dispatch account, or one that only the next approval sets up;
          * - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
          * until the user connects them again;
          * - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
@@ -4725,7 +4726,8 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          *
          * An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
          * identity with a [`dispatch_install_id`], success also says that this install signs for it: while
-         * another one does, the answer is [`REFUSED_OTHER_SIGNER`].
+         * another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
+         * the identity ended before that, success only says that nothing is left to do until the next one.
          */
     @Throws(PubkyCoreException::class) fun `dispatchResume`(`secretKey`: kotlin.String, `storeDir`: kotlin.String, `storeKey`: kotlin.String): kotlin.UInt {
             return FfiConverterUInt.lift(
