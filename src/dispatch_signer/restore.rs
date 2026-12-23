@@ -320,8 +320,16 @@ pub(super) async fn restore(
     .await;
     match &made {
         Ok((Signs::This, _)) => {}
-        // Without an account there is no app of one.
-        Ok((Signs::None, _)) => put_apps(RESTORING_NS, store, identity, None)?,
+        // Without an account there is no app of one, nor anything left to revoke.
+        Ok((Signs::None, _)) => {
+            put_apps(RESTORING_NS, store, identity, None)?;
+            if here.is_none() {
+                for client_id in revoking_apps(store, identity)? {
+                    let apps = enrolled_apps(store, identity, &client_id)?;
+                    finish_unsigned_revocation(store, identity, &client_id, Some(&apps))?;
+                }
+            }
+        }
         Err(_) if begun.goes_on => {}
         _ => end_unfinished(store, identity, &begun.known)?,
     }
