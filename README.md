@@ -274,7 +274,8 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   without a grant is revoked too, and neither list can name it. One that stays connected
   without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
   approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
-  `dispatch_revoke_app` takes that entry in place of a client ID.
+  `dispatch_revoke_app` takes that entry in place of a client ID, also after that. When the
+  app gets a grant meanwhile, `dispatch_revoke_app` with its client ID finds it as well.
 - The code `restore` means that this device can't sign for the pubky, and that trying again
   later doesn't help by itself. The signer's records can be damaged: go on with an empty
   folder and a new key, as after `store`. They can hold an alarm. Before the first
@@ -312,9 +313,9 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   other in the list. The revoked approval's App ID stays revoked at the Dispatch.
 - Go on with the Homeserver grants only after a result of `dispatch_revoke_app` or an
   error that starts with `dispatch-pending/`. After any other error the app keeps its
-  access, so let the user try again. While a restore or take-over is unfinished, only the
-  grants tell which apps are the client's, and `dispatch_app_enrolled` answers `true` for
-  every app until then: `dispatch_revoke_app` finds out.
+  access, so let the user try again. While a restore or take-over is unfinished, or an app
+  is listed as `dispatch-app:<App ID>`, only the grants tell which apps are the client's,
+  and `dispatch_app_enrolled` answers `true` for every app: `dispatch_revoke_app` finds out.
 - `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
   user revokes it on the device or in the app that manages the pubky. The
   revocation stays kept here, as after `restore`. `dispatch_resume` returns the same

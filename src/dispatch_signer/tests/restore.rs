@@ -1485,6 +1485,37 @@ async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_rest
 }
 
 #[tokio::test]
+async fn an_app_known_by_its_app_id_is_revoked_by_its_client_id_too_and_the_other_way_round() {
+    // The app uses its approval only after the restore, so its grant comes late.
+    for learned in [false, true] {
+        let mut enrolled = Enrolled::new(false).await;
+        let (store, identity) = (enrolled.store("after"), enrolled.identity());
+        let by_id = format!("dispatch-app:{}", zbase32_encode(&enrolled.app_id));
+        let grants = std::mem::take(&mut enrolled.grants);
+        assert!(enrolled.restored(&store, "late").await.is_empty());
+        enrolled.grants = grants;
+        // Another client is told apart by its grants, and nothing is recorded for it.
+        assert!(!enrolled.revokes(&store, "copies.the.path").await.unwrap());
+        assert_eq!(enrolled.lists("after"), [by_id.as_str()]);
+        let revoked = if learned {
+            let signer = enrolled.open(&store).await.unwrap();
+            note_restored(&store, &identity, &signer, &enrolled.grants).unwrap();
+            signer.close().await.unwrap();
+            assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+            by_id.as_str()
+        } else {
+            "to.bitkit"
+        };
+        assert!(enrolled.says_enrolled("after", revoked), "{revoked}");
+        assert!(enrolled.revokes(&store, revoked).await.unwrap());
+        enrolled.assert_removed(&enrolled.app_id, revoked);
+        assert!(enrolled.lists("after").is_empty());
+        assert!(!enrolled.says_enrolled("after", revoked), "{revoked}");
+        enrolled.end().await;
+    }
+}
+
+#[tokio::test]
 async fn an_app_revoked_before_the_restore_that_brings_it_is_listed_and_can_be_revoked() {
     let mut enrolled = Enrolled::new(false).await;
     let (relay, _) = loopback_relay().await;

@@ -49,7 +49,7 @@ use pubky::{
 use pubky_dispatch_client::clock::SystemClock;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, TransportError};
-use pubky_dispatch_core::enc::{app_id_bytes, unb64_array, zbase32_encode};
+use pubky_dispatch_core::enc::{app_id_bytes, unb64_array, zbase32_decode, zbase32_encode};
 use pubky_dispatch_core::net::{check_url, UrlUse};
 use pubky_dispatch_core::records::{
     check_caps, is_origin, AppRequest, AppRequestBody, AuthRequest, PathAccess,
@@ -83,6 +83,8 @@ use restore::{
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
+/// Before the App ID of an app that no client ID is known for ([`unnamed_app`]).
+const UNNAMED_APP: &str = "dispatch-app:";
 /// The longest app request in a link: two keys, a signature and the most scopes of the longest form,
 /// `name:<sub>`, each after a `.` (Dispatch wire 3.10.1).
 const MAX_APP_REQUEST: usize =
@@ -554,8 +556,9 @@ pub fn dispatch_install_id(
 /// `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
 /// [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
 ///
-/// While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
-/// is `true` for every app: [`dispatch_revoke_app`] finds out.
+/// While a restore or take-over is unfinished, or [`dispatch_enrolled_apps`] lists an app by its App
+/// ID, that app can be anyone's, and the answer is `true` for every app: [`dispatch_revoke_app`]
+/// finds out.
 #[uniffi::export]
 pub fn dispatch_app_enrolled(
     client_id: String,
@@ -575,6 +578,8 @@ pub fn dispatch_app_enrolled(
     Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty()
         || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
         || revoking(&store, &identity, &client_id)?
+        || renamed_app(&store, &identity, &client_id)?.is_some()
+        || !unnamed_apps(&store, &identity)?.is_empty()
         || unfinished(&store, &identity)?)
 }
 
@@ -587,7 +592,7 @@ pub fn dispatch_app_enrolled(
 /// A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
 /// as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
 /// as `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client
-/// ID.
+/// ID, also once the client ID is known.
 #[uniffi::export]
 pub fn dispatch_enrolled_apps(
     public_key: String,
@@ -703,14 +708,15 @@ enum Revocation {
     Nothing,
     /// Kept, for these App IDs.
     Kept(Vec<[u8; 16]>),
-    /// Nothing yet: an unfinished restore may bring apps of the client.
+    /// Nothing yet: an app that an unfinished restore brings, or that is known by its App ID alone,
+    /// may be the client's.
     AppsUnknown,
 }
 
 /// Keep the user's decision to revoke the app `client_id` before anything else: an approval in
 /// flight checks it before it is kept, at each step of signing and posting, and before granting,
-/// and if the call can't finish, `dispatch_resume` does. `brought` are its apps that an unfinished
-/// restore took over, once they were looked up.
+/// and if the call can't finish, `dispatch_resume` does. `brought` are its apps by the Homeserver's
+/// grants, once they were looked up.
 fn keep_revocation(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -721,13 +727,17 @@ fn keep_revocation(
     let mut apps = enrolled_apps(store, identity, client_id)?;
     // The App IDs to record for the client.
     let mut found = Vec::new();
-    if unfinished(store, identity)? {
+    found.extend(renamed_app(store, identity, client_id)?);
+    let (unfinished, unnamed) = (unfinished(store, identity)?, unnamed_apps(store, identity)?);
+    let may_be_unnamed = !unnamed.is_empty() && !client_id.starts_with(UNNAMED_APP);
+    if unfinished || may_be_unnamed {
         let Some(brought) = brought else {
             return Ok(Revocation::AppsUnknown);
         };
-        found.extend_from_slice(brought);
-        apps.extend_from_slice(brought);
+        let brought = brought.iter();
+        found.extend(brought.filter(|app_id| unfinished || unnamed.contains(app_id)));
     }
+    apps.extend_from_slice(&found);
     let confirmed = kept_for_app(store, identity, client_id, &[])?;
     if apps.is_empty() && confirmed.is_empty() && !revoking(store, identity, client_id)? {
         return Ok(Revocation::Nothing);
@@ -3308,7 +3318,31 @@ fn unsigned_key(client_id: &str, app_id: &[u8; 16]) -> Vec<u8> {
 
 /// What an app that no client ID is known for is recorded by in place of one.
 fn unnamed_app(app_id: &[u8; 16]) -> String {
-    format!("dispatch-app:{}", zbase32_encode(app_id))
+    format!("{UNNAMED_APP}{}", zbase32_encode(app_id))
+}
+
+/// The App IDs of the apps recorded by [`unnamed_app`].
+fn unnamed_apps(store: &Arc<SqliteStore>, identity: &str) -> Result<Vec<[u8; 16]>, PubkyCoreError> {
+    let mut unnamed = Vec::new();
+    for (client_id, app_ids) in scan_all(store, &apps_ns(identity))? {
+        let app_ids = app_ids.as_chunks::<16>().0.iter();
+        unnamed.extend(app_ids.filter(|app_id| unnamed_app(app_id).as_bytes() == client_id));
+    }
+    Ok(unnamed)
+}
+
+/// The app that the host still calls by [`unnamed_app`], when it is recorded under its client ID.
+fn renamed_app(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    name: &str,
+) -> Result<Option<[u8; 16]>, PubkyCoreError> {
+    let app_id = name.strip_prefix(UNNAMED_APP).map(zbase32_decode);
+    let Some(Ok(app_id)) = app_id else {
+        return Ok(None);
+    };
+    let recorded = !clients_of(store, identity, &app_id)?.is_empty();
+    Ok(recorded.then_some(app_id))
 }
 
 fn apps_ns(identity: &str) -> String {
