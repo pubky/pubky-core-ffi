@@ -661,7 +661,11 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
     let answer_lost = |path, after| Fault::LoseAnswerAfter { path, after };
     let faults: [(&str, MakeFault); 2] =
         [("unreachable", unreachable), ("answer lost", answer_lost)];
-    for (name, fault) in faults {
+    // Whether the app starts again or the user taps again, all of it is finished. Each has its own
+    // interrupted recovery: after a start that found nothing to finish, only the tap is left.
+    let ways: [&[bool]; 2] = [&[true, false], &[false]];
+    let tries = faults.map(|fault| ways.map(|way| (fault, way)));
+    for ((name, fault), way) in tries.into_iter().flatten() {
         let (mut stopped, mut pending) = (0, 0);
         // At each of its requests in turn. The next try fails at its first one, too.
         for after in 0.. {
@@ -696,8 +700,7 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
             pending += usize::from(recovery.is_some());
             close_any(signer).await;
 
-            // Whether the app starts again or the user taps again, all of it is finished.
-            for starts in [true, false] {
+            for &starts in way {
                 let label = format!("{name} at {after}, starts: {starts}");
                 let signer = match starts {
                     true => match enrolled.open_key_alone(&store).await {
