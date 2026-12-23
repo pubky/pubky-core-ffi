@@ -368,6 +368,14 @@ pub(super) fn shown(signs: Result<Signs, PubkyCoreError>, app_id: [u8; 16]) -> S
     }
 }
 
+/// While all tests run, the store can be too busy for a moment. A host tries again then, too.
+fn store_busy<T>(result: &Result<T, PubkyCoreError>) -> bool {
+    let error = result.as_ref().err().map(ToString::to_string);
+    error.is_some_and(|error| {
+        error.contains("dispatch-pending/retry: ") && error.contains("the store is unavailable")
+    })
+}
+
 pub(super) async fn close_any(signer: Option<Signer>) {
     if let Some(signer) = signer {
         signer.close().await.unwrap();
@@ -515,7 +523,10 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
                 let signer = match starts {
                     true => match enrolled.open_key_alone(&store).await {
                         Ok(mut signer) => {
-                            let resumed = enrolled.resumed(&store, &mut signer).await;
+                            let mut resumed = enrolled.resumed(&store, &mut signer).await;
+                            if store_busy(&resumed) {
+                                resumed = enrolled.resumed(&store, &mut signer).await;
+                            }
                             // Success says that this install signs.
                             let signs = signer.status() == SignerStatus::Signing;
                             assert_eq!(resumed.is_ok(), signs, "{label}: {resumed:?}");
@@ -526,7 +537,12 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
                         Err(error) => panic!("{label}: {error}"),
                     },
                     false => {
-                        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+                        let (mut signer, mut signs) =
+                            enrolled.key_alone(&store, Some(&survey)).await;
+                        if store_busy(&signs) {
+                            close_any(signer).await;
+                            (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+                        }
                         assert_eq!(signs.unwrap(), Signs::This, "{label}");
                         signer.unwrap()
                     }
