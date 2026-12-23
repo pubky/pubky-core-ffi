@@ -925,6 +925,10 @@ async fn resume_open(
                 request
             }
             _ => {
+                // Without it nothing says that the app got the claim of the approval it replaced.
+                if kept.as_ref().is_some_and(|kept| kept.replaces_sent) {
+                    signer.claim_delivered(&hash).await.map_err(signer_error)?;
+                }
                 if !retire_pending(store, identity, &hash, kept.as_ref(), pieces)? {
                     continue;
                 }
@@ -5043,9 +5047,14 @@ mod tests {
         confirm_and_approve(&mut signer, &keypair, &store, &link)
             .await
             .unwrap();
-        // Whether the call that sent the grant stopped before the signer dropped its claim, and
-        // whether a resume finishes the new approval.
-        for (claim_held, resumes) in [(false, false), (true, false), (true, true)] {
+        // Whether the call that sent the grant stopped before the signer dropped its claim,
+        // whether a resume finishes the new approval, and whether one before it expired unused.
+        for (claim_held, resumes, unused) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             join(&dispatch, &keys, &signer);
             if claim_held {
                 let request = EnrollmentRequest::parse(&link).unwrap();
@@ -5059,6 +5068,15 @@ mod tests {
             save_pending(&store, &identity, &hash, &kept).unwrap();
             let listed = signer.apps().unwrap()[0].listed_cert;
             let sent = posts.load(SeqCst);
+            if unused {
+                confirm(&signer, &store, &identity, &link).unwrap();
+                let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+                kept.saved_at -= PENDING_TTL_SECS;
+                save_pending(&store, &identity, &hash, &kept).unwrap();
+                let pieces = &mut Vec::new();
+                let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+                assert_eq!(resumed.unwrap(), 0);
+            }
             if resumes {
                 confirm(&signer, &store, &identity, &link).unwrap();
                 // A resume that read the approval it replaced leaves it.
