@@ -2296,9 +2296,16 @@ impl Pending {
     }
 
     /// Whether its link reaches the app where `request`, the same request, does: by the same
-    /// relay. The rest that counts is signed in the request. A return address may differ.
+    /// inbox, whose channels are the same with and without its last `/`. The rest that counts is
+    /// signed in the request. A return address may differ.
     fn has_relay_of(&self, request: &EnrollmentRequest) -> bool {
-        EnrollmentRequest::parse(&self.url).is_ok_and(|kept| kept.relay == request.relay)
+        let inbox = |relay: &Url| {
+            let mut inbox = relay.clone();
+            inbox.set_path(relay.path().trim_end_matches('/'));
+            inbox
+        };
+        EnrollmentRequest::parse(&self.url)
+            .is_ok_and(|kept| inbox(&kept.relay) == inbox(&request.relay))
     }
 
     fn has_approval(&self) -> bool {
@@ -7364,6 +7371,9 @@ mod tests {
         let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
         // The app opens the signer again, with another address to return to.
         let again = format!("{link}&x-success=bitkit%3A%2F%2Fapproved%3Ftry%3D2");
+        // Both spellings of an inbox have the same channels.
+        let unslashed = again.replace("/inbox/&", "/inbox&");
+        assert_ne!(unslashed, again);
         let other = link.replace("httprelay.pubky.app", "relay.example.com");
         assert_ne!(other, link);
         let keypair = Keypair::random();
@@ -7407,7 +7417,7 @@ mod tests {
                 review_json(link, &identity, false, origin),
             )
         };
-        for link in [&link, &again] {
+        for link in [&link, &again, &unslashed] {
             assert_eq!(approval_sent(link), true);
             approve(link).unwrap();
         }
@@ -7464,6 +7474,7 @@ mod tests {
         assert_eq!(posts.load(SeqCst), 0);
 
         let again = format!("{link}&x-success=bitkit%3A%2F%2Fapproved%3Ftry%3D2");
+        let again = again.replace("/inbox/&", "/inbox&");
         confirm_and_approve(&mut signer, &keypair, &store, &again)
             .await
             .unwrap();
