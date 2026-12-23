@@ -1320,11 +1320,15 @@ async fn resume_one(
             };
             // Sign only what the user confirmed (signer host guide 3.2): their saved choice,
             // or, saved before the review, a first approval with nothing to renew. A choice to
-            // renew a certificate that was replaced since doesn't apply any more.
-            let renews = review.renews;
-            let review = match &kept.consent {
-                Some(consent) => consent.apply_to(review).ok(),
-                None => (!renews || renewal_shown(signer, &kept, review.app_id)?).then_some(review),
+            // renew a certificate that was replaced since doesn't apply any more, unless they
+            // confirmed the request again and saw the new one.
+            let saved = kept.consent.as_ref();
+            let review = match saved.and_then(|consent| consent.apply_to(review.clone()).ok()) {
+                Some(review) => Some(review),
+                None if review.renews => {
+                    renewal_shown(signer, &kept, review.app_id)?.then_some(review)
+                }
+                None => saved.is_none().then_some(review),
             };
             let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
                 drop_pending_as_read(store, identity, &request.hash, Some(&kept))
@@ -1336,7 +1340,7 @@ async fn resume_one(
             // Saved before signing, so a claim the signer then withholds reads as this
             // approval's own, not a renewal nobody confirmed.
             let mut kept = kept;
-            if kept.consent.is_none() {
+            if kept.consent.as_ref() != Some(&review.consent()) {
                 let read = kept.clone();
                 kept.consent = Some(review.consent());
                 kept.replaces_sent = false;
@@ -6824,20 +6828,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_renewal_that_a_newer_one_replaced_ends_or_is_signed_as_confirmed_anew() {
-        // The user confirms the same link again, or the app starts again.
-        for confirms in [true, false] {
+        // The user confirms the same link again, or the app starts again. Or both: the call stopped
+        // once it had kept what the user confirmed.
+        for (confirms, stops) in [(true, false), (true, true), (false, false)] {
+            let label = format!("confirms: {confirms}, stops: {stops}");
             let mut shop = ConnectedShop::new().await;
             let replaced = shop.link("shop.example");
             shop.fail_to_approve(&replaced, false).await;
             let newer = shop.link("shop.example");
             shop.approve(&newer).await.unwrap();
             let listed = shop.signer.apps().unwrap()[0].listed_cert;
-            if confirms {
+            if stops {
+                confirm(&shop.signer, &shop.store, &shop.identity, &replaced).unwrap();
+            } else if confirms {
                 shop.approve(&replaced).await.unwrap();
             }
-            assert_eq!(shop.resume().await, Ok(0), "confirms: {confirms}");
+            assert_eq!(shop.resume().await, Ok(u32::from(stops)), "{label}");
             let now = shop.signer.apps().unwrap()[0].listed_cert;
-            assert_eq!(now != listed, confirms);
+            assert_eq!(now != listed, confirms, "{label}");
             let hash = EnrollmentRequest::parse(&replaced).unwrap().hash;
             let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
             assert_eq!(kept.is_some(), confirms);
