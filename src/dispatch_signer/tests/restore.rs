@@ -802,6 +802,47 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
 }
 
 #[tokio::test]
+async fn a_restore_that_fails_leaves_what_another_one_noted() {
+    let enrolled = Enrolled::new(true).await;
+    let (store, keypair) = (enrolled.store("after"), &enrolled.keypair);
+    let (signer, signs) = enrolled.key_alone(&store, None).await;
+    close_any(signer).await;
+    let survey = shown(signs, enrolled.app_id);
+
+    // While the first one waits for the grants, the other one is cut off with an app to lose.
+    let env = enrolled.scripted.env(&store);
+    let (lists, cut_off) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let grants = async || {
+        lists.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(1), cut_off.notified()).await;
+        Err(validation("offline"))
+    };
+    let (mut here, any) = (None, Replaces::Any);
+    let first = restore_listing(&mut here, &env, &store, keypair, &any, grants, None);
+    let other = async {
+        lists.notified().await;
+        enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+            path: "/v1/enroll".into(),
+            after: 0,
+        });
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        cut_off.notify_one();
+        close_any(signer).await;
+        signs
+    };
+    let (first, other) = tokio::join!(first, other);
+    first.unwrap_err();
+    other.unwrap_err();
+
+    let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+    assert_eq!(signs.unwrap(), Signs::This);
+    enrolled.assert_removed(&enrolled.app_id, "finished");
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "finished").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn a_loss_the_user_declined_leaves_nothing_to_finish() {
     for take_over in [false, true] {
         let enrolled = Enrolled::new(take_over).await;

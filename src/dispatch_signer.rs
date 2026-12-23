@@ -2186,8 +2186,9 @@ impl RootHomeserver {
             .await
     }
 
-    /// Write or delete the file at `path` in its turn, to the end also when nobody waits for it
-    /// any more.
+    /// Write or delete the file at `path`, to the end also when nobody waits for it any more, and
+    /// only once the earlier writes to it have ended: an approval can end while its write is on the
+    /// way ([`while_approved`]), and if that landed after a later one, it would undo it.
     async fn write<W>(
         &self,
         path: String,
@@ -2197,7 +2198,7 @@ impl RootHomeserver {
         W: std::future::Future<Output = Result<(), TransportError>> + Send + 'static,
     {
         let write = write(self.session().await?.clone());
-        let turn = write_turn(self.keypair.public_key().z32(), path);
+        let turn = turn(self.keypair.public_key().z32(), path);
         let turn = turn.lock_owned().await;
         let written = tokio::spawn(async move {
             let _turn = turn;
@@ -2208,17 +2209,15 @@ impl RootHomeserver {
     }
 }
 
-/// The turn to write the file at `path` of `identity`, one for all calls of this process. An
-/// approval can end while its write is on the way ([`while_approved`]), and if that landed after
-/// a later one, it would undo it: each write waits here for the earlier ones to end.
-fn write_turn(identity: String, path: String) -> Arc<tokio::sync::Mutex<()>> {
+/// The turn to do `work` for `identity`, one for all calls of this process.
+fn turn(identity: String, work: String) -> Arc<tokio::sync::Mutex<()>> {
     type Turns = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
     static TURNS: LazyLock<std::sync::Mutex<Turns>> = LazyLock::new(Default::default);
     let mut turns = TURNS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     turns.retain(|_, turn| turn.strong_count() > 0);
-    let kept = turns.entry((identity, path)).or_default();
+    let kept = turns.entry((identity, work)).or_default();
     kept.upgrade().unwrap_or_else(|| {
         let turn = Arc::default();
         *kept = Arc::downgrade(&turn);

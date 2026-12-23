@@ -307,6 +307,9 @@ pub(super) async fn restore(
     confirmed: Option<&str>,
 ) -> Result<(Signs, Vec<GrantInfo>), PubkyCoreError> {
     let identity = &keypair.public_key().z32();
+    // Two calls at once would share one note, and the first to fail would take it from the other.
+    let turn = turn(identity.clone(), RESTORING_NS.into());
+    let _turn = turn.lock().await;
     let mut begun = begin(store, identity)?;
     let made = async {
         let grants = grants().await?;
