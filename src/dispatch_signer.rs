@@ -1027,23 +1027,27 @@ async fn send_grant(
     kept.url.clone_from(&request.url);
     kept.grant = GrantDelivery::Unconfirmed;
     let mut send = std::pin::pin!(send);
-    // The SDK makes the grant when it is first polled. Checking the app, recording the attempt
-    // and that poll share the lock, so a revocation saved before the grant exists stops it.
-    let started = std::future::poll_fn(|cx| {
+    let mut started = false;
+    // The SDK makes the grant when it is first polled, and posts it in a later poll, once it is
+    // connected. Checking the approval, recording the attempt and each poll share the lock, so an
+    // approval that ends before the post stops it.
+    let sent = std::future::poll_fn(|cx| {
         let _kept = kept_lock();
-        Poll::Ready(
-            stop_revoked(store, identity, request)
-                .and_then(|()| kept.stop_if_expired())
-                .and_then(|()| put_pending(store, identity, &request.hash, &kept))
-                .map(|()| send.as_mut().poll(cx)),
-        )
+        let approved = stop_revoked(store, identity, request).and_then(|()| kept.stop_if_expired());
+        if started {
+            // Whether the post went out by now can't be told.
+            if approved.is_err() {
+                return Poll::Ready(Err(unconfirmed_grant()));
+            }
+        } else if let Err(error) =
+            approved.and_then(|()| put_pending(store, identity, &request.hash, &kept))
+        {
+            return Poll::Ready(Err(pending_error(error)));
+        }
+        started = true;
+        send.as_mut().poll(cx).map(Ok)
     })
-    .await
-    .map_err(pending_error)?;
-    let sent = match started {
-        Poll::Ready(sent) => sent,
-        Poll::Pending => send.await,
-    };
+    .await?;
     match sent {
         Ok(()) => kept.grant = GrantDelivery::Sent,
         Err(error) if never_posted(&error) => {
@@ -3229,6 +3233,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(saved().grant, GrantDelivery::Sent);
+
+        // Once the approval ended, the SDK doesn't get to post on a connection that opens.
+        for revoked in [false, true] {
+            let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+            let request = EnrollmentRequest::parse(&link).unwrap();
+            let mut kept = Pending::confirmed(&link);
+            if !revoked {
+                kept.saved_at -= PENDING_TTL_SECS - 1;
+            }
+            let (late, saved) = (kept.clone(), store.clone());
+            let client_id = request.auth.client_id.clone();
+            let connecting = async move {
+                tokio::task::yield_now().await;
+                let ended = tokio::spawn(async move {
+                    if revoked {
+                        let save = move || set_revoking(&saved, "me", &client_id, true).unwrap();
+                        tokio::task::spawn_blocking(save).await.unwrap();
+                    }
+                    while !revoked && late.is_live(unix_now()) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                });
+                ended.await.unwrap();
+                panic!("the grant is posted after its approval ended")
+            };
+            let error = send_grant(&store, "me", &request, kept, connecting)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("dispatch-pending/unconfirmed: "));
+            let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
+            assert_eq!(kept.grant, GrantDelivery::Unconfirmed);
+            set_revoking(&store, "me", &request.auth.client_id, false).unwrap();
+        }
 
         let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
         let request = EnrollmentRequest::parse(&link).unwrap();
