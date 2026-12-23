@@ -113,6 +113,21 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
 }
 
 #[tokio::test]
+async fn a_first_enrollment_that_never_started_gives_way_to_a_take_over() {
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    let dir = std::env::temp_dir().join(format!("dispatch-take-over-{}", unix_now_nanos()));
+    let ring = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let signer = scripted.create(&ring, &keypair).await;
+    signer.close().await.unwrap();
+    let enrolled = Enrolled::on(scripted, keypair, true).await;
+    assert!(enrolled.restored(&ring, "never started").await.is_empty());
+    enrolled.assert_connected(&ring, "never started");
+    enrolled.end().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn without_a_usable_backup_the_key_alone_takes_over_only_once_the_user_accepted_the_loss() {
     restore::on_runtime(restore::without_a_usable_backup(true)).await;
 }

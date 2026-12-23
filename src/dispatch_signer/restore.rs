@@ -3,6 +3,7 @@
 //! and 2.13).
 
 use pubky::GrantManager;
+use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::enc::zbase32_decode;
 use pubky_dispatch_core::records::{app_record_path, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
@@ -290,8 +291,12 @@ async fn make_signer(
     };
     let mut resumed = Ok(());
     if let Some(signer) = here {
-        // Restoring enrolls nobody: that takes an approval.
-        if matches!(replaces, Replaces::Remembered(_)) && enrolls_first(signer) {
+        // Neither call enrolls the identity: that takes an approval. Only a take-over goes on, with
+        // the account that another install set up meanwhile.
+        if enrolls_first(signer)
+            && (matches!(replaces, Replaces::Remembered(_))
+                || !set_up_elsewhere(signer, env, keypair).await?)
+        {
             return Ok(Signs::None);
         }
         let restoring = restoring(store, identity, signer)?;
@@ -427,6 +432,30 @@ fn unconfirmed(
     let accepted = lost.is_empty() || confirmed == Some(survey.as_str());
     let lost = lost.to_vec();
     (!accepted).then_some(Signs::Losing { lost, survey })
+}
+
+/// Whether the Dispatch that `signer` has yet to enroll the identity at serves its account already.
+/// Going on with `signer` would send that enrollment, so a survey without its records asks.
+async fn set_up_elsewhere(
+    signer: &Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+) -> Result<bool, PubkyCoreError> {
+    let env = SignerEnv {
+        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
+        ..env.clone()
+    };
+    match Signer::survey_key_recovery_new(env, keyring(keypair)?).await {
+        Ok(account) => {
+            let origin = signer.first_enrollment_origin().map_err(signer_error)?;
+            match origin == Some(account.origin.as_str()) {
+                true => Ok(true),
+                false => Err(restore_error(Refusal::FirstEnrollmentUnavailable.into())),
+            }
+        }
+        Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::NoCopy))) => Ok(false),
+        Err(error) => Err(restore_error(error)),
+    }
 }
 
 /// This install's own first enrollment met an account that another one had set up meanwhile.

@@ -379,21 +379,41 @@ async fn an_identity_without_a_dispatch_account_has_nothing_to_restore() {
 }
 
 #[tokio::test]
-async fn a_restore_leaves_a_first_enrollment_to_an_approval() {
-    let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
-    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
-    let keypair = Keypair::random();
-    let scripted = Scripted::new(&keypair);
-    // The approval that made the signer ended before the identity was enrolled.
-    let signer = scripted.create(&store, &keypair).await;
-    signer.close().await.unwrap();
-    let (mut here, replaces) = (None, Replaces::Remembered(None));
-    let env = scripted.env(&store);
-    let signs = restore(&mut here, &env, &store, &keypair, &replaces, &[], None).await;
-    assert_eq!(signs.unwrap(), Signs::None);
-    assert!(scripted.dispatch.identity_doc().is_none());
-    here.unwrap().close().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
+async fn a_restore_or_take_over_leaves_a_first_enrollment_to_an_approval() {
+    // The approval that made the signer ended before the identity was enrolled: before it asked the
+    // Dispatch anything, or while it enrolled.
+    for signed in [false, true] {
+        for replaces in [Replaces::Remembered(None), Replaces::Any] {
+            let label = format!("signed: {signed}, {replaces:?}");
+            let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let scripted = Scripted::new(&keypair);
+            let mut signer = scripted.create(&store, &keypair).await;
+            if signed {
+                scripted.dispatch.fail_next(Fault::Unreachable {
+                    path: "/v1/enroll".into(),
+                    after: 0,
+                });
+                signer.resume().await.unwrap_err();
+            }
+            signer.close().await.unwrap();
+            let enrolls = || {
+                let sent = scripted.transport.requests();
+                let enrolls = sent.iter().filter(|r| r.path_and_query.contains("/enroll"));
+                enrolls.count()
+            };
+            let before = enrolls();
+            let mut here = None;
+            let env = scripted.env(&store);
+            let signs = restore(&mut here, &env, &store, &keypair, &replaces, &[], None).await;
+            assert_eq!(signs.unwrap(), Signs::None, "{label}");
+            assert_eq!(enrolls(), before, "{label}");
+            assert!(scripted.dispatch.identity_doc().is_none(), "{label}");
+            here.unwrap().close().await.unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 #[tokio::test]
