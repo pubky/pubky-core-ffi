@@ -492,7 +492,7 @@ pub(super) fn note_restored(
         let client_id = String::from_utf8_lossy(&client_id);
         for app_id in app_ids.as_chunks::<16>().0 {
             // An approval notes its app before it is signed.
-            if !left.contains(app_id) && !unsigned(store, identity, &client_id, app_id)? {
+            if !left.contains(app_id) && was_signed(store, identity, &client_id, app_id)? {
                 forget_app(store, identity, &client_id, *app_id)?;
             }
         }
