@@ -516,8 +516,8 @@ async fn carry_out(
 }
 
 /// Note what approvals and revocations on this device would have noted: the enrollment, and the App
-/// IDs of each client. Returns the clients whose app a recovery with the key alone revoked, until
-/// the user connects them again.
+/// IDs of each client, or an app by its App ID alone when no grant names it. Returns the clients
+/// whose app a recovery with the key alone revoked, until the user connects them again.
 pub(super) fn note_restored(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -534,6 +534,8 @@ pub(super) fn note_restored(
     for app_id in &listed {
         if let Some(client_id) = owner(grants, app_id) {
             remember_app(store, identity, client_id, *app_id)?;
+        } else if clients_of(store, identity, app_id)?.is_empty() {
+            remember_app(store, identity, &unnamed_app(app_id), *app_id)?;
         }
     }
     // Another install may have revoked an app, and later dropped what named it as removed.

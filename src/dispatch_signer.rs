@@ -464,8 +464,7 @@ pub fn dispatch_resume(
 ///
 /// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
 /// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
-/// stays connected without a grant isn't in [`dispatch_enrolled_apps`] yet, and
-/// [`dispatch_revoke_app`] doesn't find it.
+/// stays connected without a grant is in [`dispatch_enrolled_apps`] by its App ID.
 ///
 /// After an error or an interruption, call it again: it finishes what it started. So does the next
 /// [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;
@@ -563,10 +562,15 @@ pub fn dispatch_app_enrolled(
 }
 
 /// The client IDs of the apps that approvals on this device enrolled for the identity
-/// `public_key` (z-base-32). They include an app that never used its approval, which the
-/// Homeserver doesn't list: [`dispatch_revoke_app`] disconnects it too. One whose revocation is
-/// under way isn't listed, nor is one whose approval isn't signed yet. Needs no secret key. An
-/// empty `store_key` means no store yet.
+/// `public_key` (z-base-32), or that a restore or take-over brought. They include an app that
+/// never used its approval, which the Homeserver doesn't list: [`dispatch_revoke_app`] disconnects
+/// it too. One whose revocation is under way isn't listed, nor is one whose approval isn't signed
+/// yet. Needs no secret key. An empty `store_key` means no store yet.
+///
+/// A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
+/// as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
+/// as `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client
+/// ID.
 #[uniffi::export]
 pub fn dispatch_enrolled_apps(
     public_key: String,
@@ -2936,7 +2940,13 @@ fn remember_app(
 ) -> Result<(), PubkyCoreError> {
     // Under the lock, so a revocation that found no signer never writes over it.
     let _kept = kept_lock();
-    record_app(store, identity, client_id, app_id, true)
+    record_app(store, identity, client_id, app_id, true)?;
+    // Its client is known now. Only a queued revocation still finds the app by its App ID.
+    let unnamed = unnamed_app(&app_id);
+    if client_id == unnamed || revoking(store, identity, &unnamed)? {
+        return Ok(());
+    }
+    drop_app(store, identity, &unnamed, app_id)
 }
 
 /// Record the App ID an approval is about to sign, unless the user is revoking the app or
@@ -3113,6 +3123,15 @@ fn forget_app(
     app_id: [u8; 16],
 ) -> Result<(), PubkyCoreError> {
     let _kept = kept_lock();
+    drop_app(store, identity, client_id, app_id)
+}
+
+fn drop_app(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: [u8; 16],
+) -> Result<(), PubkyCoreError> {
     let apps: Vec<[u8; 16]> = enrolled_apps(store, identity, client_id)?
         .into_iter()
         .filter(|kept| *kept != app_id)
@@ -3148,6 +3167,11 @@ fn unsigned_ns(identity: &str) -> String {
 
 fn unsigned_key(client_id: &str, app_id: &[u8; 16]) -> Vec<u8> {
     [app_id, client_id.as_bytes()].concat()
+}
+
+/// What an app that no client ID is known for is recorded by in place of one.
+fn unnamed_app(app_id: &[u8; 16]) -> String {
+    format!("dispatch-app:{}", zbase32_encode(app_id))
 }
 
 fn apps_ns(identity: &str) -> String {
@@ -6371,6 +6395,21 @@ mod tests {
             assert_eq!(posts.load(SeqCst), sent);
         }
         signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_client_id_that_names_another_app_id_keeps_its_own_app() {
+        let dir = std::env::temp_dir().join(format!("dispatch-names-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (app, other) = ([1; 16], [2; 16]);
+        // Clients choose their ID, and App IDs are public on the Homeserver.
+        let client_id = unnamed_app(&app);
+        remember_app(&store, "identity", &client_id, other).unwrap();
+        remember_app(&store, "identity", "to.bitkit", app).unwrap();
+        let known = enrolled_apps(&store, "identity", &client_id).unwrap();
+        assert_eq!(known, [other]);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

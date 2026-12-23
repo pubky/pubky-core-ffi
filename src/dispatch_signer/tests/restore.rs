@@ -175,6 +175,24 @@ impl Enrolled {
         dispatch_app_enrolled(client_id.into(), self.identity(), path, key).unwrap()
     }
 
+    /// What [`dispatch_enrolled_apps`] answers for it.
+    fn lists(&self, name: &str) -> Vec<String> {
+        let path = self.dir.join(name).to_str().unwrap().to_owned();
+        dispatch_enrolled_apps(self.identity(), path, "ab".repeat(32)).unwrap()
+    }
+
+    /// The user revokes the app `client_id` with the signer that `store` holds.
+    async fn revokes(
+        &self,
+        store: &Arc<SqliteStore>,
+        client_id: &str,
+    ) -> Result<bool, PubkyCoreError> {
+        let env = self.scripted.env(store);
+        let grants = || std::future::ready(Ok(self.grants.clone()));
+        let pieces = &mut Vec::new();
+        revoke_app(env, store, &self.keypair, client_id, grants, pieces).await
+    }
+
     pub(super) fn store(&self, name: &str) -> Arc<SqliteStore> {
         open_store(self.dir.join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap()
     }
@@ -1146,4 +1164,59 @@ async fn a_signed_approval_goes_on_only_while_this_install_signs_for_its_app() {
             enrolled.end().await;
         }
     }
+}
+
+#[tokio::test]
+async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_restore() {
+    let mut enrolled = Enrolled::new(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let later = enrolled.connect("later.example").await;
+    let [by_id, later_by_id] =
+        [enrolled.app_id, later].map(|app_id| format!("dispatch-app:{}", zbase32_encode(&app_id)));
+    // The user disconnected one offline, and that install was lost before it told the Dispatch. The
+    // other hasn't used its approval yet.
+    let grants = std::mem::take(&mut enrolled.grants);
+    assert!(enrolled.restored(&store, "lost").await.is_empty());
+    let mut listed = enrolled.lists("after");
+    listed.sort();
+    let mut expected = [by_id.clone(), later_by_id.clone()];
+    expected.sort();
+    assert_eq!(listed, expected);
+    assert!(enrolled.says_enrolled("after", &by_id));
+
+    // Once a grant names an app, the next call knows it by its client ID.
+    enrolled.grants = grants;
+    enrolled
+        .grants
+        .retain(|grant| grant.client_id == "later.example");
+    let signer = enrolled.open(&store).await.unwrap();
+    note_restored(&store, &identity, &signer, &enrolled.grants).unwrap();
+    let mut listed = enrolled.lists("after");
+    listed.sort();
+    assert_eq!(listed, [by_id.as_str(), "later.example"]);
+    signer.close().await.unwrap();
+
+    // A revocation that has to wait still finds the app when a grant names it meanwhile.
+    enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    let error = enrolled.revokes(&store, &by_id).await.unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    let mut grant = enrolled.grants[0].clone();
+    grant.client_id = "to.bitkit".into();
+    grant.capabilities = format!("{}:rw", app_record_path(&enrolled.app_id));
+    enrolled.grants.push(grant);
+    let mut signer = enrolled.open(&store).await.unwrap();
+    note_restored(&store, &identity, &signer, &enrolled.grants).unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    enrolled.assert_removed(&enrolled.app_id, "by its App ID");
+    assert_eq!(enrolled.lists("after"), ["later.example"]);
+
+    assert!(enrolled.revokes(&store, "later.example").await.unwrap());
+    enrolled.assert_removed(&later, "by its client ID");
+    assert!(enrolled.lists("after").is_empty());
+    enrolled.end().await;
 }

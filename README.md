@@ -153,7 +153,8 @@ must be a retained HTTP(S) inbox ending in `/inbox` or `/inbox/`.
 
 A shop's label (`paykit_request:<label>`) belongs to one connected app. A
 request of another app for the same label is refused with
-`dispatch-refused/label-taken: <client ID of the connected app>`. The user
+`dispatch-refused/label-taken: <client ID of the connected app>`, or its
+`dispatch-app:<App ID>` when only that is known. The user
 revokes that app first, with `dispatch_revoke_app`. It may never have used
 its approval, and the Homeserver doesn't list it then:
 `dispatch_enrolled_apps` does. Until the Dispatch took that revocation, the
@@ -264,8 +265,9 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
   that the user has to connect again. Apps are found by their active Homeserver grants: one
   without a grant is revoked too, and neither list can name it. One that stays connected
-  without a grant isn't in `dispatch_enrolled_apps` yet, and `dispatch_revoke_app`
-  doesn't find it.
+  without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
+  approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
+  `dispatch_revoke_app` takes that entry in place of a client ID.
 - The code `restore` means that trying again later doesn't help by itself: the signer's
   records are damaged, hold an alarm or are in the middle of another step, or the
   Dispatch needs a newer signer or doesn't serve the account as the signed copies say.
