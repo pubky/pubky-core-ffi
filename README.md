@@ -156,9 +156,13 @@ request of another app for the same label is refused with
 `dispatch-refused/label-taken: <client ID of the connected app>`. The user
 revokes that app first, with `dispatch_revoke_app`. It may never have used
 its approval, and the Homeserver doesn't list it then:
-`dispatch_enrolled_apps` does. After a recovery with the identity key alone,
-the signer may not know the labels of the apps connected before, and such a
-request isn't refused.
+`dispatch_enrolled_apps` does. An app that already has the label can always
+renew with it. After a recovery with the identity key alone, the signer may not
+know the labels of the apps connected before, and such a request isn't refused.
+
+The label protects against another shop, not against a wallet: an app with plain
+`paykit_request` can ask for payments under every label, a shop's included. The
+user's own wallet needs that, so such a request is allowed.
 
 The signer sends one encrypted approval up to 2,048 bytes. For larger
 approvals it posts the pieces first, then the encrypted index. It saves the

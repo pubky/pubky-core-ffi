@@ -53,7 +53,7 @@ pub(super) use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AddOutcome, Alert, AppReview, AppStanding, ApprovalConsent, ApprovedRequest,
+    AddOutcome, Alert, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest,
     FirstEnrollmentStop, Homeserver, IdentityKeyring, IdentitySecret, Protocols, Refusal,
     SecretVault, Signer, SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
 };
@@ -824,17 +824,6 @@ async fn approve_open(
             stop_if_revoking(store, identity, request, pieces).map_err(pending_error)?;
             kept.consent = Some(review.consent());
             save_pending(store, identity, &request.hash, &kept).map_err(pending_error)?;
-            // Before signing: an approval that lists the app and then fails must still be
-            // found when the user revokes it.
-            if let Err(error) =
-                remember_app_to_sign(store, identity, &request.auth.client_id, review.app_id)
-            {
-                if is_refusal(&error) {
-                    mark_revoked(store, identity, &[review.app_id]).map_err(pending_error)?;
-                    drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-                }
-                return Err(pending_error(error));
-            }
             approve(signer, store, identity, request, &kept, review, pieces).await?
         }
     };
@@ -1041,17 +1030,9 @@ async fn resume_one(
                 kept.consent = Some(review.consent());
                 kept.replaces_sent = false;
                 let _kept = kept_lock();
+                stop_revoked(store, identity, request).map_err(pending_error)?;
                 put_pending_as_read(store, identity, &request.hash, &read, &kept)
                     .map_err(pending_error)?;
-            }
-            if let Err(error) =
-                remember_app_to_sign(store, identity, &request.auth.client_id, review.app_id)
-            {
-                if is_refusal(&error) {
-                    mark_revoked(store, identity, &[review.app_id]).map_err(pending_error)?;
-                    drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-                }
-                return Err(pending_error(error));
             }
             let approved = approve(signer, store, identity, request, &kept, review, pieces).await?;
             return deliver(
@@ -1081,7 +1062,8 @@ async fn resume_one(
 }
 
 /// Sign the reviewed approval. A refusal here may clear up (the clock, a held claim, records
-/// behind), so the approval stays kept for [`dispatch_resume`], except a changed review.
+/// behind), so the approval stays kept for [`dispatch_resume`], except a changed review and a
+/// label another app holds.
 async fn approve(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
@@ -1095,6 +1077,17 @@ async fn approve(
         drop_pending(store, identity, &request.hash).map_err(pending_error)?;
         forget_unlisted(signer, store, identity, request)?;
         return Err(refused(REFUSED_LABEL_TAKEN, &holder));
+    }
+    let (client_id, app_id) = (&request.auth.client_id, review.app_id);
+    let known = enrolled_apps(store, identity, client_id).map_err(pending_error)?;
+    // Before signing: an approval that lists the app and then fails must still be found when
+    // the user revokes it.
+    if let Err(error) = remember_app_to_sign(store, identity, client_id, app_id) {
+        if is_refusal(&error) {
+            mark_revoked(store, identity, &[app_id]).map_err(pending_error)?;
+            drop_pending(store, identity, &request.hash).map_err(pending_error)?;
+        }
+        return Err(pending_error(error));
     }
     let renews = review.renews;
     // The signer reads from the network before it signs.
@@ -1111,33 +1104,41 @@ async fn approve(
         Ok(approved) => Ok(approved),
         Err(error) if ends_approval(&error, renews) => {
             drop_pending(store, identity, &request.hash).map_err(pending_error)?;
-            forget_unlisted(signer, store, identity, request)?;
+            if renews && !known.contains(&app_id) {
+                // Another client's app: this one got no certificate for it.
+                forget_app(store, identity, client_id, app_id)?;
+            } else {
+                forget_unlisted(signer, store, identity, request)?;
+            }
             Err(review_error(error))
         }
         Err(error) => Err(signer_error(error)),
     }
 }
 
-/// The client ID of another connected app that holds a label `request` asks for. Payers tell
-/// shops apart by the label, so only one app may hold it. An app the user revoked holds nothing,
-/// even while its revocation still waits for the Dispatch.
+/// The client ID of another connected app that holds a label `request` asks for and its own app
+/// doesn't hold yet. Payers tell shops apart by the label, so only one app may get it. An app the
+/// user revoked holds nothing, even while its revocation still waits for the Dispatch. Plain
+/// `paykit_request` counts as no label, though its app may ask for payments under each: the
+/// user's own wallet needs it.
 fn label_holder(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &AppRequestBody,
 ) -> Result<Option<String>, PubkyCoreError> {
-    let apps = signer.apps().map_err(signer_error)?;
-    for app in apps {
-        let holds = app.app_id != request.app_id
-            && app.standing == AppStanding::Listed
-            && app.cert.is_some_and(|cert| {
-                let mut held = cert.body().scopes.iter();
-                held.any(|scope| {
-                    scope.starts_with(LABELLED_REQUEST) && request.scopes.contains(scope)
-                })
-            });
-        if holds && !revoked(store, identity, &app.app_id)? {
+    let mut apps = signer.apps().map_err(signer_error)?;
+    apps.retain(|app| app.standing == AppStanding::Listed);
+    let holds = |app: &AppSummary, label: &String| {
+        let cert = app.cert.as_ref();
+        cert.is_some_and(|cert| cert.body().scopes.contains(label))
+    };
+    let own = apps.iter().find(|app| app.app_id == request.app_id);
+    let mut asked = request.scopes.clone();
+    asked.retain(|scope| scope.starts_with(LABELLED_REQUEST));
+    asked.retain(|label| !own.is_some_and(|own| holds(own, label)));
+    for app in &apps {
+        if asked.iter().any(|label| holds(app, label)) && !revoked(store, identity, &app.app_id)? {
             let known = scan_all(store, &apps_ns(identity))?
                 .into_iter()
                 .find(|(_, app_ids)| app_ids.as_chunks::<16>().0.contains(&app.app_id))
@@ -5297,6 +5298,68 @@ mod tests {
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_is_refused_only_for_a_label_the_app_does_not_hold_yet() {
+        use pubky_dispatch_core::keys::AppKeys;
+
+        const TAKEN: &str = "dispatch-refused/label-taken: other.example";
+        let (relay, _) = loopback_relay().await;
+        let link = |keys: &AppKeys, client: &str, scopes: &[&str]| {
+            let (link, _) = app_link(keys, client, scopes);
+            link.replace("https://httprelay.pubky.app/inbox/", &relay)
+        };
+        let dir = std::env::temp_dir().join(format!("dispatch-renew-test-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+        let store = open_store(&path, &key).unwrap();
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let enrolled =
+            || dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
+        let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
+        let [shop, twin, other] = [(); 3].map(|()| AppKeys::generate().unwrap());
+        let label = ["paykit_request:n4d8qk2r7xwbz3tc", SHOP[1], SHOP[2]];
+        for (keys, client, scopes) in [
+            (&shop, "shop.example", &SHOP),
+            (&other, "other.example", &label),
+        ] {
+            confirm_and_approve(&mut signer, &keypair, &store, &link(keys, client, scopes))
+                .await
+                .unwrap();
+            join(&dispatch, keys, &signer);
+        }
+        // The shop's label under other keys, signed before a label belonged to one app.
+        let request = EnrollmentRequest::parse(&link(&twin, "shop.example", &SHOP)).unwrap();
+        let review = signer.review(&request.signed, &request.auth).unwrap();
+        signer.approve(review).await.unwrap();
+        signer.claim_delivered(&request.hash).await.unwrap();
+        join(&dispatch, &twin, &signer);
+
+        // Both renew with it.
+        for keys in [&shop, &twin] {
+            let renewal = link(keys, "shop.example", &SHOP);
+            confirm_and_approve(&mut signer, &keypair, &store, &renewal)
+                .await
+                .unwrap();
+            join(&dispatch, keys, &signer);
+        }
+        // Another shop's label is refused, and so is a renewal before the app used the last one.
+        // The client that asked for it isn't enrolled.
+        let unused = link(&shop, "shop.example", &SHOP);
+        confirm_and_approve(&mut signer, &keypair, &store, &unused)
+            .await
+            .unwrap();
+        for (scopes, code) in [(&label, TAKEN), (&SHOP, "dispatch-refused/request: ")] {
+            let renewal = link(&shop, "new.example", scopes);
+            let refused = confirm_and_approve(&mut signer, &keypair, &store, &renewal).await;
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains(code), "{error}");
+            assert_eq!(enrolled(), ["other.example", "shop.example"]);
+        }
+        signer.close().await.unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
