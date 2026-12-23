@@ -501,19 +501,23 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_derive_grant_encryption_key() != 46496:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 49558:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_app_enrolled() != 21008:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 22111:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 41597:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 46676:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_restore() != 44749:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 24852:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 33718:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 20355:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_take_over_signing() != 5412:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -932,6 +936,15 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_restore.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_restore.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_resume.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -955,6 +968,14 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_revoke_app.restype = ctypes.c_int8
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_take_over_signing.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_take_over_signing.restype = _UniffiRustBuffer
 _UniffiLib.uniffi_pubkycore_fn_func_generate_mnemonic_phrase.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -1583,6 +1604,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps.restype = ctype
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_restore.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_restore.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_resume.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_resume.restype = ctypes.c_uint16
@@ -1592,6 +1616,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_review_request.restype = ctyp
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_revoke_app.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_revoke_app.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_take_over_signing.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_take_over_signing.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_generate_mnemonic_phrase.restype = ctypes.c_uint16
@@ -4418,6 +4445,9 @@ def dispatch_app_enrolled(client_id: "str",public_key: "str",store_dir: "str",st
     Whether an approval on this device enrolled the app `client_id` for the identity
     `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
     [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
+
+    While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
+    is `true` for every app: [`dispatch_revoke_app`] finds out.
     """
 
     _UniffiConverterString.check_lower(client_id)
@@ -4494,7 +4524,9 @@ def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> 
     first approval. Keep it in device-only secure storage beside `store_key`: if the records in
     `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
     The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-    padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
+    padding: decode both and compare the bytes. Read it again after each approval, and after
+    [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
+    new ID. Sends nothing.
     """
 
     _UniffiConverterString.check_lower(secret_key)
@@ -4509,12 +4541,69 @@ def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> 
         _UniffiConverterString.lower(store_key)))
 
 
+def dispatch_restore(secret_key: "str",store_dir: "str",store_key: "str",remembered: "typing.Optional[str]",confirmed: "typing.Union[object, typing.Optional[str]]" = _DEFAULT) -> "str":
+    """
+    Have this install sign for the identity of `secret_key` again after its records got lost, for
+    example by a reinstall. Call it as part of the user's own action, which confirms it: restoring
+    the identity in this app, or signing in with it.
+
+    It restores only when the newest `identity.json` names `remembered`, the ID that
+    [`dispatch_install_id`] gave before, or this install. The signer's backup is used. Only when that
+    is missing, unreadable or still stale at a second try does it go on with the identity key alone.
+    That can revoke connected apps, and then it asks first.
+
+    Returns JSON:
+    - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
+    `other` when another install signs for the identity and nothing was done; or `none` when the
+    identity has no Dispatch account, or one that only the next approval sets up;
+    - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
+    until the user connects them again;
+    - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
+    as `confirmed` once the user accepted that. It is good for exactly what was shown: if the
+    account or `lost` changed since, the answer is `confirm` again, with what would be lost now.
+
+    An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
+    `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
+    stays connected without a grant isn't in [`dispatch_enrolled_apps`] yet, and
+    [`dispatch_revoke_app`] doesn't find it.
+
+    After an error or an interruption, call it again: it finishes what it started. So does the next
+    [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;
+    `reconnect` then comes with the next call of this one. After `signing`, read
+    [`dispatch_install_id`] again.
+    """
+
+    _UniffiConverterString.check_lower(secret_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    _UniffiConverterOptionalString.check_lower(remembered)
+    
+    if confirmed is _DEFAULT:
+        confirmed = None
+    _UniffiConverterOptionalString.check_lower(confirmed)
+    
+    return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_restore,
+        _UniffiConverterString.lower(secret_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key),
+        _UniffiConverterOptionalString.lower(remembered),
+        _UniffiConverterOptionalString.lower(confirmed)))
+
+
 def dispatch_resume(secret_key: "str",store_dir: "str",store_key: "str") -> "int":
     """
     Finish the approvals of this identity that were confirmed but not delivered, then run the
     signer's periodic work (signer host guide 2.14, 3.1, 3.2). Returns how many approvals it
     delivered. Call it at each start and from time to time. An empty `store_key` means no store
     yet: nothing to do, and nothing is created.
+
+    An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
+    identity with a [`dispatch_install_id`], success also says that this install signs for it: while
+    another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
+    the identity ended before that, success only says that nothing is left to do until the next one.
     """
 
     _UniffiConverterString.check_lower(secret_key)
@@ -4559,6 +4648,9 @@ def dispatch_revoke_app(client_id: "str",secret_key: "str",store_dir: "str",stor
     whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
     refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
     then the app stays enrolled, and the user revokes it where the identity is managed.
+
+    Revoke the app's Homeserver grants only after a result or a `dispatch-pending` error. After any
+    other error nothing may be kept, and an unfinished restore needs the grants to know the app.
     """
 
     _UniffiConverterString.check_lower(client_id)
@@ -4574,6 +4666,34 @@ def dispatch_revoke_app(client_id: "str",secret_key: "str",store_dir: "str",stor
         _UniffiConverterString.lower(secret_key),
         _UniffiConverterString.lower(store_dir),
         _UniffiConverterString.lower(store_key)))
+
+
+def dispatch_take_over_signing(secret_key: "str",store_dir: "str",store_key: "str",confirmed: "typing.Union[object, typing.Optional[str]]" = _DEFAULT) -> "str":
+    """
+    Take the identity of `secret_key` over from the app or device that signs for it now. That one
+    stops signing, and the apps the user connected stay connected, unless the answer is `confirm`.
+    Call it only as the user's own action, which confirms it.
+
+    Also the way on after `other-signer`, `first-account-present` and `first-enrollment-changed`.
+    It goes on, answers and is called again like [`dispatch_restore`], except that `state` is never
+    `other`.
+    """
+
+    _UniffiConverterString.check_lower(secret_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    if confirmed is _DEFAULT:
+        confirmed = None
+    _UniffiConverterOptionalString.check_lower(confirmed)
+    
+    return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_take_over_signing,
+        _UniffiConverterString.lower(secret_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key),
+        _UniffiConverterOptionalString.lower(confirmed)))
 
 
 def generate_mnemonic_phrase() -> "typing.List[str]":
@@ -5151,9 +5271,11 @@ __all__ = [
     "dispatch_approve_request",
     "dispatch_enrolled_apps",
     "dispatch_install_id",
+    "dispatch_restore",
     "dispatch_resume",
     "dispatch_review_request",
     "dispatch_revoke_app",
+    "dispatch_take_over_signing",
     "generate_mnemonic_phrase",
     "generate_mnemonic_phrase_and_keypair",
     "generate_secret_key",

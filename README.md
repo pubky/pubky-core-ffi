@@ -217,10 +217,10 @@ new enrollment too. A revoked App ID cannot be reused.
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app` and
-`dispatch_install_id` let a signer app approve an app's Pubky Dispatch enrollment
-carried by a Pubky Auth link (Paykit). Their doc comments in
-`src/dispatch_signer.rs` say what each does.
+`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app`,
+`dispatch_install_id`, `dispatch_restore` and `dispatch_take_over_signing` let a
+signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth link
+(Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
@@ -232,8 +232,8 @@ carried by a Pubky Auth link (Paykit). Their doc comments in
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-held`,
   `first-enrollment-expired`, `first-enrollment-changed`,
-  `first-account-present`, `other-signer` or `label-taken`. Show the user why;
-  no approval is kept.
+  `first-account-present`, `other-signer`, `label-taken` or `restore`. Show the user
+  why; no approval is kept.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -246,9 +246,39 @@ carried by a Pubky Auth link (Paykit). Their doc comments in
   approval without counting it as delivered, and keeps it past its hour: only
   revoking the app removes it.
 - After `first-enrollment-held`, approving again tries the first enrollment once
-  more. `first-enrollment-expired`, `first-enrollment-changed`,
-  `first-account-present` and `other-signer` don't clear up on this device yet:
-  tell the user instead of offering the approval again.
+  more. `first-enrollment-expired` doesn't clear up on this device yet: tell the
+  user instead of offering the approval again. After `first-enrollment-changed`,
+  `first-account-present` and `other-signer`, this device can only approve once the
+  user has it take over, or once `dispatch_restore` brought its own signer back.
+- `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
+  by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
+  `identity.json` names that ID, and returns `other` for a pubky that another app or
+  device signs for. The connected apps stay connected as long as the signer's backup
+  can be used. After an error or an interruption, call it again; it finishes what it
+  started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
+  names the apps to connect again. After `signing`, read `dispatch_install_id` again.
+- `confirm` means that the backup can't be used, that going on revokes connected
+  apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
+  accepted that, call again with `survey` as `confirmed`; if the account or `lost`
+  changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
+  that the user has to connect again. Apps are found by their active Homeserver grants: one
+  without a grant is revoked too, and neither list can name it. One that stays connected
+  without a grant isn't in `dispatch_enrolled_apps` yet, and `dispatch_revoke_app`
+  doesn't find it.
+- The code `restore` means that trying again later doesn't help by itself: the signer's
+  records are damaged, hold an alarm or are in the middle of another step, or the
+  Dispatch needs a newer signer or doesn't serve the account as the signed copies say.
+  A Dispatch that is busy or fails for a moment can give the same answer, so let the
+  user try again later all the same.
+- `dispatch_take_over_signing` has this device sign for a pubky that another app or
+  device signs for, and is otherwise like `dispatch_restore`. Call it only when the
+  user asks for it: the other one stops, and learns it with `other-signer`. Two
+  installs that take over by themselves would take the pubky from each other again and
+  again.
+- When `dispatch_resume` succeeds for a pubky that has a `dispatch_install_id`, this
+  device signs for it, also when that run finished a take-over. The exception is a first
+  approval that ended before it enrolled the pubky: only the next approval goes on with
+  that, and `dispatch_restore` answers `none` until then.
 - `other-signer` means that another app or device signs for the pubky. After
   `first-enrollment-changed` that is likely but not certain: the Dispatch also
   answers so when its accounts were replaced and nobody signs for the pubky.
@@ -265,6 +295,11 @@ carried by a Pubky Auth link (Paykit). Their doc comments in
   it. Never pick grants to revoke by `client_id` and time: a newer approval of the
   same app can have the same `issued_at`. The user revokes such a grant like any
   other in the list. The revoked approval's App ID stays revoked at the Dispatch.
+- Go on with the Homeserver grants only after a result of `dispatch_revoke_app` or an
+  error that starts with `dispatch-pending/`. After any other error the app keeps its
+  access, so let the user try again. While a restore or take-over is unfinished, only the
+  grants tell which apps are the client's, and `dispatch_app_enrolled` answers `true` for
+  every app until then: `dispatch_revoke_app` finds out.
 - `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
   user revokes it on the device or in the app that manages the pubky. The
   revocation stays kept here. `dispatch_resume` returns the same refusal until

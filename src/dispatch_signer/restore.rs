@@ -1,0 +1,647 @@
+//! Making this install the identity's signer, for [`dispatch_restore`] and
+//! [`dispatch_take_over_signing`] (Dispatch account binding 3 and spec 12.8, signer host guide 2.1
+//! and 2.13).
+
+use pubky::GrantManager;
+use pubky_dispatch_core::enc::zbase32_decode;
+use pubky_dispatch_core::records::{app_record_path, SIGNER_BACKUP_PATH};
+use pubky_dispatch_signer::{
+    AppFate, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey, RestoreConfirmed,
+};
+
+use super::*;
+
+/// The App IDs that recoveries with the key alone revoked, 16 bytes each, by identity, until their
+/// clients are connected again.
+const LOST_NS: &str = "pubky-core-ffi/dispatch-lost";
+/// Those that the recovery under way revokes, or none for a restore from the backup, by identity.
+/// It stays after an interruption, for whichever call finds this install signing.
+pub(super) const RESTORING_NS: &str = "pubky-core-ffi/dispatch-restoring";
+
+/// Which install's place this one may take, besides its own.
+#[derive(Clone, Debug)]
+pub(super) enum Replaces {
+    /// The one with this ID: this install, before its records got lost.
+    Remembered(Option<String>),
+    /// Any, because the user asked for it.
+    Any,
+}
+
+/// Who signs for the identity after [`restore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Signs {
+    /// Nobody: the identity has no Dispatch account.
+    None,
+    /// Another install, as before.
+    Other,
+    This,
+    /// Whoever did before: going on revokes the apps `lost`, once the user confirmed that. The
+    /// next call takes `survey` for their answer.
+    Losing {
+        lost: Vec<[u8; 16]>,
+        survey: String,
+    },
+}
+
+/// The Homeserver for one [`restore`]. It gives the signer only the backup that the survey before
+/// read: another install that took over since wrote its own, and the next survey names it.
+struct SurveyedBackup {
+    home: Arc<dyn Homeserver>,
+    seen: std::sync::Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    surveyed: Option<Vec<u8>>,
+    /// The next read is the restore's.
+    restoring: bool,
+    changed: bool,
+}
+
+impl SurveyedBackup {
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        let seen = self.seen.lock();
+        seen.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Homeserver for SurveyedBackup {
+    fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        let read = self.home.get(path);
+        if path != SIGNER_BACKUP_PATH {
+            return read;
+        }
+        Box::pin(async move {
+            let backup = read.await?;
+            let mut seen = self.seen();
+            if !std::mem::take(&mut seen.restoring) {
+                seen.surveyed.clone_from(&backup);
+            } else if seen.surveyed != backup {
+                seen.changed = true;
+                let changed = "the signer's backup changed after the survey";
+                return Err(TransportError::Other(changed.into()));
+            }
+            Ok(backup)
+        })
+    }
+    fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.home.put(path, bytes)
+    }
+    fn delete(&self, path: &str) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.home.delete(path)
+    }
+}
+
+/// The whole of both calls, with their sign-in to the Homeserver.
+pub(super) async fn restore_signer(
+    secret_key: String,
+    store_dir: String,
+    store_key: String,
+    replaces: Replaces,
+    confirmed: Option<String>,
+) -> Result<String, PubkyCoreError> {
+    let keypair = keypair(&secret_key)?;
+    let store = open_store(&store_dir, &store_key)?;
+    let identity = keypair.public_key().z32();
+    let home = Arc::new(RootHomeserver::new(keypair.clone()));
+    let mut signer = None;
+    let outcome = async {
+        // Read first: they say which client each app belongs to, for its later revocation.
+        let grants = active_grants(&home).await?;
+        let env = signer_env(&store, &home)?;
+        let confirmed = confirmed.as_deref();
+        let signs = restore(
+            &mut signer,
+            &env,
+            &store,
+            &keypair,
+            &replaces,
+            &grants,
+            confirmed,
+        )
+        .await?;
+        let answer = match (signs, &signer) {
+            (Signs::This, Some(signer)) => {
+                let reconnect = note_restored(&store, &identity, signer, &grants)?;
+                serde_json::json!({ "state": "signing", "reconnect": reconnect })
+            }
+            (Signs::Losing { lost, survey }, _) => {
+                let lost = owners(&grants, &lost);
+                serde_json::json!({
+                    "state": "confirm", "reconnect": [], "lost": lost, "survey": survey,
+                })
+            }
+            (Signs::Other, _) => serde_json::json!({ "state": "other", "reconnect": [] }),
+            _ => serde_json::json!({ "state": "none", "reconnect": [] }),
+        };
+        Ok(answer.to_string())
+    }
+    .await;
+    match signer {
+        Some(signer) => close(signer, home, &store, &identity, outcome).await,
+        None => {
+            sign_out(home).await;
+            outcome
+        }
+    }
+}
+
+pub(super) async fn active_grants(home: &RootHomeserver) -> Result<Vec<GrantInfo>, PubkyCoreError> {
+    let session = home.session().await.map_err(SignerError::Homeserver);
+    let grants = GrantManager::new(session.map_err(signer_error)?);
+    let grants = grants.list().await.map_err(sdk_error);
+    grants.map_err(pending_error)
+}
+
+/// Before any other work with the signer: finish a call of [`restore_signer`] that was interrupted.
+/// Its caller may never repeat it.
+pub(super) async fn finish_restored(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &mut Signer,
+    grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
+) -> Result<(), PubkyCoreError> {
+    if !restoring(store, identity, signer)? {
+        return Ok(());
+    }
+    let resumed = go_on(signer, store, identity, true).await?;
+    // Another install took over since the recovery ended: the user manages the apps there. Those it
+    // revoked are still named, should this install sign again.
+    if signer.pending_key_recovery().is_none()
+        && matches!(signer.status(), SignerStatus::ManagedBy { .. })
+    {
+        put_apps(LOST_NS, store, identity, Some(&lost_apps(store, identity)?))?;
+        end_unfinished(store, identity, true)?;
+    }
+    resumed.map_err(signer_error)?;
+    if signer.status() == SignerStatus::Signing {
+        note_restored(store, identity, signer, &grants().await?)?;
+    }
+    Ok(())
+}
+
+/// Whether a call of [`restore_signer`] began and none has finished since.
+pub(super) fn unfinished(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCoreError> {
+    Ok(apps_in(RESTORING_NS, store, identity)?.is_some())
+}
+
+/// Whether a call of [`restore_signer`] was interrupted once the signer's records had it. Until it
+/// is finished, the clients of the apps it took over aren't known.
+pub(super) fn restoring(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &Signer,
+) -> Result<bool, PubkyCoreError> {
+    let begun = signer.status() == SignerStatus::Signing || signer.pending_key_recovery().is_some();
+    Ok(begun && unfinished(store, identity)?)
+}
+
+/// Nothing of an unfinished call goes on, and the user may leave it at that. Only a revocation that
+/// waits for one that was `interrupted` before goes on waiting until a restore is finished: before
+/// that nobody knows whether its app is still enrolled.
+fn end_unfinished(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    interrupted: bool,
+) -> Result<(), PubkyCoreError> {
+    let _kept = kept_lock();
+    let waits =
+        interrupted && unfinished(store, identity)? && !revoking_apps(store, identity)?.is_empty();
+    // It revokes no app any more.
+    let lost: Option<&[[u8; 16]]> = waits.then_some(&[]);
+    put_apps(RESTORING_NS, store, identity, lost)
+}
+
+/// Finish the signer's own work and, when that is `restoring`, what an uninterrupted recovery with
+/// the key alone ends with: the lost apps go from the Dispatch, and only then the signer can write
+/// its backup. A recovery that no longer fits the account hasn't signed anything: it is ended, and
+/// the signer stands where it did before.
+async fn go_on(
+    signer: &mut Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    restoring: bool,
+) -> Result<Result<(), SignerError>, PubkyCoreError> {
+    let recovering = signer.pending_key_recovery().is_some();
+    let mut resumed = signer.resume().await;
+    if resumed.as_ref().is_err_and(outdated) {
+        // Unless the signer ended it itself.
+        if signer.pending_key_recovery().is_some() {
+            let confirmed = UserConfirmed::shown_and_confirmed();
+            if let Err(error) = signer.cancel_key_recovery(confirmed).await {
+                return Ok(Err(error));
+            }
+        }
+        if recovering {
+            end_unfinished(store, identity, true)?;
+        }
+        resumed = signer.resume().await;
+    }
+    if resumed.is_ok() && restoring && signer.status() == SignerStatus::Signing {
+        resumed = signer.complete_removals().await.map(|_| ());
+    }
+    Ok(resumed)
+}
+
+/// Make the signer in `here`, or a new one put there, the identity's signer in place of the one
+/// `replaces` allows, or of itself. `here` stays empty as long as this store holds no records.
+/// `confirmed` is the survey whose losses the user accepted, with the names that `grants` gave them.
+pub(super) async fn restore(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    replaces: &Replaces,
+    grants: &[GrantInfo],
+    confirmed: Option<&str>,
+) -> Result<Signs, PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    let interrupted = unfinished(store, identity)?;
+    let signs = make_signer(here, env, store, keypair, replaces, grants, confirmed).await?;
+    if signs != Signs::This {
+        end_unfinished(store, identity, interrupted)?;
+    }
+    Ok(signs)
+}
+
+/// The work of [`restore`]. It notes what an interruption leaves unfinished.
+async fn make_signer(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    replaces: &Replaces,
+    grants: &[GrantInfo],
+    confirmed: Option<&str>,
+) -> Result<Signs, PubkyCoreError> {
+    let backup = Arc::new(SurveyedBackup {
+        home: env.homeserver.clone(),
+        seen: Default::default(),
+    });
+    let mut env = env.clone();
+    env.homeserver = backup.clone();
+    let env = &env;
+    let identity = &keypair.public_key().z32();
+    *here = match Signer::open(env.clone(), keyring(keypair)?).await {
+        Ok(signer) => Some(signer),
+        Err(SignerError::Refused(Refusal::NotSetUp)) => None,
+        Err(error) => return Err(restore_error(error)),
+    };
+    let mut resumed = Ok(());
+    if let Some(signer) = here {
+        // Restoring enrolls nobody: that takes an approval.
+        if matches!(replaces, Replaces::Remembered(_)) && enrolls_first(signer) {
+            return Ok(Signs::None);
+        }
+        let restoring = restoring(store, identity, signer)?;
+        resumed = go_on(signer, store, identity, restoring).await?;
+    }
+    // The recovery it ended was all that this store held.
+    if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {
+        if let Some(signer) = here.take() {
+            signer.close().await.map_err(restore_error)?;
+        }
+    }
+    let signing = match here {
+        None => false,
+        Some(signer) => match signer.status() {
+            // Its own work comes first. Whether it still is the signer, the survey says.
+            SignerStatus::Signing => {
+                resumed.map_err(restore_error)?;
+                true
+            }
+            SignerStatus::ManagedBy { .. }
+            | SignerStatus::FirstAccountPresent
+            | SignerStatus::RecordsBehind { .. } => {
+                // The interrupted recovery comes before a new one: it knows which apps it revokes.
+                if signer.pending_key_recovery().is_some() {
+                    resumed.map_err(restore_error)?;
+                }
+                false
+            }
+            _ => {
+                if matches!(replaces, Replaces::Any) && first_enrollment_changed(signer) {
+                    return take_over_first_enrollment(signer, store, identity, grants, confirmed)
+                        .await;
+                }
+                return Err(stopped(signer, resumed.err()));
+            }
+        },
+    };
+    let own = here.as_ref().map(Signer::install_id);
+    let may_replace = |survey: &KeyRecoverySurvey| {
+        let named = match replaces {
+            Replaces::Remembered(id) => *id == Some(hex::encode(survey.signer)),
+            Replaces::Any => true,
+        };
+        named || own == Some(survey.signer)
+    };
+    let (mut stale, mut changed, mut key_alone) = (false, false, false);
+    loop {
+        let survey = match survey(here, env, keypair).await? {
+            Ok(survey) if signing && own == Some(survey.signer) => return Ok(Signs::This),
+            Ok(survey) if may_replace(&survey) => survey,
+            Ok(_) => return Ok(Signs::Other),
+            Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::NoCopy))) => {
+                return Ok(Signs::None);
+            }
+            Err(error) => return Err(restore_error(error)),
+        };
+        // The backup loses no app. Only when there is none to use, the key alone goes on.
+        let (accepted, lost) = if key_alone {
+            let lost = lost_in(&survey);
+            if let Some(losing) = unconfirmed(&survey, &lost, grants, confirmed) {
+                return Ok(losing);
+            }
+            let accepted = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
+            (accepted.into(), lost)
+        } else {
+            (UserConfirmed::shown_and_confirmed().into(), Vec::new())
+        };
+        put_apps(RESTORING_NS, store, identity, Some(&lost))?;
+        backup.seen().restoring = true;
+        let restored = carry_out(here, env, keypair, accepted).await?;
+        let other_backup = {
+            let mut seen = backup.seen();
+            seen.restoring = false;
+            std::mem::take(&mut seen.changed)
+        };
+        match restored {
+            Ok(()) => return Ok(Signs::This),
+            Err(error) if !changed && (other_backup || survey_changed(&error)) => changed = true,
+            // Another delivery may have been under way: read both once more.
+            Err(SignerError::Refused(Refusal::StaleBackup)) if !key_alone && !stale => {
+                stale = true;
+            }
+            Err(SignerError::Refused(
+                Refusal::NoBackup | Refusal::UnreadableBackup | Refusal::StaleBackup,
+            )) if !key_alone => key_alone = true,
+            Err(error) => return Err(restore_error(error)),
+        }
+    }
+}
+
+/// The apps that a recovery with the key alone revokes, because nobody has their certificates any
+/// more.
+fn lost_in(survey: &KeyRecoverySurvey) -> Vec<[u8; 16]> {
+    let lost = |fate: &AppFate| *fate == AppFate::CertificateNotFound;
+    let apps = survey.apps.iter().filter(|(_, fate)| lost(fate));
+    apps.map(|(app_id, _)| *app_id).collect()
+}
+
+/// The answer before `lost` are lost, unless the user accepted that for exactly this survey and the
+/// client IDs that `grants` give them.
+///
+/// The signer host guide (2.13, 3.10) has the host show the whole survey: the service, the install
+/// that stops signing, and what becomes of each app. This contract is simpler on purpose. The user
+/// asked for this device to sign, which already says that the other one stops, so they are asked
+/// only about the apps they would lose, and not at all when there are none.
+fn unconfirmed(
+    survey: &KeyRecoverySurvey,
+    lost: &[[u8; 16]],
+    grants: &[GrantInfo],
+    confirmed: Option<&str>,
+) -> Option<Signs> {
+    // Its debug text has every field, the signer's own digest of the survey among them. The names
+    // are what the user reads, and a grant can come or go without a change at the Dispatch.
+    let shown = format!("{survey:?}{:?}", owners(grants, lost));
+    let survey = blake3::hash(shown.as_bytes()).to_string();
+    let accepted = lost.is_empty() || confirmed == Some(survey.as_str());
+    let lost = lost.to_vec();
+    (!accepted).then_some(Signs::Losing { lost, survey })
+}
+
+/// This install's own first enrollment met an account that another one had set up meanwhile.
+fn first_enrollment_changed(signer: &Signer) -> bool {
+    let reason = FirstEnrollmentStop::Changed;
+    signer.status() == SignerStatus::FirstEnrollmentHeld
+        && signer
+            .alerts()
+            .contains(&Alert::FirstEnrollmentHeld { reason })
+}
+
+/// The signer drops such a first enrollment only together with the restore of that account.
+async fn take_over_first_enrollment(
+    signer: &mut Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    grants: &[GrantInfo],
+    confirmed: Option<&str>,
+) -> Result<Signs, PubkyCoreError> {
+    let origin = signer.first_enrollment_origin().map_err(signer_error)?;
+    let origin = origin.map(str::to_owned).ok_or_else(no_dispatch)?;
+    let mut changed = false;
+    loop {
+        let shown = signer.survey_first_enrollment_restore(&origin).await;
+        let shown = shown.map_err(restore_error)?;
+        let lost = lost_in(&shown.recovery);
+        if let Some(losing) = unconfirmed(&shown.recovery, &lost, grants, confirmed) {
+            return Ok(losing);
+        }
+        put_apps(RESTORING_NS, store, identity, Some(&lost))?;
+        let accepted = UserConfirmed::shown_and_confirmed();
+        match signer.restore_first_enrollment(&shown, &[], accepted).await {
+            Ok(()) => return Ok(Signs::This),
+            Err(error) if !changed && survey_changed(&error) => changed = true,
+            Err(error) => return Err(restore_error(error)),
+        }
+    }
+}
+
+/// Why the signer in this store doesn't get as far as a restore, after its resume.
+fn stopped(signer: &Signer, error: Option<SignerError>) -> PubkyCoreError {
+    let status = signer.status();
+    let unfinished = Refusal::FlowInProgress.into();
+    match stopped_for_user(signer, error.as_ref().unwrap_or(&unfinished)) {
+        Some(code) => refused(code, &format!("signer: {status:?}")),
+        None => match error {
+            Some(error) => restore_error(error),
+            None => refused(REFUSED_RESTORE, &format!("signer: {status:?}")),
+        },
+    }
+}
+
+fn survey_changed(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged))
+    )
+}
+
+/// Whether an interrupted recovery with the key alone can only start over.
+fn outdated(error: &SignerError) -> bool {
+    let replaced = matches!(
+        error,
+        SignerError::Refused(Refusal::FirstEnrollmentUnavailable)
+    );
+    replaced || survey_changed(error)
+}
+
+/// Some things don't pass by waiting: damaged records, an alarm, an erased account, one that its
+/// Dispatch doesn't serve as the signed copies say, and one that needs a newer signer.
+pub(super) fn restore_error(error: SignerError) -> PubkyCoreError {
+    use KeyRecoveryStop::{DispatchCopy, NotServing, ServiceBehind, UnknownMembers};
+    match &error {
+        SignerError::Records(_)
+        | SignerError::StoredData(_)
+        | SignerError::Alarm(_)
+        | SignerError::Refused(
+            Refusal::Erased
+            | Refusal::FirstEnrollmentUnavailable
+            | Refusal::KeyRecovery(DispatchCopy | NotServing | ServiceBehind { .. } | UnknownMembers),
+        ) => refused(REFUSED_RESTORE, &format!("signer: {error}")),
+        _ => signer_error(error),
+    }
+}
+
+/// What the identity's Dispatch, Homeserver and backup hold now.
+async fn survey(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    keypair: &Keypair,
+) -> Result<Result<KeyRecoverySurvey, SignerError>, PubkyCoreError> {
+    Ok(match here {
+        Some(signer) => signer.survey_key_recovery().await,
+        None => Signer::survey_key_recovery_new(env.clone(), keyring(keypair)?).await,
+    })
+}
+
+async fn carry_out(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    keypair: &Keypair,
+    confirmed: RestoreConfirmed,
+) -> Result<Result<(), SignerError>, PubkyCoreError> {
+    if let Some(signer) = here {
+        return Ok(signer.restore(confirmed).await.map(|_| ()));
+    }
+    let restored = Signer::restore_new(env.clone(), keyring(keypair)?, confirmed).await;
+    Ok(restored.map(|signer| *here = Some(signer)))
+}
+
+/// Note what approvals and revocations on this device would have noted: the enrollment, and the App
+/// IDs of each client. Returns the clients whose app a recovery with the key alone revoked, until
+/// the user connects them again.
+pub(super) fn note_restored(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &Signer,
+    grants: &[GrantInfo],
+) -> Result<Vec<String>, PubkyCoreError> {
+    mark_enrolled(store, identity)?;
+    save_origin(store, identity, signer, None)?;
+    let apps = signer.apps().map_err(signer_error)?;
+    let listed = apps
+        .iter()
+        .filter(|app| app.standing == AppStanding::Listed);
+    let listed: Vec<[u8; 16]> = listed.map(|app| app.app_id).collect();
+    for app_id in &listed {
+        if let Some(client_id) = owner(grants, app_id) {
+            remember_app(store, identity, client_id, *app_id)?;
+        }
+    }
+    // Another install may have revoked an app, and later dropped what named it as removed.
+    let left = apps
+        .iter()
+        .filter(|app| app.standing != AppStanding::Removed);
+    let left: Vec<[u8; 16]> = left.map(|app| app.app_id).collect();
+    for (client_id, app_ids) in scan_all(store, &apps_ns(identity))? {
+        let client_id = String::from_utf8_lossy(&client_id);
+        for app_id in app_ids.as_chunks::<16>().0 {
+            // An approval notes its app before it is signed.
+            if !left.contains(app_id) && was_signed(store, identity, &client_id, app_id)? {
+                forget_app(store, identity, &client_id, *app_id)?;
+            }
+        }
+    }
+    let mut unconnected = Vec::new();
+    for app_id in lost_apps(store, identity)? {
+        // Without a grant the user removed the app since.
+        let Some(client_id) = owner(grants, &app_id) else {
+            continue;
+        };
+        let known = enrolled_apps(store, identity, client_id)?;
+        if !known.iter().any(|app_id| listed.contains(app_id)) {
+            unconnected.push(app_id);
+        }
+    }
+    put_apps(LOST_NS, store, identity, Some(&unconnected))?;
+    put_apps(RESTORING_NS, store, identity, None)?;
+    Ok(owners(grants, &unconnected))
+}
+
+/// The App IDs that recoveries with the key alone revoked, the unfinished one included.
+fn lost_apps(store: &Arc<SqliteStore>, identity: &str) -> Result<Vec<[u8; 16]>, PubkyCoreError> {
+    let mut lost = apps_in(LOST_NS, store, identity)?.unwrap_or_default();
+    lost.extend(apps_in(RESTORING_NS, store, identity)?.unwrap_or_default());
+    lost.sort_unstable();
+    lost.dedup();
+    Ok(lost)
+}
+
+/// The App IDs whose record the client `client_id` got the first grant for.
+pub(super) fn apps_of(grants: &[GrantInfo], client_id: &str) -> Vec<[u8; 16]> {
+    let capabilities = grants
+        .iter()
+        .flat_map(|grant| grant.capabilities.split(','));
+    let named = capabilities.filter_map(|capability| {
+        let path = capability.split(':').next()?;
+        let app_id = path.rsplit('/').next()?.strip_suffix(".json")?;
+        let app_id = zbase32_decode(app_id).ok()?;
+        (app_record_path(&app_id) == path).then_some(app_id)
+    });
+    named
+        .filter(|app_id| owner(grants, app_id) == Some(client_id))
+        .collect()
+}
+
+/// The client that got the first grant naming the app's record. Clients choose the paths they ask
+/// for, and an App ID is known to no other before its app asks.
+fn owner<'a>(grants: &'a [GrantInfo], app_id: &[u8; 16]) -> Option<&'a str> {
+    let named = format!("{}:", app_record_path(app_id));
+    grants
+        .iter()
+        .filter(|grant| {
+            let mut capabilities = grant.capabilities.split(',');
+            capabilities.any(|capability| capability.starts_with(&named))
+        })
+        .min_by_key(|grant| grant.issued_at)
+        .map(|grant| grant.client_id.as_str())
+}
+
+/// The clients of these apps, each once. Only active grants are known: an app without one has no
+/// client here.
+fn owners(grants: &[GrantInfo], app_ids: &[[u8; 16]]) -> Vec<String> {
+    let mut clients: Vec<String> = Vec::new();
+    for client_id in app_ids.iter().filter_map(|app_id| owner(grants, app_id)) {
+        if !clients.iter().any(|known| known == client_id) {
+            clients.push(client_id.to_owned());
+        }
+    }
+    clients
+}
+
+fn apps_in(
+    ns: &str,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+) -> Result<Option<Vec<[u8; 16]>>, PubkyCoreError> {
+    let apps = store.get(ns, identity.as_bytes()).map_err(store_error)?;
+    Ok(apps.map(|apps| apps.as_chunks::<16>().0.to_vec()))
+}
+
+pub(super) fn put_apps(
+    ns: &str,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    apps: Option<&[[u8; 16]]>,
+) -> Result<(), PubkyCoreError> {
+    let mut batch = WriteBatch::new();
+    let key = identity.as_bytes().to_vec();
+    match apps {
+        Some(apps) => batch.put(ns, key, apps.concat()),
+        None => batch.delete(ns, key),
+    }
+    .map_err(|error| validation(format!("restored apps: {error}")))?;
+    store.commit(batch).map_err(store_error)
+}

@@ -15,6 +15,9 @@
 //! It never issues another grant if the relay may have received the first one.
 //! [`dispatch_app_enrolled`] and [`dispatch_revoke_app`] find and revoke the enrollment an
 //! approval gave an app, when the user revokes its access.
+//! [`dispatch_restore`] sets the signer up again after its records were lost, and
+//! [`dispatch_take_over_signing`] has this device sign for an identity that another app or device
+//! signs for, when the user asks for it.
 //!
 //! A refused request's error details start with `dispatch-refused/<code>: `, and an approval
 //! kept for [`dispatch_resume`] after a failure that may clear up starts with
@@ -38,7 +41,8 @@ use paykit_lib::signer::PaykitProtocol;
 use pubky::deep_links::{DeepLink, GrantRelayChannel};
 use pubky::errors::RequestError;
 use pubky::{
-    Capabilities, ClientId, Error as SdkError, HttpRelayInboxChannel, Keypair, Pubky, PubkySession,
+    Capabilities, ClientId, Error as SdkError, GrantInfo, HttpRelayInboxChannel, Keypair, Pubky,
+    PubkySession,
 };
 use pubky_dispatch_client::clock::SystemClock;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
@@ -69,6 +73,11 @@ use crate::{
     get_pubky_client, keypair::get_keypair_from_secret_key, PubkyCoreError, TOKIO_RUNTIME,
 };
 
+mod restore;
+use restore::{
+    active_grants, apps_of, finish_restored, restore_signer, restoring, unfinished, Replaces,
+};
+
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
 /// The store namespace holding approvals the user confirmed and the app has not received yet,
@@ -85,8 +94,9 @@ const ENROLLED_NS: &str = "pubky-core-ffi/dispatch-enrolled";
 /// The store namespace holding, per identity, the App IDs each client was enrolled with, so
 /// revoking the client's access also revokes its enrollment.
 const APPS_NS: &str = "pubky-core-ffi/dispatch-apps/";
-/// The App IDs of [`APPS_NS`] recorded before signing, each with its client ID, until an approval
-/// of both is signed.
+/// The App IDs of [`APPS_NS`] recorded before signing, each with its client ID, until a signed
+/// approval of both is about to go out. As long as one is here, the app got nothing under that
+/// client ID, though the signer may have signed for it.
 const UNSIGNED_NS: &str = "pubky-core-ffi/dispatch-apps-unsigned/";
 /// Revocations the user confirmed and that haven't gone through yet, by app `client_id`: kept
 /// before the signer is opened, so a busy or failed call leaves them for [`dispatch_resume`].
@@ -124,16 +134,25 @@ pub const REFUSED_FIRST_ENROLLMENT_HELD: &str = "first-enrollment-held";
 pub const REFUSED_FIRST_ENROLLMENT_EXPIRED: &str = "first-enrollment-expired";
 /// The identity's account at the Dispatch isn't as it was when this device signed its first
 /// enrollment. Another install may have set the identity up, or the Dispatch's accounts were
-/// replaced. Approving again is refused the same way each time.
+/// replaced. Approving again is refused the same way each time, until this device takes over
+/// ([`dispatch_take_over_signing`]).
 pub const REFUSED_FIRST_ENROLLMENT_CHANGED: &str = "first-enrollment-changed";
 /// The identity already has an account at its Dispatch that this device's signer doesn't hold
-/// (a reinstall, a new phone or a second device): this device can't approve for it yet.
+/// (a reinstall, a new phone or a second device): this device can't approve for it before
+/// [`dispatch_restore`] after a reinstall, or else [`dispatch_take_over_signing`].
 pub const REFUSED_FIRST_ACCOUNT_PRESENT: &str = "first-account-present";
-/// Another app or device is the identity's signer now, so this device signs nothing for it.
+/// Another app or device is the identity's signer now, so this device signs nothing for it until
+/// the user has it take over ([`dispatch_take_over_signing`]).
 pub const REFUSED_OTHER_SIGNER: &str = "other-signer";
 /// Another connected app holds the shop label the request asks for. The details are its client ID,
 /// empty when this device doesn't know it: the user disconnects that app first.
 pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
+/// [`dispatch_restore`] or [`dispatch_take_over_signing`] can't go on, and trying again later
+/// doesn't help by itself: the signer's records are damaged, hold an alarm or are in the middle of
+/// another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
+/// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
+/// user try again later all the same.
+pub const REFUSED_RESTORE: &str = "restore";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
 pub const PENDING_RETRY: &str = "retry";
@@ -350,6 +369,9 @@ pub fn dispatch_approve_request(
                     return Err(error);
                 }
             };
+        // An approval doesn't need the restore finished: what fails here, the next resume does.
+        let grants = async || active_grants(&home).await;
+        let _ = finish_restored(&store, &identity, &mut signer, grants).await;
         let outcome = approve_open(
             &mut signer,
             &keypair,
@@ -368,6 +390,11 @@ pub fn dispatch_approve_request(
 /// signer's periodic work (signer host guide 2.14, 3.1, 3.2). Returns how many approvals it
 /// delivered. Call it at each start and from time to time. An empty `store_key` means no store
 /// yet: nothing to do, and nothing is created.
+///
+/// An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
+/// identity with a [`dispatch_install_id`], success also says that this install signs for it: while
+/// another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
+/// the identity ended before that, success only says that nothing is left to do until the next one.
 #[uniffi::export]
 pub fn dispatch_resume(
     secret_key: String,
@@ -382,7 +409,7 @@ pub fn dispatch_resume(
         let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let mut signer = match open_signer(&store, &keypair, &home).await? {
+        let mut signer = match open_signer(signer_env(&store, &home)?, &keypair).await? {
             Some(signer) => signer,
             None => {
                 // No signer: a kept revocation with nothing signed for the app only drops what is
@@ -412,16 +439,84 @@ pub fn dispatch_resume(
                 }
             }
         };
+        // First, so that a kept revocation finds every app of its client.
+        let grants = async || active_grants(&home).await;
+        let restored = finish_restored(&store, &identity, &mut signer, grants).await;
         let outcome = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+        let outcome = outcome.and_then(|delivered| restored.map(|()| delivered));
         close(signer, home, &store, &identity, outcome).await
     }))
+}
+
+/// Have this install sign for the identity of `secret_key` again after its records got lost, for
+/// example by a reinstall. Call it as part of the user's own action, which confirms it: restoring
+/// the identity in this app, or signing in with it.
+///
+/// It restores only when the newest `identity.json` names `remembered`, the ID that
+/// [`dispatch_install_id`] gave before, or this install. The signer's backup is used. Only when that
+/// is missing, unreadable or still stale at a second try does it go on with the identity key alone.
+/// That can revoke connected apps, and then it asks first.
+///
+/// Returns JSON:
+/// - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
+///   `other` when another install signs for the identity and nothing was done; or `none` when the
+///   identity has no Dispatch account, or one that only the next approval sets up;
+/// - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
+///   until the user connects them again;
+/// - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
+///   as `confirmed` once the user accepted that. It is good for exactly what was shown: if the
+///   account or `lost` changed since, the answer is `confirm` again, with what would be lost now.
+///
+/// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
+/// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
+/// stays connected without a grant isn't in [`dispatch_enrolled_apps`] yet, and
+/// [`dispatch_revoke_app`] doesn't find it.
+///
+/// After an error or an interruption, call it again: it finishes what it started. So does the next
+/// [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;
+/// `reconnect` then comes with the next call of this one. After `signing`, read
+/// [`dispatch_install_id`] again.
+#[uniffi::export(default(confirmed = None))]
+pub fn dispatch_restore(
+    secret_key: String,
+    store_dir: String,
+    store_key: String,
+    remembered: Option<String>,
+    confirmed: Option<String>,
+) -> Result<String, PubkyCoreError> {
+    let replaces = Replaces::Remembered(remembered);
+    run(restore_signer(
+        secret_key, store_dir, store_key, replaces, confirmed,
+    ))
+}
+
+/// Take the identity of `secret_key` over from the app or device that signs for it now. That one
+/// stops signing, and the apps the user connected stay connected, unless the answer is `confirm`.
+/// Call it only as the user's own action, which confirms it.
+///
+/// Also the way on after `other-signer`, `first-account-present` and `first-enrollment-changed`.
+/// It goes on, answers and is called again like [`dispatch_restore`], except that `state` is never
+/// `other`.
+#[uniffi::export(default(confirmed = None))]
+pub fn dispatch_take_over_signing(
+    secret_key: String,
+    store_dir: String,
+    store_key: String,
+    confirmed: Option<String>,
+) -> Result<String, PubkyCoreError> {
+    let replaces = Replaces::Any;
+    run(restore_signer(
+        secret_key, store_dir, store_key, replaces, confirmed,
+    ))
 }
 
 /// The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
 /// first approval. Keep it in device-only secure storage beside `store_key`: if the records in
 /// `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
 /// The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-/// padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
+/// padding: decode both and compare the bytes. Read it again after each approval, and after
+/// [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
+/// new ID. Sends nothing.
 #[uniffi::export]
 pub fn dispatch_install_id(
     secret_key: String,
@@ -435,7 +530,7 @@ pub fn dispatch_install_id(
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let Some(signer) = open_signer(&store, &keypair, &home).await? else {
+        let Some(signer) = open_signer(signer_env(&store, &home)?, &keypair).await? else {
             return Ok(None);
         };
         let install = hex::encode(signer.install_id());
@@ -447,6 +542,9 @@ pub fn dispatch_install_id(
 /// Whether an approval on this device enrolled the app `client_id` for the identity
 /// `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
 /// [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
+///
+/// While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
+/// is `true` for every app: [`dispatch_revoke_app`] finds out.
 #[uniffi::export]
 pub fn dispatch_app_enrolled(
     client_id: String,
@@ -465,7 +563,8 @@ pub fn dispatch_app_enrolled(
     // An approval kept but not signed yet counts too: revoking must stop it.
     Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty()
         || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
-        || revoking(&store, &identity, &client_id)?)
+        || revoking(&store, &identity, &client_id)?
+        || unfinished(&store, &identity)?)
 }
 
 /// The client IDs of the apps that approvals on this device enrolled for the identity
@@ -506,6 +605,9 @@ pub fn dispatch_enrolled_apps(
 /// whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
 /// refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
 /// then the app stays enrolled, and the user revokes it where the identity is managed.
+///
+/// Revoke the app's Homeserver grants only after a result or a `dispatch-pending` error. After any
+/// other error nothing may be kept, and an unfinished restore needs the grants to know the app.
 #[uniffi::export]
 pub fn dispatch_revoke_app(
     client_id: String,
@@ -519,31 +621,73 @@ pub fn dispatch_revoke_app(
     run(with_cleanup(discard_pieces, async move |pieces| {
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
-        let identity = keypair.public_key().z32();
-        let Some(revoked) = keep_revocation(&store, &identity, &client_id)? else {
-            return Ok(false);
-        };
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let Some(mut signer) = open_signer(&store, &keypair, &home).await? else {
-            // No signer: nothing was signed, so dropping what is kept is the whole revocation.
-            finish_unsigned_revocation(&store, &identity, &client_id, Some(&revoked))?;
-            return Ok(true);
-        };
-        let outcome = revoke_open(&mut signer, &store, &identity, &client_id, pieces).await;
-        close(signer, home, &store, &identity, outcome).await
+        let env = signer_env(&store, &home)?;
+        let grants = || active_grants(&home);
+        let outcome = revoke_app(env, &store, &keypair, &client_id, grants, pieces).await;
+        sign_out(home).await;
+        outcome
     }))
+}
+
+/// [`dispatch_revoke_app`] with the signer's surroundings in `env`.
+async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, PubkyCoreError>>>(
+    env: SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    client_id: &str,
+    grants: impl Fn() -> G,
+    pieces: &mut Abandoned,
+) -> Result<bool, PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    // Before the host takes the client's grants away: only they name its apps that an unfinished
+    // restore took over. The error has no code, as nothing is kept.
+    let brought = match unfinished(store, identity)? {
+        true => {
+            let grants = grants().await.map_err(|error| PubkyCoreError::State {
+                details: format!("the client's apps aren't known: {error}"),
+            })?;
+            apps_of(&grants, client_id)
+        }
+        false => Vec::new(),
+    };
+    let Some(revoked) = keep_revocation(store, identity, client_id, &brought)? else {
+        return Ok(false);
+    };
+    let Some(mut signer) = open_signer(env, keypair).await? else {
+        // The restore stopped before it had a signer. Once it is repeated, `dispatch_resume`
+        // revokes the apps it brings.
+        if unfinished(store, identity)? {
+            return Err(pending_error(validation("a restore is unfinished")));
+        }
+        // No signer: nothing was signed, so dropping what is kept is the whole revocation.
+        finish_unsigned_revocation(store, identity, client_id, Some(&revoked))?;
+        return Ok(true);
+    };
+    // First, so that the revocation finds every app of its client. After a failure here,
+    // `revoke_open` keeps it.
+    let _ = finish_restored(store, identity, &mut signer, async || grants().await).await;
+    let outcome = revoke_open(&mut signer, store, identity, client_id, pieces).await;
+    close_signer(signer, store, identity, outcome).await
 }
 
 /// Keep the user's decision to revoke the app `client_id` before anything else: an approval in
 /// flight checks it before it is kept, at each step of signing and posting, and before granting,
-/// and if the call can't finish, `dispatch_resume` does. Returns the App IDs it is about, or
-/// `None` when there is nothing to revoke.
+/// and if the call can't finish, `dispatch_resume` does. `brought` are its apps that an unfinished
+/// restore took over. Returns the App IDs it is about, or `None` when there is nothing to revoke.
 fn keep_revocation(
     store: &Arc<SqliteStore>,
     identity: &str,
     client_id: &str,
+    brought: &[[u8; 16]],
 ) -> Result<Option<Vec<[u8; 16]>>, PubkyCoreError> {
     let _kept = kept_lock();
+    // With the revocation: a restore that ends after only asking looks for one.
+    if unfinished(store, identity)? {
+        for app_id in brought {
+            record_app(store, identity, client_id, *app_id, true)?;
+        }
+    }
     let mut apps = enrolled_apps(store, identity, client_id)?;
     let confirmed = kept_for_app(store, identity, client_id, &[])?;
     if apps.is_empty() && confirmed.is_empty() && !revoking(store, identity, client_id)? {
@@ -587,9 +731,16 @@ async fn revoke_open(
 ) -> Result<bool, PubkyCoreError> {
     // Nothing signed for the app: dropping what was kept is the whole revocation. A resume
     // that finished it meanwhile leaves nothing to do, and a fresh approval since stays.
-    finish_unsigned_revocation(store, identity, client_id, None)?;
+    if !restoring(store, identity, signer)? {
+        finish_unsigned_revocation(store, identity, client_id, None)?;
+    }
     if !revoking(store, identity, client_id)? {
         return Ok(true);
+    }
+    // What is left are apps of an account that another install set up: a take-over reaches them,
+    // and not this install's own first enrollment, which takes an approval.
+    if enrolls_first(signer) {
+        return Err(pending_error(validation("a restore is unfinished")));
     }
     // Finish what an earlier call left, or revoke refuses with a flow in progress. The cutoff
     // at the Dispatch is tried even when that fails (a Homeserver that doesn't take the newest
@@ -605,7 +756,8 @@ async fn revoke_open(
 ///
 /// `published`: the signer's newest version was published before this. When it wasn't, an app
 /// not listed may only be waiting to be published, so the revocation stays kept for
-/// [`dispatch_resume`].
+/// [`dispatch_resume`]. So it does until an interrupted restore is finished, which can bring more
+/// App IDs of the client.
 async fn revoke_kept(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
@@ -639,6 +791,11 @@ async fn revoke_kept(
     drop_kept_for_app(store, identity, client_id, &apps, pieces)?;
     if let Some(error) = failure {
         return Err(error);
+    }
+    if restoring(store, identity, signer)? {
+        return Err(pending_error(validation(
+            "the revocation finishes once the interrupted restore did",
+        )));
     }
     // A renewal under another client's ID may have recorded the same App ID there: it is
     // gone from the Dispatch for every client. One write, so a crash leaves all or none.
@@ -905,12 +1062,16 @@ async fn resume_open(
     // A signer just created here is bound to its origin before anything can fail.
     save_origin(store, identity, signer, None).map_err(pending_error)?;
     // A revocation with nothing signed for the app is done without the Dispatch.
-    for client_id in revoking_apps(store, identity)? {
-        finish_unsigned_revocation(store, identity, &client_id, None)?;
+    if !restoring(store, identity, signer)? {
+        for client_id in revoking_apps(store, identity)? {
+            finish_unsigned_revocation(store, identity, &client_id, None)?;
+        }
     }
     let resumed = if enrolls_first(signer) {
         // The user confirmed it with an approval: once none is left, the next one goes on with it.
         let Some((request, kept)) = first_to_enroll(store, identity, Some(signer), pieces)? else {
+            // Unless an ended restore left it without records, which the next start finds out.
+            signer.first_enrollment_origin().map_err(signer_error)?;
             return Ok(0);
         };
         match while_approved(store, identity, &request, &kept, signer.resume(), pieces).await {
@@ -1745,12 +1906,8 @@ fn open_store(store_dir: &str, store_key: &str) -> Result<Arc<SqliteStore>, Pubk
 }
 
 /// The identity's signer on this device, or `None` when this device holds no records for it.
-async fn open_signer(
-    store: &Arc<SqliteStore>,
-    keypair: &Keypair,
-    home: &Arc<RootHomeserver>,
-) -> Result<Option<Signer>, PubkyCoreError> {
-    match Signer::open(signer_env(store, home)?, keyring(keypair)?).await {
+async fn open_signer(env: SignerEnv, keypair: &Keypair) -> Result<Option<Signer>, PubkyCoreError> {
+    match Signer::open(env, keyring(keypair)?).await {
         Ok(signer) => Ok(Some(signer)),
         Err(SignerError::Refused(Refusal::NotSetUp)) => Ok(None),
         Err(error) => Err(signer_error(error)),
@@ -1768,7 +1925,7 @@ async fn open_or_create(
     kept: &Pending,
     pieces: &mut Abandoned,
 ) -> Result<Signer, PubkyCoreError> {
-    if let Some(signer) = open_signer(store, keypair, home).await? {
+    if let Some(signer) = open_signer(signer_env(store, home)?, keypair).await? {
         return Ok(signer);
     }
     let origin = kept.origin_shown.as_deref().ok_or_else(no_dispatch)?;
@@ -1788,17 +1945,31 @@ async fn close<T>(
     identity: &str,
     outcome: Result<T, PubkyCoreError>,
 ) -> Result<T, PubkyCoreError> {
+    let outcome = close_signer(signer, store, identity, outcome).await;
+    sign_out(home).await;
+    outcome
+}
+
+async fn close_signer<T>(
+    signer: Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    outcome: Result<T, PubkyCoreError>,
+) -> Result<T, PubkyCoreError> {
     // Best effort: a review that names a stale certificate is refused at approval, and the
     // approval that refuses it notes the current one.
     let _ = note_listed(store, identity, &signer);
     let closed = signer.close().await.map_err(signer_error);
+    let value = outcome?;
+    closed.map(|()| value)
+}
+
+async fn sign_out(home: Arc<RootHomeserver>) {
     if let Ok(home) = Arc::try_unwrap(home) {
         if let Some(session) = home.session.into_inner() {
             let _ = session.signout().await;
         }
     }
-    let value = outcome?;
-    closed.map(|()| value)
 }
 
 fn stored_origin(signer: &Signer) -> Option<String> {
@@ -2751,7 +2922,7 @@ fn clients_of(
         .collect())
 }
 
-/// Record the App ID of an approval the signer signed.
+/// Record the App ID of a signed approval before it goes out, or of an app that a restore found.
 fn remember_app(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -3077,6 +3248,9 @@ mod tests {
     use pubky_dispatch_client::transport::{FirstSend, Request, Response, Transport};
 
     use super::*;
+
+    mod restore;
+    mod take_over;
 
     #[test]
     fn claim_channel_matches_the_companion_claims_rule() {
@@ -6241,7 +6415,7 @@ mod tests {
             let again = link(&keys, "shop.renamed", &SHOP);
             let request = confirm(&signer, &store, &identity, &again).unwrap();
 
-            let revoked = keep_revocation(&store, &identity, "shop.renamed").unwrap();
+            let revoked = keep_revocation(&store, &identity, "shop.renamed", &[]).unwrap();
             assert!(revoked.unwrap().contains(&keys.app_id_bytes()), "{label}");
             let pieces = &mut Vec::new();
             if in_flight {
@@ -6998,7 +7172,8 @@ mod tests {
         let created = open_or_create(&store, &keypair, &home, &request, &kept, pieces).await;
         let error = created.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/request: "), "{error}");
-        let left = open_signer(&store, &keypair, &home).await.unwrap();
+        let env = signer_env(&store, &home).unwrap();
+        let left = open_signer(env, &keypair).await.unwrap();
         assert!(left.is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
