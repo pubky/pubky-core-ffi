@@ -1613,8 +1613,9 @@ async fn send_grant(
         Poll::Pending => {
             let posted = std::future::poll_fn(|cx| {
                 let _kept = kept_lock();
-                match stop_revoked(store, identity, request) {
-                    Ok(()) => send.as_mut().poll(cx).map(Ok),
+                // The time again, too: another call may have held the lock for long.
+                match stop_revoked(store, identity, request).and_then(|()| remaining()) {
+                    Ok(_) => send.as_mut().poll(cx).map(Ok),
                     Err(error) => Poll::Ready(Err(error)),
                 }
             });
@@ -5270,6 +5271,36 @@ mod tests {
             let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
             assert_eq!(kept.grant, GrantDelivery::Unconfirmed);
         }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_not_posted_once_its_hour_ended_while_it_waited() {
+        let dir = delivery_test_dir();
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let request = EnrollmentRequest::parse(&link).unwrap();
+        let expire = an_hour_passes();
+        let connecting = async move {
+            let (connected, connects) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                // The poll that goes on with the grant waits for this one's turn to end.
+                let _kept = kept_lock();
+                connected.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                expire();
+            });
+            connects.await.unwrap();
+            panic!("the grant is posted after its approval's hour")
+        };
+        let kept = Pending::confirmed(&link);
+        let window = DeliveryWindow::start();
+        let sent = send_grant(&store, "me", &request, kept, window, connecting).await;
+        let error = sent.unwrap_err().to_string();
+        assert!(error.contains("dispatch-pending/unconfirmed: "), "{error}");
+        let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
+        assert_eq!(kept.grant, GrantDelivery::Unconfirmed);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
