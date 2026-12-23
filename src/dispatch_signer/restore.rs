@@ -170,7 +170,7 @@ pub(super) async fn finish_restored(
     if signer.pending_key_recovery().is_none()
         && matches!(signer.status(), SignerStatus::ManagedBy { .. })
     {
-        put_apps(LOST_NS, store, identity, Some(&lost_apps(store, identity)?))?;
+        keep_lost(store, identity)?;
         end_unfinished(store, identity, true)?;
     }
     resumed.map_err(signer_error)?;
@@ -295,6 +295,10 @@ async fn make_signer(
         }
         let restoring = restoring(store, identity, signer)?;
         resumed = go_on(signer, store, identity, restoring).await?;
+        // What an ended recovery revoked is still named. The next one notes only its own.
+        if signer.pending_key_recovery().is_none() {
+            keep_lost(store, identity)?;
+        }
     }
     // The recovery it ended was all that this store held.
     if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {
@@ -566,6 +570,11 @@ pub(super) fn note_restored(
     put_apps(LOST_NS, store, identity, Some(&unconnected))?;
     put_apps(RESTORING_NS, store, identity, None)?;
     Ok(owners(grants, &unconnected))
+}
+
+/// Name them also after the unfinished recovery's own note is gone.
+fn keep_lost(store: &Arc<SqliteStore>, identity: &str) -> Result<(), PubkyCoreError> {
+    put_apps(LOST_NS, store, identity, Some(&lost_apps(store, identity)?))
 }
 
 /// The App IDs that recoveries with the key alone revoked, the unfinished one included.

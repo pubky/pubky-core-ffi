@@ -820,28 +820,35 @@ async fn an_install_that_took_over_since_ends_what_a_restore_left_to_finish() {
 
 #[tokio::test]
 async fn a_lost_app_is_still_named_after_another_install_took_over_in_between() {
-    let enrolled = Enrolled::new(true).await;
-    let (store, identity) = (enrolled.store("after"), enrolled.identity());
-    let (signer, signs) = enrolled.key_alone(&store, None).await;
-    close_any(signer).await;
-    let survey = shown(signs, enrolled.app_id);
-    // The app starts again before the call could tell what was lost, and can't read the grants.
-    let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
-    assert_eq!(signs.unwrap(), Signs::This);
-    let mut signer = signer.unwrap();
-    let failed = async || Err(validation("offline"));
-    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
-    finished.unwrap_err();
+    // The app starts once more before the user takes it back, or not.
+    for starts in [true, false] {
+        let label = format!("starts: {starts}");
+        let enrolled = Enrolled::new(true).await;
+        let (store, identity) = (enrolled.store("after"), enrolled.identity());
+        let (signer, signs) = enrolled.key_alone(&store, None).await;
+        close_any(signer).await;
+        let survey = shown(signs, enrolled.app_id);
+        // The app starts again before the call could tell what was lost, and can't read the
+        // grants.
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        assert_eq!(signs.unwrap(), Signs::This, "{label}");
+        let mut signer = signer.unwrap();
+        let failed = async || Err(validation("offline"));
+        let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+        finished.unwrap_err();
 
-    let third = enrolled.store("third");
-    let third = enrolled.scripted.take_over(&third, &enrolled.keypair).await;
-    enrolled.resumed(&store, &mut signer).await.unwrap_err();
-    signer.close().await.unwrap();
-    third.close().await.unwrap();
-    assert!(!enrolled.says_enrolled("after", "to.bitkit"));
-    let reconnect = enrolled.restored(&store, "taken back").await;
-    assert_eq!(reconnect, ["to.bitkit"]);
-    enrolled.end().await;
+        let third = enrolled.store("third");
+        let third = enrolled.scripted.take_over(&third, &enrolled.keypair).await;
+        if starts {
+            enrolled.resumed(&store, &mut signer).await.unwrap_err();
+            assert!(!enrolled.says_enrolled("after", "to.bitkit"), "{label}");
+        }
+        signer.close().await.unwrap();
+        third.close().await.unwrap();
+        let reconnect = enrolled.restored(&store, "taken back").await;
+        assert_eq!(reconnect, ["to.bitkit"], "{label}");
+        enrolled.end().await;
+    }
 }
 
 #[tokio::test]
