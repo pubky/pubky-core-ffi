@@ -585,6 +585,8 @@ pub fn dispatch_enrolled_apps(
         .map_err(|_| validation("not a Pubky public key"))?
         .z32();
     let store = open_store(&store_dir, &store_key)?;
+    // A record that goes meanwhile takes along what says that it was never signed.
+    let _kept = kept_lock();
     let mut enrolled = Vec::new();
     for (client_id, app_ids) in scan_all(&store, &apps_ns(&identity))? {
         let client_id = String::from_utf8(client_id)
@@ -6453,6 +6455,33 @@ mod tests {
             });
         }
         drop((store, seen));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_client_id_being_forgotten_is_never_listed() {
+        const NOTED: usize = 40;
+
+        let dir = std::env::temp_dir().join(format!("dispatch-listing-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap(), "ab".repeat(32));
+        let store = open_store(path, &key).unwrap();
+        let identity = Keypair::random().public_key().z32();
+        let note = |n: usize| (format!("{n}.example"), [n as u8; 16]);
+        for (client, app_id) in (0..NOTED).map(note) {
+            remember_app_to_sign(&store, &identity, &client, app_id).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let forgets = scope.spawn(|| {
+                for (client, app_id) in (0..NOTED).map(note) {
+                    forget_app(&store, &identity, &client, app_id).unwrap();
+                }
+            });
+            while !forgets.is_finished() {
+                let listed = dispatch_enrolled_apps(identity.clone(), path.into(), key.clone());
+                assert_eq!(listed.unwrap(), Vec::<String>::new());
+            }
+        });
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 
