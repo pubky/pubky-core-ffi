@@ -907,12 +907,8 @@ async fn resume_open(
             return Err(failure.unwrap_or_else(|| signer_error(error)));
         }
     }
-    // No approval goes ahead of a revocation that failed.
-    let waiting = match failure {
-        Some(_) => Vec::new(),
-        None => pending(store, identity)?,
-    };
-    for (hash, _) in waiting {
+    // A revocation that failed holds back only a request for its app's label, as [`approve`] says.
+    for (hash, _) in pending(store, identity)? {
         // The rows before may have taken a while: the user can have confirmed this one again.
         let kept = kept_approval(store, identity, &hash)?;
         match kept.as_ref().map(|kept| kept.grant) {
@@ -5468,44 +5464,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_resume_signs_no_approval_while_a_revocation_fails() {
+    async fn a_failed_revocation_holds_back_only_a_request_for_its_label() {
         use pubky_dispatch_core::keys::AppKeys;
 
-        let dir = std::env::temp_dir().join(format!("dispatch-first-test-{}", unix_now_nanos()));
-        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let dir = std::env::temp_dir().join(format!("dispatch-hold-test-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+        let store = open_store(&path, &key).unwrap();
         let keypair = Keypair::random();
         let identity = keypair.public_key().z32();
         let (mut signer, dispatch) = scripted_signer(&store, &keypair).await;
         let (relay, _) = loopback_relay().await;
-        let [shop, other] = [(); 2].map(|()| AppKeys::generate().unwrap());
-        let link = |keys: &AppKeys, client: &str| {
-            let (link, _) = app_link(keys, client, &["paykit_pay", "paykit_contacts"]);
-            link.replace("https://httprelay.pubky.app/inbox/", &relay)
+        let [shop, sent, late, free, waits] = [(); 5].map(|()| AppKeys::generate().unwrap());
+        let link = |keys: &AppKeys, client: &str, scopes: &[&str]| {
+            let (link, hash) = app_link(keys, client, scopes);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            (link, hash)
         };
-        confirm_and_approve(&mut signer, &keypair, &store, &link(&shop, "shop.example"))
+        let plain = ["paykit_pay", "paykit_contacts"];
+        let unreachable = |path: &str| {
+            dispatch.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: path.into(),
+                after: 0,
+            });
+        };
+        let kept = |hash: &[u8; 32]| kept_approval(&store, &identity, hash).unwrap();
+        let expire = |hash: &[u8; 32]| {
+            let mut old = kept(hash).unwrap();
+            old.saved_at -= PENDING_TTL_SECS + 1;
+            save_pending(&store, &identity, hash, &old).unwrap();
+        };
+        let (first, _) = link(&shop, "shop.example", &SHOP);
+        confirm_and_approve(&mut signer, &keypair, &store, &first)
             .await
             .unwrap();
         join(&dispatch, &shop, &signer);
-        confirm(&signer, &store, &identity, &link(&other, "other.example")).unwrap();
-        put_revoking(&store, &identity, "shop.example", true).unwrap();
-        dispatch.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-            path: "/revoke".into(),
-            after: 0,
-        });
+        // One got its grant and one was never signed, both more than an hour ago. Two wait, one
+        // of them for the shop's label.
+        let (sent_link, sent) = link(&sent, "sent.example", &plain);
+        confirm_and_approve(&mut signer, &keypair, &store, &sent_link)
+            .await
+            .unwrap();
+        let (late_link, late) = link(&late, "late.example", &plain);
+        unreachable("/apps");
+        confirm_and_approve(&mut signer, &keypair, &store, &late_link)
+            .await
+            .unwrap_err();
+        expire(&sent);
+        expire(&late);
+        let (free_link, _) = link(&free, "free.example", &plain);
+        confirm(&signer, &store, &identity, &free_link).unwrap();
+        let (waits_link, waiting) = link(&waits, "waits.example", &SHOP);
+        confirm(&signer, &store, &identity, &waits_link).unwrap();
 
+        // The user disconnects the shop, but the Dispatch can't be reached for it.
+        put_revoking(&store, &identity, "shop.example", true).unwrap();
+        unreachable("/revoke");
         let pieces = &mut Vec::new();
         let failed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
         let error = failed.unwrap_err().to_string();
         assert!(error.contains("dispatch-pending/retry: "), "{error}");
-        let signed = |signer: &Signer| {
+        let enrolled =
+            || dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
+        assert_eq!(enrolled(), ["free.example", "sent.example"]);
+        assert!(kept(&sent).is_none() && kept(&late).is_none());
+        let signed = |signer: &Signer, keys: &AppKeys| {
             let apps = signer.apps().unwrap();
-            apps.iter().any(|app| app.app_id == other.app_id_bytes())
+            apps.iter().any(|app| app.app_id == keys.app_id_bytes())
         };
-        assert!(!signed(&signer));
-        // It is still kept, for the resume that gets the revocation through.
+        assert!(signed(&signer, &free) && !signed(&signer, &waits));
+        assert!(kept(&waiting).is_some());
+        // The next resume finds the label free.
         let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
         assert_eq!(resumed.unwrap(), 1);
-        assert!(signed(&signer));
+        assert!(signed(&signer, &waits));
         signer.close().await.unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
