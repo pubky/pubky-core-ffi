@@ -264,7 +264,8 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   device signs for. The connected apps stay connected as long as the signer's backup
   can be used. After an error or an interruption, call it again; it finishes what it
   started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
-  names the apps to connect again. After `signing`, read `dispatch_install_id` again.
+  names the apps to connect again. After `signing`, and after a `dispatch_resume` that
+  succeeded, read `dispatch_install_id` again.
 - `confirm` means that the backup can't be used, that going on revokes connected
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
   accepted that, call again with `survey` as `confirmed`; if the account or `lost`
