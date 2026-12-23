@@ -1,6 +1,6 @@
 use pubky_dispatch_client::testing::Fault;
 
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 
 use super::restore::{self, close_any, Enrolled, Failed};
 use super::*;
@@ -223,6 +223,95 @@ async fn a_kept_revocation_reaches_every_app_that_a_take_over_inherits() {
         signer.close().await.unwrap();
         enrolled.end().await;
     }
+}
+
+#[tokio::test]
+async fn an_app_that_an_interrupted_take_over_inherited_can_be_revoked() {
+    // The take-over goes on as the user revokes the app, or only at the next start.
+    for goes_on in [true, false] {
+        let label = format!("goes on: {goes_on}");
+        let mut enrolled = Enrolled::new(true).await;
+        let (store, identity) = (enrolled.store("ring"), enrolled.identity());
+        let unpublished = |path: &str| (path == IDENTITY_PATH).then_some(Failed::Unsent);
+        let (signer, signs) = enrolled.restore(&store, |_| None, unpublished).await;
+        signs.unwrap_err();
+        close_any(signer).await;
+        assert!(enrolled.says_enrolled("ring", "to.bitkit"), "{label}");
+
+        let revoke = async |client: &str, online: bool| {
+            let env = match goes_on {
+                true => enrolled.scripted.env(&store),
+                false => enrolled.env(&store, |_| None, unpublished),
+            };
+            let (keypair, pieces) = (&enrolled.keypair, &mut Vec::new());
+            let grants = || {
+                std::future::ready(match online {
+                    true => Ok(enrolled.grants.clone()),
+                    false => Err(pending_error(validation("offline"))),
+                })
+            };
+            revoke_app(env, &store, keypair, client, grants, pieces).await
+        };
+        // Without the grants nothing tells which app is the client's. The error has no code, so
+        // the host doesn't go on and take them away.
+        let error = revoke("to.bitkit", false).await.unwrap_err();
+        let PubkyCoreError::State { details } = &error else {
+            panic!("{label}: {error}");
+        };
+        assert!(!details.starts_with("dispatch-"), "{label}: {details}");
+        assert!(!revoking(&store, &identity, "to.bitkit").unwrap());
+        assert!(!revoke("plain.example", true).await.unwrap(), "{label}");
+
+        let revoked = revoke("to.bitkit", true).await;
+        if goes_on {
+            assert!(revoked.unwrap(), "{label}");
+        } else {
+            let error = revoked.unwrap_err().to_string();
+            assert!(error.contains("dispatch-pending/retry: "), "{error}");
+            // The host goes on with the grants, and the app starts again.
+            enrolled.grants.clear();
+            let mut signer = enrolled.open(&store).await.unwrap();
+            enrolled.resumed(&store, &mut signer).await.unwrap();
+            signer.close().await.unwrap();
+        }
+        enrolled.assert_removed(&enrolled.app_id, &label);
+        assert!(!enrolled.says_enrolled("ring", "to.bitkit"), "{label}");
+        enrolled.end().await;
+    }
+}
+
+#[tokio::test]
+async fn an_app_is_revoked_after_a_take_over_that_stopped_before_it_had_a_signer() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut enrolled = Enrolled::new(true).await;
+    let (store, identity) = (enrolled.store("ring"), enrolled.identity());
+    // The first read of the backup is the survey's. After it the take-over begins.
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let unread = move |path: &str| {
+        let later = path == SIGNER_BACKUP_PATH && reads.fetch_add(1, SeqCst) > 0;
+        later.then(|| Err(restore::offline()))
+    };
+    let (signer, signs) = enrolled.restore(&store, unread, |_| None).await;
+    signs.unwrap_err();
+    assert!(signer.is_none());
+
+    let (env, keypair) = (enrolled.scripted.env(&store), &enrolled.keypair);
+    let grants = || std::future::ready(Ok(enrolled.grants.clone()));
+    let revoked = revoke_app(env, &store, keypair, "to.bitkit", grants, &mut Vec::new()).await;
+    let error = revoked.unwrap_err().to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    assert!(revoking(&store, &identity, "to.bitkit").unwrap());
+
+    // The host goes on with the grants, and the take-over is repeated.
+    enrolled.grants.clear();
+    enrolled.restored(&store, "again").await;
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    enrolled.assert_removed(&enrolled.app_id, "after the take-over");
+    assert!(!enrolled.says_enrolled("ring", "to.bitkit"));
+    enrolled.end().await;
 }
 
 #[tokio::test]

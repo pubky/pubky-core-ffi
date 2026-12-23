@@ -2,7 +2,8 @@
 //! [`dispatch_take_over_signing`] (Dispatch account binding 3 and spec 12.8, signer host guide 2.1
 //! and 2.13).
 
-use pubky::{GrantInfo, GrantManager};
+use pubky::GrantManager;
+use pubky_dispatch_core::enc::zbase32_decode;
 use pubky_dispatch_core::records::{app_record_path, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
     AppFate, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey, RestoreConfirmed,
@@ -170,6 +171,11 @@ pub(super) async fn finish_restored(
     Ok(())
 }
 
+/// Whether a call of [`restore_signer`] began and none has finished since.
+pub(super) fn unfinished(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCoreError> {
+    Ok(apps_in(RESTORING_NS, store, identity)?.is_some())
+}
+
 /// Whether a call of [`restore_signer`] was interrupted once the signer's records had it. Until it
 /// is finished, the clients of the apps it took over aren't known.
 pub(super) fn restoring(
@@ -178,7 +184,7 @@ pub(super) fn restoring(
     signer: &Signer,
 ) -> Result<bool, PubkyCoreError> {
     let begun = signer.status() == SignerStatus::Signing || signer.pending_key_recovery().is_some();
-    Ok(begun && apps_in(RESTORING_NS, store, identity)?.is_some())
+    Ok(begun && unfinished(store, identity)?)
 }
 
 /// Finish the signer's own work and, when that is `restoring`, what an uninterrupted recovery with
@@ -286,6 +292,8 @@ pub(super) async fn restore(
         let (accepted, lost) = if key_alone {
             let lost = lost_in(&survey);
             if let Some(losing) = unconfirmed(&survey, &lost, grants, confirmed) {
+                // Nothing began, and the user may leave it at that.
+                put_apps(RESTORING_NS, store, identity, None)?;
                 return Ok(losing);
             }
             let accepted = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
@@ -501,6 +509,22 @@ pub(super) fn note_restored(
     put_apps(LOST_NS, store, identity, Some(&unconnected))?;
     put_apps(RESTORING_NS, store, identity, None)?;
     Ok(owners(grants, &unconnected))
+}
+
+/// The App IDs whose record the client `client_id` got the first grant for.
+pub(super) fn apps_of(grants: &[GrantInfo], client_id: &str) -> Vec<[u8; 16]> {
+    let capabilities = grants
+        .iter()
+        .flat_map(|grant| grant.capabilities.split(','));
+    let named = capabilities.filter_map(|capability| {
+        let path = capability.split(':').next()?;
+        let app_id = path.rsplit('/').next()?.strip_suffix(".json")?;
+        let app_id = zbase32_decode(app_id).ok()?;
+        (app_record_path(&app_id) == path).then_some(app_id)
+    });
+    named
+        .filter(|app_id| owner(grants, app_id) == Some(client_id))
+        .collect()
 }
 
 /// The client that got the first grant naming the app's record. Clients choose the paths they ask

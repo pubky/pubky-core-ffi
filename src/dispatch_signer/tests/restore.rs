@@ -1,4 +1,3 @@
-use pubky::GrantInfo;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{BackupFound, KeyRecoveryStop};
@@ -54,7 +53,7 @@ where
     }
 }
 
-fn offline() -> TransportError {
+pub(super) fn offline() -> TransportError {
     TransportError::Other("offline".into())
 }
 
@@ -140,7 +139,7 @@ impl Enrolled {
         Signer::open(env, keyring(&self.keypair).unwrap()).await
     }
 
-    fn env(
+    pub(super) fn env(
         &self,
         store: &Arc<SqliteStore>,
         read: impl Fn(&str) -> Option<Read> + Send + Sync + 'static,
@@ -166,6 +165,13 @@ impl Enrolled {
         let restored = finish_restored(store, &identity, signer, grants).await;
         let resumed = resume_open(signer, &self.keypair, store, &identity, pieces).await;
         resumed.and_then(|delivered| restored.map(|()| delivered))
+    }
+
+    /// What [`dispatch_app_enrolled`] answers for the install whose records are in `name`.
+    pub(super) fn says_enrolled(&self, name: &str, client_id: &str) -> bool {
+        let path = self.dir.join(name).to_str().unwrap().to_owned();
+        let key = "ab".repeat(32);
+        dispatch_app_enrolled(client_id.into(), self.identity(), path, key).unwrap()
     }
 
     pub(super) fn store(&self, name: &str) -> Arc<SqliteStore> {
@@ -563,6 +569,19 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
             pending > 0,
             "{name}: no try failed before the recovery signed"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_loss_the_user_declined_leaves_nothing_to_finish() {
+    for take_over in [false, true] {
+        let enrolled = Enrolled::new(take_over).await;
+        let store = enrolled.store("after");
+        let (signer, signs) = enrolled.key_alone(&store, None).await;
+        close_any(signer).await;
+        shown(signs, enrolled.app_id);
+        assert!(!enrolled.says_enrolled("after", "to.bitkit"));
+        enrolled.end().await;
     }
 }
 

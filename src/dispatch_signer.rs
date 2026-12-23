@@ -41,7 +41,8 @@ use paykit_lib::signer::PaykitProtocol;
 use pubky::deep_links::{DeepLink, GrantRelayChannel};
 use pubky::errors::RequestError;
 use pubky::{
-    Capabilities, ClientId, Error as SdkError, HttpRelayInboxChannel, Keypair, Pubky, PubkySession,
+    Capabilities, ClientId, Error as SdkError, GrantInfo, HttpRelayInboxChannel, Keypair, Pubky,
+    PubkySession,
 };
 use pubky_dispatch_client::clock::SystemClock;
 use pubky_dispatch_client::store::{StateStore, StoreHandle, WriteBatch};
@@ -73,7 +74,9 @@ use crate::{
 };
 
 mod restore;
-use restore::{active_grants, finish_restored, restore_signer, restoring, Replaces};
+use restore::{
+    active_grants, apps_of, finish_restored, restore_signer, restoring, unfinished, Replaces,
+};
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
@@ -408,7 +411,7 @@ pub fn dispatch_resume(
         let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let mut signer = match open_signer(&store, &keypair, &home).await? {
+        let mut signer = match open_signer(signer_env(&store, &home)?, &keypair).await? {
             Some(signer) => signer,
             None => {
                 // No signer: a kept revocation with nothing signed for the app only drops what is
@@ -573,7 +576,7 @@ pub fn dispatch_install_id(
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let Some(signer) = open_signer(&store, &keypair, &home).await? else {
+        let Some(signer) = open_signer(signer_env(&store, &home)?, &keypair).await? else {
             return Ok(None);
         };
         let install = hex::encode(signer.install_id());
@@ -585,6 +588,9 @@ pub fn dispatch_install_id(
 /// Whether an approval on this device enrolled the app `client_id` for the identity
 /// `public_key` (z-base-32), so revoking its access should also revoke the enrollment with
 /// [`dispatch_revoke_app`]. Needs no secret key. An empty `store_key` means no store yet.
+///
+/// While a restore or take-over is unfinished, the apps it brings aren't known yet, and the answer
+/// is `true` for every app: [`dispatch_revoke_app`] finds out.
 #[uniffi::export]
 pub fn dispatch_app_enrolled(
     client_id: String,
@@ -603,7 +609,8 @@ pub fn dispatch_app_enrolled(
     // An approval kept but not signed yet counts too: revoking must stop it.
     Ok(!enrolled_apps(&store, &identity, &client_id)?.is_empty()
         || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
-        || revoking(&store, &identity, &client_id)?)
+        || revoking(&store, &identity, &client_id)?
+        || unfinished(&store, &identity)?)
 }
 
 /// The client IDs of the apps that approvals on this device enrolled for the identity
@@ -639,6 +646,9 @@ pub fn dispatch_enrolled_apps(
 /// whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
 /// refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
 /// then the app stays enrolled, and the user revokes it where the identity is managed.
+///
+/// Revoke the app's Homeserver grants only after a result or a `dispatch-pending` error. After any
+/// other error nothing may be kept, and an unfinished restore needs the grants to know the app.
 #[uniffi::export]
 pub fn dispatch_revoke_app(
     client_id: String,
@@ -652,47 +662,77 @@ pub fn dispatch_revoke_app(
     run(with_cleanup(discard_pieces, async move |pieces| {
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
-        let identity = keypair.public_key().z32();
-        // Keep the user's decision first: an approval in flight checks it before it is kept,
-        // at each step of signing and posting, and before granting, and if this call can't
-        // finish, `dispatch_resume` does.
-        let (had, revoked) = {
-            let _kept = kept_lock();
-            let had = !enrolled_apps(&store, &identity, &client_id)?.is_empty()
-                || !kept_for_app(&store, &identity, &client_id, &[])?.is_empty()
-                || revoking(&store, &identity, &client_id)?;
-            if had {
-                put_revoking(&store, &identity, &client_id, true)?;
-                // The App IDs kept now are never approved again, whatever drops their records
-                // before this call gets to them (an expiry, a resume).
-                let mut apps = enrolled_apps(&store, &identity, &client_id)?;
-                apps.extend(
-                    kept_for_app(&store, &identity, &client_id, &[])?
-                        .into_iter()
-                        .map(|(_, app_id, _)| app_id),
-                );
-                mark_revoked(&store, &identity, &apps)?;
-                (true, apps)
-            } else {
-                (false, Vec::new())
-            }
-        };
-        if !had {
-            return Ok(false);
-        }
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let Some(mut signer) = open_signer(&store, &keypair, &home).await? else {
-            // No signer: nothing was signed, so dropping what is kept is the whole revocation.
-            finish_unsigned_revocation(&store, &identity, &client_id, Some(&revoked))?;
-            return Ok(true);
-        };
-        // First, so that the revocation finds every app of its client. After a failure here,
-        // `revoke_open` keeps it.
-        let grants = async || active_grants(&home).await;
-        let _ = finish_restored(&store, &identity, &mut signer, grants).await;
-        let outcome = revoke_open(&mut signer, &store, &identity, &client_id, pieces).await;
-        close(signer, home, &store, &identity, outcome).await
+        let env = signer_env(&store, &home)?;
+        let grants = || active_grants(&home);
+        let outcome = revoke_app(env, &store, &keypair, &client_id, grants, pieces).await;
+        sign_out(home).await;
+        outcome
     }))
+}
+
+/// [`dispatch_revoke_app`] with the signer's surroundings in `env`.
+async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, PubkyCoreError>>>(
+    env: SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    client_id: &str,
+    grants: impl Fn() -> G,
+    pieces: &mut Abandoned,
+) -> Result<bool, PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    // Before the host takes the client's grants away: only they name its apps that an unfinished
+    // restore took over. The error has no code, as nothing is kept.
+    if unfinished(store, identity)? {
+        let grants = grants().await.map_err(|error| PubkyCoreError::State {
+            details: format!("the client's apps aren't known: {error}"),
+        })?;
+        for app_id in apps_of(&grants, client_id) {
+            remember_app(store, identity, client_id, app_id)?;
+        }
+    }
+    // Keep the user's decision first: an approval in flight checks it before it is kept,
+    // at each step of signing and posting, and before granting, and if this call can't
+    // finish, `dispatch_resume` does.
+    let (had, revoked) = {
+        let _kept = kept_lock();
+        let had = !enrolled_apps(store, identity, client_id)?.is_empty()
+            || !kept_for_app(store, identity, client_id, &[])?.is_empty()
+            || revoking(store, identity, client_id)?;
+        if had {
+            put_revoking(store, identity, client_id, true)?;
+            // The App IDs kept now are never approved again, whatever drops their records
+            // before this call gets to them (an expiry, a resume).
+            let mut apps = enrolled_apps(store, identity, client_id)?;
+            apps.extend(
+                kept_for_app(store, identity, client_id, &[])?
+                    .into_iter()
+                    .map(|(_, app_id, _)| app_id),
+            );
+            mark_revoked(store, identity, &apps)?;
+            (true, apps)
+        } else {
+            (false, Vec::new())
+        }
+    };
+    if !had {
+        return Ok(false);
+    }
+    let Some(mut signer) = open_signer(env, keypair).await? else {
+        // The restore stopped before it had a signer. Once it is repeated, `dispatch_resume`
+        // revokes the apps it brings.
+        if unfinished(store, identity)? {
+            return Err(pending_error(validation("a restore is unfinished")));
+        }
+        // No signer: nothing was signed, so dropping what is kept is the whole revocation.
+        finish_unsigned_revocation(store, identity, client_id, Some(&revoked))?;
+        return Ok(true);
+    };
+    // First, so that the revocation finds every app of its client. After a failure here,
+    // `revoke_open` keeps it.
+    let _ = finish_restored(store, identity, &mut signer, async || grants().await).await;
+    let outcome = revoke_open(&mut signer, store, identity, client_id, pieces).await;
+    close_signer(signer, store, identity, outcome).await
 }
 
 // Retirement is local. Even an early return finishes the live work and
@@ -1769,12 +1809,8 @@ fn open_store(store_dir: &str, store_key: &str) -> Result<Arc<SqliteStore>, Pubk
 }
 
 /// The identity's signer on this device, or `None` when this device holds no records for it.
-async fn open_signer(
-    store: &Arc<SqliteStore>,
-    keypair: &Keypair,
-    home: &Arc<RootHomeserver>,
-) -> Result<Option<Signer>, PubkyCoreError> {
-    match Signer::open(signer_env(store, home)?, keyring(keypair)?).await {
+async fn open_signer(env: SignerEnv, keypair: &Keypair) -> Result<Option<Signer>, PubkyCoreError> {
+    match Signer::open(env, keyring(keypair)?).await {
         Ok(signer) => Ok(Some(signer)),
         Err(SignerError::Refused(Refusal::NotSetUp)) => Ok(None),
         Err(error) => Err(signer_error(error)),
@@ -1792,7 +1828,7 @@ async fn open_or_create(
     kept: &Pending,
     pieces: &mut Abandoned,
 ) -> Result<Signer, PubkyCoreError> {
-    if let Some(signer) = open_signer(store, keypair, home).await? {
+    if let Some(signer) = open_signer(signer_env(store, home)?, keypair).await? {
         return Ok(signer);
     }
     let origin = kept.origin_shown.as_deref().ok_or_else(no_dispatch)?;
@@ -1812,11 +1848,21 @@ async fn close<T>(
     identity: &str,
     outcome: Result<T, PubkyCoreError>,
 ) -> Result<T, PubkyCoreError> {
+    let outcome = close_signer(signer, store, identity, outcome).await;
+    sign_out(home).await;
+    outcome
+}
+
+async fn close_signer<T>(
+    signer: Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    outcome: Result<T, PubkyCoreError>,
+) -> Result<T, PubkyCoreError> {
     // Best effort: a review that names a stale certificate is refused at approval, and the
     // approval that refuses it notes the current one.
     let _ = note_listed(store, identity, &signer);
     let closed = signer.close().await.map_err(signer_error);
-    sign_out(home).await;
     let value = outcome?;
     closed.map(|()| value)
 }
@@ -2863,10 +2909,7 @@ fn forget_unsigned(
         .iter()
         .any(|app| app.app_id == app_id && app.listed_cert.is_some());
     if listed {
-        let signed = store
-            .get(&unsigned_ns(identity), &unsigned_key(client_id, &app_id))
-            .map_err(store_error)?
-            .is_none();
+        let signed = !unsigned(store, identity, client_id, &app_id)?;
         let mut others = clients_of(store, identity, &app_id)?;
         others.retain(|other| other != client_id);
         if signed || others.is_empty() {
@@ -2942,6 +2985,17 @@ fn forget_apps(
         .delete(&apps_ns(identity), client_id.as_bytes().to_vec())
         .map_err(|error| validation(format!("enrolled app: {error}")))?;
     store.commit(batch).map_err(store_error)
+}
+
+/// Whether `client_id` was noted for an App ID by an approval that isn't signed yet.
+fn unsigned(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: &[u8; 16],
+) -> Result<bool, PubkyCoreError> {
+    let noted = store.get(&unsigned_ns(identity), &unsigned_key(client_id, app_id));
+    Ok(noted.map_err(store_error)?.is_some())
 }
 
 fn unsigned_ns(identity: &str) -> String {
@@ -6546,7 +6600,8 @@ mod tests {
         let created = open_or_create(&store, &keypair, &home, &request, &kept, pieces).await;
         let error = created.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/request: "), "{error}");
-        let left = open_signer(&store, &keypair, &home).await.unwrap();
+        let env = signer_env(&store, &home).unwrap();
+        let left = open_signer(env, &keypair).await.unwrap();
         assert!(left.is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
