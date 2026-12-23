@@ -3774,7 +3774,9 @@ public func dispatchEnrolledApps(publicKey: String, storeDir: String, storeKey: 
  * first approval. Keep it in device-only secure storage beside `store_key`: if the records in
  * `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
  * The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
- * padding: decode both and compare the bytes. Read it again after each approval. Sends nothing.
+ * padding: decode both and compare the bytes. Read it again after each approval, and after
+ * [`dispatch_restore`] or [`dispatch_take_over_signing`] answered `signing`: a new install has a
+ * new ID. Sends nothing.
  */
 public func dispatchInstallId(secretKey: String, storeDir: String, storeKey: String)throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
@@ -3793,23 +3795,33 @@ public func dispatchInstallId(secretKey: String, storeDir: String, storeKey: Str
  * It restores only when the newest `identity.json` names `remembered`, the ID that
  * [`dispatch_install_id`] gave before, or this install. The signer's backup is used. Only when that
  * is missing, unreadable or still stale at a second try does it go on with the identity key alone.
+ * That can revoke connected apps, and then it asks first.
  *
  * Returns JSON:
- * - `state`: `signing`, `other` when another install signs for the identity and nothing was done,
- * or `none` when the identity has no Dispatch account;
- * - `reconnect`: the client IDs of the apps that still have a Homeserver grant and no Dispatch
- * enrollment any more, so the user connects them again.
+ * - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
+ * `other` when another install signs for the identity and nothing was done; or `none` when the
+ * identity has no Dispatch account;
+ * - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
+ * until the user connects them again;
+ * - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
+ * as `confirmed` once the user accepted that. It is good for exactly what was shown: if the
+ * account changed since, the answer is `confirm` again, with what would be lost now.
+ *
+ * An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
+ * `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty.
  *
  * After an error or an interruption, call it again: it finishes what it started. A version it
- * signed before that, [`dispatch_resume`] delivers too.
+ * signed before that, [`dispatch_resume`] delivers too. After `signing`, read
+ * [`dispatch_install_id`] again.
  */
-public func dispatchRestore(secretKey: String, storeDir: String, storeKey: String, remembered: String?)throws  -> String  {
+public func dispatchRestore(secretKey: String, storeDir: String, storeKey: String, remembered: String?, confirmed: String? = nil)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
     uniffi_pubkycore_fn_func_dispatch_restore(
         FfiConverterString.lower(secretKey),
         FfiConverterString.lower(storeDir),
         FfiConverterString.lower(storeKey),
-        FfiConverterOptionString.lower(remembered),$0
+        FfiConverterOptionString.lower(remembered),
+        FfiConverterOptionString.lower(confirmed),$0
     )
 })
 }
@@ -3863,19 +3875,20 @@ public func dispatchRevokeApp(clientId: String, secretKey: String, storeDir: Str
 }
 /**
  * Take the identity of `secret_key` over from the app or device that signs for it now. That one
- * stops signing, and the apps the user connected stay connected. Call it only as the user's own
- * action, which confirms it.
+ * stops signing, and the apps the user connected stay connected, unless the answer is `confirm`.
+ * Call it only as the user's own action, which confirms it.
  *
  * Also the way on after `other-signer`, `first-account-present` and `first-enrollment-changed`.
  * It goes on, answers and is called again like [`dispatch_restore`], except that `state` is never
  * `other`.
  */
-public func dispatchTakeOverSigning(secretKey: String, storeDir: String, storeKey: String)throws  -> String  {
+public func dispatchTakeOverSigning(secretKey: String, storeDir: String, storeKey: String, confirmed: String? = nil)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePubkyCoreError_lift) {
     uniffi_pubkycore_fn_func_dispatch_take_over_signing(
         FfiConverterString.lower(secretKey),
         FfiConverterString.lower(storeDir),
-        FfiConverterString.lower(storeKey),$0
+        FfiConverterString.lower(storeKey),
+        FfiConverterOptionString.lower(confirmed),$0
     )
 })
 }
@@ -4406,10 +4419,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 50975) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 52478) {
+    if (uniffi_pubkycore_checksum_func_dispatch_install_id() != 41597) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_restore() != 47876) {
+    if (uniffi_pubkycore_checksum_func_dispatch_restore() != 14140) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_dispatch_resume() != 46676) {
@@ -4421,7 +4434,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_pubkycore_checksum_func_dispatch_revoke_app() != 33718) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_pubkycore_checksum_func_dispatch_take_over_signing() != 17006) {
+    if (uniffi_pubkycore_checksum_func_dispatch_take_over_signing() != 5412) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_pubkycore_checksum_func_generate_mnemonic_phrase() != 38398) {
