@@ -4,7 +4,7 @@ use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 
 use super::restore::{self, close_any, Enrolled, Failed};
 use super::*;
-use crate::dispatch_signer::restore::{finish_restored, restore, Replaces, Signs};
+use crate::dispatch_signer::restore::{finish_restored, restore, unfinished, Replaces, Signs};
 
 #[tokio::test]
 async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_takes_it_back() {
@@ -89,6 +89,23 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
         assert_eq!(enrolled.named().await, enrolled.first.install_id());
     }
 
+    // A take-over that failed is over once the next one asks first, and the user leaves it at that.
+    let (signer, signs) = enrolled.key_alone(&ring, None).await;
+    close_any(signer).await;
+    let survey = restore::shown(signs, enrolled.app_id);
+    enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+        path: "/v1/enroll".into(),
+        after: 0,
+    });
+    let (signer, signs) = enrolled.key_alone(&ring, Some(&survey)).await;
+    signs.unwrap_err();
+    close_any(signer).await;
+    assert!(unfinished(&ring, &enrolled.identity()).unwrap());
+    let (signer, signs) = enrolled.key_alone(&ring, None).await;
+    close_any(signer).await;
+    restore::shown(signs, enrolled.app_id);
+    assert!(!unfinished(&ring, &enrolled.identity()).unwrap());
+
     assert!(enrolled.restored(&ring, "changed").await.is_empty());
     enrolled.assert_connected(&ring, "changed");
     enrolled.end().await;
@@ -114,8 +131,16 @@ async fn an_accepted_loss_is_named_after_a_take_over_by_an_install_that_signed_b
 async fn an_interrupted_take_over_reads_what_changed_since() {
     // Whether this install's own first approval met the account of the other one, and whether the
     // app starts again before the user taps again.
-    for (met, starts) in [(true, false), (true, true), (false, false), (false, true)] {
-        let label = format!("met: {met}, starts: {starts}");
+    // Whether the user revoked an app before: only a finished take-over says what became of it.
+    for (met, starts, waits) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (false, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let label = format!("met: {met}, starts: {starts}, waits: {waits}");
         let mut enrolled = Enrolled::new(true).await;
         let ring = enrolled.store("ring");
         if met {
@@ -143,6 +168,12 @@ async fn an_interrupted_take_over_reads_what_changed_since() {
             .await
             .unwrap();
         if starts {
+            let identity = enrolled.identity();
+            assert!(unfinished(&ring, &identity).unwrap(), "{label}");
+            if waits {
+                remember_app(&ring, &identity, "late.example", [7; 16]).unwrap();
+                put_revoking(&ring, &identity, "late.example", true).unwrap();
+            }
             let mut signer = enrolled.open_key_alone(&ring).await.unwrap();
             // Only the user can go on from there, as before the take-over.
             for _ in 0..2 {
@@ -156,6 +187,9 @@ async fn an_interrupted_take_over_reads_what_changed_since() {
             signer.close().await.unwrap();
             // Or there is nothing left to go on with.
             assert_eq!(enrolled.open_key_alone(&ring).await.is_ok(), met, "{label}");
+            assert_eq!(unfinished(&ring, &identity).unwrap(), waits, "{label}");
+            let revoking = revoking(&ring, &identity, "late.example").unwrap();
+            assert_eq!(revoking, waits, "{label}");
         }
         let (signer, signs) = enrolled.key_alone(&ring, Some(&survey)).await;
         assert_eq!(signs.unwrap(), Signs::This, "{label}");

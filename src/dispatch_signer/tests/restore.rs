@@ -4,7 +4,8 @@ use pubky_dispatch_signer::{BackupFound, KeyRecoveryStop};
 
 use super::*;
 use crate::dispatch_signer::restore::{
-    finish_restored, note_restored, restore, restore_error, Replaces, Signs,
+    finish_restored, note_restored, put_apps, restore, restore_error, unfinished, Replaces, Signs,
+    RESTORING_NS,
 };
 
 type Read = Result<Option<Vec<u8>>, TransportError>;
@@ -674,6 +675,109 @@ async fn a_restore_leaves_an_install_that_took_over_meanwhile_alone() {
     assert_eq!(signs.unwrap(), Signs::Other);
     assert!(signer.is_none());
     assert_ne!(enrolled.named().await, enrolled.first.install_id());
+    // Nothing is left to finish.
+    assert!(!enrolled.says_enrolled("after", "to.bitkit"));
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_restore_that_finds_another_install_or_no_account_ends_the_one_before() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    // Whether the user revoked an app since: only a finished restore can say what became of it.
+    for waits in [false, true] {
+        let enrolled = Enrolled::new(false).await;
+        let (store, identity) = (enrolled.store("after"), enrolled.identity());
+        // The first one stops at its second read of the backup, before the signer has it.
+        let reads = AtomicUsize::new(0);
+        let unread = move |path: &str| {
+            let later = path == SIGNER_BACKUP_PATH && reads.fetch_add(1, SeqCst) > 0;
+            later.then(|| Err(offline()))
+        };
+        let (signer, signs) = enrolled.restore(&store, unread, |_| None).await;
+        signs.unwrap_err();
+        assert!(signer.is_none());
+        assert!(enrolled.says_enrolled("after", "to.bitkit"));
+        if waits {
+            remember_app(&store, &identity, "to.bitkit", enrolled.app_id).unwrap();
+            put_revoking(&store, &identity, "to.bitkit", true).unwrap();
+        }
+        let third = enrolled.store("third");
+        let third = enrolled.scripted.take_over(&third, &enrolled.keypair).await;
+        let (signer, signs) = enrolled.restore(&store, |_| None, |_| None).await;
+        assert_eq!(signs.unwrap(), Signs::Other);
+        assert!(signer.is_none());
+        assert_eq!(unfinished(&store, &identity).unwrap(), waits);
+        assert_eq!(revoking(&store, &identity, "to.bitkit").unwrap(), waits);
+        third.close().await.unwrap();
+        enrolled.end().await;
+    }
+
+    let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let keypair = Keypair::random();
+    let (env, identity) = (
+        Scripted::new(&keypair).env(&store),
+        keypair.public_key().z32(),
+    );
+    put_apps(RESTORING_NS, &store, &identity, Some(&[[7; 16]])).unwrap();
+    let (mut here, any) = (None, Replaces::Any);
+    let signs = restore(&mut here, &env, &store, &keypair, &any, &[], None).await;
+    assert_eq!(signs.unwrap(), Signs::None);
+    assert!(!unfinished(&store, &identity).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_install_that_took_over_since_ends_what_a_restore_left_to_finish() {
+    let enrolled = Enrolled::new(true).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let write = |to: &str| (to == IDENTITY_PATH).then_some(Failed::Unsent);
+    let (signer, signs) = enrolled.restore(&store, |_| None, write).await;
+    signs.unwrap_err();
+    close_any(signer).await;
+    // It signs at the next start, and the grants can't be read.
+    let mut signer = enrolled.open(&store).await.unwrap();
+    let failed = async || Err(validation("offline"));
+    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+    finished.unwrap_err();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(enrolled.says_enrolled("after", "to.bitkit"));
+
+    let third = enrolled.store("third");
+    let third = enrolled.scripted.take_over(&third, &enrolled.keypair).await;
+    let error = enrolled.resumed(&store, &mut signer).await.unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+    assert!(!enrolled.says_enrolled("after", "to.bitkit"));
+    signer.close().await.unwrap();
+    third.close().await.unwrap();
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_lost_app_is_still_named_after_another_install_took_over_in_between() {
+    let enrolled = Enrolled::new(true).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let (signer, signs) = enrolled.key_alone(&store, None).await;
+    close_any(signer).await;
+    let survey = shown(signs, enrolled.app_id);
+    // The app starts again before the call could tell what was lost, and can't read the grants.
+    let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+    assert_eq!(signs.unwrap(), Signs::This);
+    let mut signer = signer.unwrap();
+    let failed = async || Err(validation("offline"));
+    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+    finished.unwrap_err();
+
+    let third = enrolled.store("third");
+    let third = enrolled.scripted.take_over(&third, &enrolled.keypair).await;
+    enrolled.resumed(&store, &mut signer).await.unwrap_err();
+    signer.close().await.unwrap();
+    third.close().await.unwrap();
+    assert!(!enrolled.says_enrolled("after", "to.bitkit"));
+    let reconnect = enrolled.restored(&store, "taken back").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
     enrolled.end().await;
 }
 
