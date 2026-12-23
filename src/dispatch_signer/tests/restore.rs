@@ -261,7 +261,7 @@ async fn an_identity_without_a_dispatch_account_has_nothing_to_restore() {
 }
 
 fn no_backup(path: &str) -> Option<Read> {
-    (path == SIGNER_BACKUP_PATH).then(|| Ok(None))
+    (path == SIGNER_BACKUP_PATH).then_some(Ok(None))
 }
 
 /// What the user is shown before the key alone goes on: the app would be lost.
