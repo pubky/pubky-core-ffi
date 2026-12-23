@@ -1009,7 +1009,10 @@ async fn approve_open(
         revoke_kept(signer, store, identity, &client_id, true, pieces).await?;
         signer.resume().await.map_err(signer_error)?;
     }
-    if earlier.has_approval() {
+    // A consent that nothing was signed with gives way to what the user confirmed now.
+    if earlier.sealed_claim.is_some()
+        || (earlier.consent.is_some() && signer.holds_claim(&request.hash).map_err(signer_error)?)
+    {
         return match resume_one(signer, keypair, store, identity, request, earlier, pieces).await? {
             true => Ok(()),
             // Dropped: the request changed or was refused since it was kept.
@@ -1276,6 +1279,13 @@ async fn resume_one(
             kept.retire_claim(store, identity, request, pieces)?;
             return Ok(false);
         }
+        // The signer withholds it (recovering, handing over), or its newest version isn't published
+        // yet: wait for it, until the approval expires, instead of dropping it.
+        None if signer.holds_claim(&request.hash).map_err(signer_error)? => {
+            return Err(pending_error(validation(
+                "the signer holds this approval's claim for now",
+            )));
+        }
         None => {
             let review = match signer.review(&request.signed, &request.auth) {
                 Ok(review) => review,
@@ -1287,21 +1297,13 @@ async fn resume_one(
                 }
             };
             // Sign only what the user confirmed (signer host guide 3.2): their saved choice,
-            // or, saved before the review, a first approval with nothing to renew.
+            // or, saved before the review, a first approval with nothing to renew. A choice to
+            // renew a certificate that was replaced since doesn't apply any more.
             let renews = review.renews;
             let review = match &kept.consent {
                 Some(consent) => consent.apply_to(review).ok(),
                 None => (!renews || renewal_shown(signer, &kept, review.app_id)?).then_some(review),
             };
-            // An approval signed before (its consent is saved) reads as a renewal of its own
-            // certificate while the signer withholds its claim (recovering, handing over) or its
-            // newest version isn't published yet: wait for it, until the approval expires,
-            // instead of dropping it. Nothing is signed on this path.
-            if review.is_none() && renews && kept.consent.is_some() {
-                return Err(pending_error(validation(
-                    "the signer holds this approval's claim for now",
-                )));
-            }
             let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
                 drop_pending_as_read(store, identity, &request.hash, Some(&kept))
                     .map_err(pending_error)?;
@@ -2539,7 +2541,8 @@ fn save_pending(
 
 /// Keep what the user just confirmed, for a caller holding [`kept_lock`]. One kept with saved
 /// consent goes on from where it stopped, within its hour: confirming it again doesn't extend
-/// that, so neither an old relay nor a consent that no longer applies is retried longer. One
+/// that, so neither an old relay nor a consent that no longer applies is retried longer. What the
+/// user saw now is noted with it, in case nothing was signed with that consent. One
 /// whose grant was sent answers the same request for its hour. Past its hour, what the user
 /// confirms now replaces it. Always keep a grant that may have gone out.
 fn keep_confirmed(
@@ -2549,7 +2552,21 @@ fn keep_confirmed(
     mut confirmed: Pending,
 ) -> Result<Option<Pending>, PubkyCoreError> {
     match kept_approval(store, identity, hash)? {
-        Some(earlier) if earlier.stands(confirmed.saved_at) => Ok(None),
+        Some(earlier) if earlier.stands(confirmed.saved_at) => {
+            let shown = Pending {
+                renews_shown: confirmed.renews_shown,
+                renews_certificate_shown: confirmed.renews_certificate_shown,
+                origin_shown: confirmed.origin_shown,
+                ..earlier.clone()
+            };
+            if earlier.grant == GrantDelivery::Unsent
+                && earlier.sealed_claim.is_none()
+                && !same_approval(Some(&earlier), Some(&shown))
+            {
+                put_pending(store, identity, hash, &shown)?;
+            }
+            Ok(None)
+        }
         replaced => {
             confirmed.replaces_sent = replaced.as_ref().is_some_and(|earlier| {
                 earlier.replaces_sent || earlier.grant == GrantDelivery::Sent
@@ -6312,21 +6329,22 @@ mod tests {
                 .await
                 .unwrap();
 
-            // The hour of one is over: a resume drops it, while the other one still waits.
+            // The hour of one is over, and the newer renewal replaced the other: a resume drops both.
             let expire = |hash: &[u8; 32]| {
                 let mut kept = kept_approval(&store, &identity, hash).unwrap().unwrap();
                 kept.saved_at -= PENDING_TTL_SECS + 1;
                 save_pending(&store, &identity, hash, &kept).unwrap();
             };
-            let [(again, waiting), (_, dropped)] = &failed;
-            expire(dropped);
+            let [(again, replaced), (_, expired)] = &failed;
+            expire(expired);
             let pieces = &mut Vec::new();
             let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
-            assert!(resumed.is_err());
-            assert!(kept_approval(&store, &identity, dropped).unwrap().is_none());
+            assert_eq!(resumed.unwrap(), 0);
+            for hash in [replaced, expired] {
+                assert!(kept_approval(&store, &identity, hash).unwrap().is_none());
+            }
             let after_resume = enrolled();
-            // The user confirms the other one again after its hour, and it is refused now.
-            expire(waiting);
+            // The user confirms one of them again, and it is refused now.
             let refused = confirm_and_approve(&mut signer, &keypair, &store, again).await;
             let error = refused.unwrap_err().to_string();
             assert!(
@@ -6723,6 +6741,30 @@ mod tests {
         assert!(shop.revocable("new.example"));
         assert_eq!(shop.enrolled(), ["new.example", "shop.example"]);
         shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_a_newer_one_replaced_ends_or_is_signed_as_confirmed_anew() {
+        // The user confirms the same link again, or the app starts again.
+        for confirms in [true, false] {
+            let mut shop = ConnectedShop::new().await;
+            let replaced = shop.link("shop.example");
+            shop.fail_to_approve(&replaced, false).await;
+            let newer = shop.link("shop.example");
+            shop.approve(&newer).await.unwrap();
+            let listed = shop.signer.apps().unwrap()[0].listed_cert;
+            if confirms {
+                shop.approve(&replaced).await.unwrap();
+            }
+            assert_eq!(shop.resume().await, Ok(0), "confirms: {confirms}");
+            let now = shop.signer.apps().unwrap()[0].listed_cert;
+            assert_eq!(now != listed, confirms);
+            let hash = EnrollmentRequest::parse(&replaced).unwrap().hash;
+            let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
+            assert_eq!(kept.is_some(), confirms);
+            assert_eq!(shop.enrolled(), ["shop.example"]);
+            shop.close().await;
+        }
     }
 
     #[tokio::test]
@@ -8217,8 +8259,8 @@ mod tests {
             std::env::temp_dir().join(format!("dispatch-reconfirm-test-{}", unix_now_nanos()));
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
         let consented = || consented_approval(&bitkit_link(&["paykit_pay"]).0);
-        // Confirmed again, through the same link or another, or shown another renewal: kept as it
-        // was, its hour not extended.
+        // Confirmed again, through the same link or another, or shown another renewal: kept, its hour
+        // not extended, with what the user saw now.
         let first = consented();
         let mut changed = Pending::confirmed(&first.url);
         changed.renews_shown = true;
@@ -8233,14 +8275,15 @@ mod tests {
         {
             let hash = [n as u8 + 10; 32];
             save_pending(&store, "me", &hash, &first).unwrap();
+            let shown = (again.renews_shown, again.renews_certificate_shown.clone());
             keep_confirmed(&store, "me", &hash, again).unwrap();
             let kept = kept_approval(&store, "me", &hash).unwrap().unwrap();
             assert_eq!(
                 (kept.saved_at, kept.url.as_str()),
                 (first.saved_at, first.url.as_str())
             );
-            assert!(kept.consent.is_some() && !kept.renews_shown);
-            assert!(kept.renews_certificate_shown.is_none());
+            assert!(kept.consent.is_some());
+            assert_eq!((kept.renews_shown, kept.renews_certificate_shown), shown);
         }
         // Past its hour, or without consent: what the user confirms now replaces it.
         let mut expired = consented();
