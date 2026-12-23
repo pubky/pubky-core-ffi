@@ -343,15 +343,10 @@ async fn make_signer(
                 }
                 false
             }
-            _ => {
-                if matches!(replaces, Replaces::Any) && first_enrollment_changed(signer) {
-                    return take_over_first_enrollment(
-                        signer, store, identity, grants, confirmed, begun,
-                    )
-                    .await;
-                }
-                return Err(stopped(signer, resumed.err()));
-            }
+            // Its own first enrollment met an account that another install had set up, there or at
+            // another Dispatch: only the user can have it give way.
+            SignerStatus::FirstEnrollmentHeld if matches!(replaces, Replaces::Any) => false,
+            _ => return Err(stopped(signer, resumed.err())),
         },
     };
     let own = here.as_ref().map(Signer::install_id);
@@ -472,41 +467,6 @@ async fn set_up_elsewhere(
         }
         Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::NoCopy))) => Ok(false),
         Err(error) => Err(restore_error(error)),
-    }
-}
-
-/// This install's own first enrollment met an account that another one had set up meanwhile.
-fn first_enrollment_changed(signer: &Signer) -> bool {
-    signer.status() == SignerStatus::FirstEnrollmentHeld
-}
-
-/// The signer drops such a first enrollment only together with the restore of that account.
-async fn take_over_first_enrollment(
-    signer: &mut Signer,
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    grants: &[GrantInfo],
-    confirmed: Option<&str>,
-    begun: &mut bool,
-) -> Result<Signs, PubkyCoreError> {
-    let origin = signer.first_enrollment_origin().map_err(signer_error)?;
-    let origin = origin.map(str::to_owned).ok_or_else(no_dispatch)?;
-    let mut changed = false;
-    loop {
-        let shown = signer.survey_first_enrollment_restore(&origin).await;
-        let shown = shown.map_err(restore_error)?;
-        let lost = lost_in(&shown.recovery);
-        if let Some(losing) = unconfirmed(&shown.recovery, &lost, grants, confirmed) {
-            return Ok(losing);
-        }
-        put_apps(RESTORING_NS, store, identity, Some(&lost))?;
-        *begun = true;
-        let accepted = UserConfirmed::shown_and_confirmed();
-        match signer.restore_first_enrollment(&shown, &[], accepted).await {
-            Ok(()) => return Ok(Signs::This),
-            Err(error) if !changed && survey_changed(&error) => changed = true,
-            Err(error) => return Err(restore_error(error)),
-        }
     }
 }
 
