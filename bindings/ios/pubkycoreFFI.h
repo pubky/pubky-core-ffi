@@ -1127,7 +1127,7 @@ uint16_t uniffi_pubkycore_checksum_func_derive_grant_encryption_key(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ACK_APPROVAL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_ACK_APPROVAL
 uint16_t uniffi_pubkycore_checksum_func_dispatch_ack_approval(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_APP_ENROLLED
@@ -1145,13 +1145,13 @@ uint16_t uniffi_pubkycore_checksum_func_dispatch_approve_request(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AUTH_URL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AUTH_URL
 uint16_t uniffi_pubkycore_checksum_func_dispatch_auth_url(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AWAIT_APPROVAL
 #define UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_AWAIT_APPROVAL
 uint16_t uniffi_pubkycore_checksum_func_dispatch_await_approval(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_PUBKYCORE_CHECKSUM_FUNC_DISPATCH_RESUME

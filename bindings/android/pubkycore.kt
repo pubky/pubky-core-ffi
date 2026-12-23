@@ -1222,15 +1222,15 @@ fun uniffi_pubkycore_fn_func_delete_with_session(`url`: RustBuffer.ByValue,`sess
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_derive_grant_encryption_key(`sessionSecret`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-fun uniffi_pubkycore_fn_func_dispatch_ack_approval(`authUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+fun uniffi_pubkycore_fn_func_dispatch_ack_approval(`authUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_pubkycore_fn_func_dispatch_app_enrolled(`clientId`: RustBuffer.ByValue,`publicKey`: RustBuffer.ByValue,`storeDir`: RustBuffer.ByValue,`storeKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_pubkycore_fn_func_dispatch_approve_request(`authUrl`: RustBuffer.ByValue,`secretKey`: RustBuffer.ByValue,`storeDir`: RustBuffer.ByValue,`storeKey`: RustBuffer.ByValue,`review`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-fun uniffi_pubkycore_fn_func_dispatch_auth_url(`grantUrl`: RustBuffer.ByValue,`signedRequest`: RustBuffer.ByValue,`dispatchOrigin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+fun uniffi_pubkycore_fn_func_dispatch_auth_url(`grantUrl`: RustBuffer.ByValue,`signedRequest`: RustBuffer.ByValue,`dispatchOrigin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-fun uniffi_pubkycore_fn_func_dispatch_await_approval(`authUrl`: RustBuffer.ByValue,`timeoutSecs`: Int,uniffi_out_err: UniffiRustCallStatus,
+fun uniffi_pubkycore_fn_func_dispatch_await_approval(`authUrl`: RustBuffer.ByValue,`timeoutSecs`: Int,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_pubkycore_fn_func_dispatch_resume(`secretKey`: RustBuffer.ByValue,`storeDir`: RustBuffer.ByValue,`storeKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Int
@@ -4598,13 +4598,13 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
          * Acknowledge only after the app durably accepts the approval. Safe to retry.
          */
     @Throws(PubkyCoreException::class) fun `dispatchAckApproval`(`authUrl`: kotlin.String)
-        =
+        = 
     uniffiRustCallWithError(PubkyCoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_pubkycore_fn_func_dispatch_ack_approval(
         FfiConverterString.lower(`authUrl`),_status)
 }
-
-
+    
+    
 
         /**
          * Whether an approval on this device enrolled the app `client_id` for the identity
@@ -4655,7 +4655,7 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
 }
     )
     }
-
+    
 
         /**
          * Read the companion approval from the locally saved Dispatch URL off the UI thread.
@@ -4670,7 +4670,7 @@ public object FfiConverterSequenceTypeEventStreamUser: FfiConverterRustBuffer<Li
 }
     )
     }
-
+    
 
         /**
          * Finish the approvals of this identity that were confirmed but not delivered, then run the

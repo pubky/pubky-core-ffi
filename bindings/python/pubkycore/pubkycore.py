@@ -4428,7 +4428,7 @@ def dispatch_ack_approval(auth_url: "str") -> None:
     """
 
     _UniffiConverterString.check_lower(auth_url)
-
+    
     _uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_ack_approval,
         _UniffiConverterString.lower(auth_url))
 
@@ -4495,11 +4495,11 @@ def dispatch_auth_url(grant_url: "str",signed_request: "bytes",dispatch_origin: 
     """
 
     _UniffiConverterString.check_lower(grant_url)
-
+    
     _UniffiConverterBytes.check_lower(signed_request)
-
+    
     _UniffiConverterOptionalString.check_lower(dispatch_origin)
-
+    
     return _UniffiConverterString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_auth_url,
         _UniffiConverterString.lower(grant_url),
         _UniffiConverterBytes.lower(signed_request),
@@ -4514,9 +4514,9 @@ def dispatch_await_approval(auth_url: "str",timeout_secs: "int") -> "typing.Opti
     """
 
     _UniffiConverterString.check_lower(auth_url)
-
+    
     _UniffiConverterUInt32.check_lower(timeout_secs)
-
+    
     return _UniffiConverterOptionalBytes.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_await_approval,
         _UniffiConverterString.lower(auth_url),
         _UniffiConverterUInt32.lower(timeout_secs)))
