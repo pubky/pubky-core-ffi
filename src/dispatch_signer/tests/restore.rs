@@ -801,6 +801,40 @@ async fn connected_before_the_restore_finished(resumes: bool) {
 }
 
 #[tokio::test]
+async fn a_lost_app_is_named_until_an_approval_reached_the_one_that_replaces_it() {
+    on_runtime(replaced_without_a_grant()).await;
+}
+
+async fn replaced_without_a_grant() {
+    let (mut enrolled, survey) = on_two_devices(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let (signer, _) = enrolled.key_alone(&store, Some(&survey)).await;
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "lost").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
+
+    let keys = AppKeys::generate().unwrap();
+    let (relay, _) = answering_relay("500 Internal Server Error", |_| {}).await;
+    let (link, hash) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+    let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+    let mut signer = enrolled.open(&store).await.unwrap();
+    let approved = confirm_and_approve(&mut signer, &enrolled.keypair, &store, &link).await;
+    let error = approved.unwrap_err().to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    signer.close().await.unwrap();
+    let doc = enrolled.scripted.dispatch.identity_doc().unwrap();
+    assert!(doc.listed_cert(&keys.app_id_bytes()).is_some());
+    assert_eq!(enrolled.restored(&store, "kept").await, ["to.bitkit"]);
+    // Its hour is over.
+    drop_pending(&store, &identity, &hash).unwrap();
+    assert_eq!(enrolled.restored(&store, "dropped").await, ["to.bitkit"]);
+
+    let granted = grant_of("to.bitkit", &keys.app_id_bytes());
+    enrolled.grants.push(granted);
+    assert!(enrolled.restored(&store, "connected").await.is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn the_key_alone_restores_at_once_when_the_dispatch_shows_every_certificate() {
     let enrolled = Enrolled::new(false).await;
     let cert = enrolled.first.certificates().unwrap().remove(0);

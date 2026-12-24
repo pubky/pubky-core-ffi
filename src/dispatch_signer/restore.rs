@@ -694,6 +694,14 @@ pub(super) fn note_restored(
         };
         let mut known = enrolled_apps(store, identity, client_id)?;
         known.retain(|other| !stayed.chunks(2).any(|pair| pair == [app_id, *other]));
+        // An approval may never have reached its app. The Homeserver lists a grant once the app used
+        // it, and until then the kept approval says that it was sent.
+        let kept = kept_for_app(store, identity, client_id, &[])?;
+        let sent = |app_id: &[u8; 16]| {
+            let mut own = kept.iter().filter(|(_, own, _)| own == app_id);
+            own.any(|(.., kept)| kept.grant == GrantDelivery::Sent)
+        };
+        known.retain(|other| owner(grants, other).is_some() || sent(other));
         if !known.iter().any(|app_id| listed.contains(app_id)) {
             unconnected.push(app_id);
         }
