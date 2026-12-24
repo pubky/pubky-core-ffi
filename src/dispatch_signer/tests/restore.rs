@@ -1,4 +1,5 @@
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
@@ -142,7 +143,8 @@ impl Enrolled {
         enrolled
     }
 
-    /// The app `client_id` connects at the install `first`, with a new App ID.
+    /// The app `client_id` connects at the install `first`, with a new App ID. Neither the
+    /// Homeserver nor the Dispatch shows its certificate, so a recovery with the key alone loses it.
     pub(super) async fn connect(&mut self, client_id: &str) -> [u8; 16] {
         let (relay, _) = loopback_relay().await;
         let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
@@ -154,6 +156,8 @@ impl Enrolled {
             .unwrap();
         join(&self.scripted.dispatch, &keys, &self.first);
         let app_id = keys.app_id_bytes();
+        let dispatch = &self.scripted.dispatch;
+        dispatch.show_listed_cert(app_id, serde_json::Value::Null);
         self.grants.push(grant_of(client_id, &app_id));
         app_id
     }
@@ -210,13 +214,25 @@ impl Enrolled {
     }
 
     /// What [`dispatch_enrolled_apps`] answers for it.
-    fn lists(&self, name: &str) -> Vec<String> {
+    pub(super) fn lists(&self, name: &str) -> Vec<String> {
         let path = self.dir.join(name).to_str().unwrap().to_owned();
         dispatch_enrolled_apps(self.identity(), path, "ab".repeat(32)).unwrap()
     }
 
+    /// What [`dispatch_name_app`] answers for it.
+    fn names(&self, name: &str, app_id: &[u8; 16], client_id: &str) -> bool {
+        let path = self.dir.join(name).to_str().unwrap().to_owned();
+        let (app_id, key) = (hex::encode(app_id), "ab".repeat(32));
+        dispatch_name_app(app_id, client_id.into(), self.identity(), path, key).unwrap()
+    }
+
+    /// What [`dispatch_install_id`] answers for it.
+    pub(super) async fn install_id(&self, name: &str) -> Option<String> {
+        install_id(&self.keypair, self.dir.join(name)).await
+    }
+
     /// The user revokes the app `client_id` with the signer that `store` holds.
-    async fn revokes(
+    pub(super) async fn revokes(
         &self,
         store: &Arc<SqliteStore>,
         client_id: &str,
@@ -262,6 +278,14 @@ impl Enrolled {
             .await
     }
 
+    /// What lets another install become the signer.
+    pub(super) fn replaces(&self) -> Replaces {
+        match self.take_over {
+            true => Replaces::Any,
+            false => Replaces::Remembered(Some(hex::encode(self.first.install_id()))),
+        }
+    }
+
     async fn restore_confirmed(
         &self,
         store: &Arc<SqliteStore>,
@@ -271,16 +295,12 @@ impl Enrolled {
     ) -> (Option<Signer>, Result<Signs, PubkyCoreError>) {
         let env = self.env(store, read, write);
         let mut here = None;
-        let replaces = match self.take_over {
-            true => Replaces::Any,
-            false => Replaces::Remembered(Some(hex::encode(self.first.install_id()))),
-        };
         let signs = restore(
             &mut here,
             &env,
             store,
             &self.keypair,
-            &replaces,
+            &self.replaces(),
             &self.grants,
             confirmed,
         )
@@ -395,6 +415,62 @@ async fn only_the_remembered_install_is_restored_and_its_app_stays_connected() {
     assert_eq!(signs.unwrap(), Signs::Other);
     here.unwrap().close().await.unwrap();
     let _ = std::fs::remove_dir_all(enrolled.dir);
+}
+
+#[tokio::test]
+async fn an_install_has_an_id_only_once_it_signed_a_version() {
+    // A new pubky: before its first enrollment, and with a version whose delivery failed.
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    let dir = std::env::temp_dir().join(format!("dispatch-id-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let signer = scripted.create(&store, &keypair).await;
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    signer.close().await.unwrap();
+    assert_eq!(install_id(&keypair, dir.clone()).await, None);
+    scripted.lose_next_version();
+    let env = scripted.env(&store);
+    let mut signer = Signer::open(env, keyring(&keypair).unwrap()).await.unwrap();
+    signer.resume().await.unwrap_err();
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    let id = hex::encode(signer.install_id());
+    signer.close().await.unwrap();
+    assert_eq!(install_id(&keypair, dir.clone()).await, Some(id));
+    let _ = std::fs::remove_dir_all(dir);
+
+    // An approval after a reinstall, for a Dispatch that doesn't have the pubky's account.
+    let enrolled = Enrolled::new(true).await;
+    let elsewhere = Scripted {
+        files: enrolled.scripted.files.clone(),
+        ..Scripted::new(&enrolled.keypair)
+    };
+    let store = enrolled.store("elsewhere");
+    let mut signer = elsewhere.create(&store, &enrolled.keypair).await;
+    let _ = signer.resume().await;
+    assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
+    signer.close().await.unwrap();
+    assert_eq!(enrolled.install_id("elsewhere").await, None);
+
+    // A take-over with the key alone, interrupted before it signed.
+    let store = enrolled.store("after");
+    let (signer, signs) = enrolled.key_alone(&store, None).await;
+    close_any(signer).await;
+    let survey = shown(signs, enrolled.app_id);
+    enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+        path: "/v1/enroll".into(),
+        after: 0,
+    });
+    for signed in [false, true] {
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        assert_eq!(signs.is_ok(), signed, "{signs:?}");
+        close_any(signer).await;
+        let signer = enrolled.open_key_alone(&store).await.unwrap();
+        assert_eq!(signer.pending_key_recovery().is_none(), signed);
+        let id = signed.then(|| hex::encode(signer.install_id()));
+        signer.close().await.unwrap();
+        assert_eq!(enrolled.install_id("after").await, id);
+    }
+    enrolled.end().await;
 }
 
 #[tokio::test]
@@ -636,6 +712,22 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
 }
 
 #[tokio::test]
+async fn the_key_alone_restores_at_once_when_the_dispatch_shows_every_certificate() {
+    let enrolled = Enrolled::new(false).await;
+    let cert = enrolled.first.certificates().unwrap().remove(0);
+    let shown = serde_json::to_value(cert.signed()).unwrap();
+    let dispatch = &enrolled.scripted.dispatch;
+    dispatch.show_listed_cert(enrolled.app_id, shown);
+    let store = enrolled.store("after");
+    let (signer, signs) = enrolled.key_alone(&store, None).await;
+    assert_eq!(signs.unwrap(), Signs::This);
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "key alone").await;
+    assert!(reconnect.is_empty());
+    enrolled.assert_connected(&store, "key alone");
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn records_that_cannot_be_read_are_left_as_they_are() {
     for (take_over, later) in [(false, false), (false, true), (true, false), (true, true)] {
         let enrolled = Enrolled::new(take_over).await;
@@ -643,25 +735,17 @@ async fn records_that_cannot_be_read_are_left_as_they_are() {
         enrolled.restored(&store, "before").await;
         // As records of an earlier layout, which lack what a later one added, or of a later version,
         // which may have anything else in another form.
-        let (records, key) = (format!("signer/{}", enrolled.identity()), b"state".to_vec());
-        let state = store.get(&records, &key).unwrap().unwrap();
-        let mut state: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&state).unwrap();
         if later {
-            let version = state["v"].as_u64().unwrap();
-            state.insert("v".into(), (version + 1).into());
-            state.insert("identity".into(), "another form".into());
+            write_by_later_version(&store, &enrolled.identity());
         } else {
-            state.remove("backed_up").unwrap();
+            edit_state(&store, &enrolled.identity(), |state| {
+                state.remove("backed_up").unwrap();
+            });
         }
-        let mut batch = WriteBatch::new();
-        batch
-            .put(&records, key, serde_json::to_vec(&state).unwrap())
-            .unwrap();
-        store.commit(batch).unwrap();
         let saved = || {
-            let apps = apps_ns(&enrolled.identity());
-            [&records, &apps].map(|ns| scan_all(&store, ns).unwrap())
+            let identity = enrolled.identity();
+            let records = [records_ns(&identity), apps_ns(&identity)];
+            records.map(|ns| scan_all(&store, &ns).unwrap())
         };
         let (before, sent) = (saved(), enrolled.scripted.transport.requests().len());
         let refusal = match later {
@@ -1151,33 +1235,76 @@ async fn a_revocation_while_a_restore_reads_the_grants_waits_for_it() {
 
 #[tokio::test]
 async fn a_revocation_during_a_restore_that_finds_no_account_is_done_with_it() {
+    // This device has no signer, or one whose first enrollment didn't get to the Dispatch.
+    for enrolling in [false, true] {
+        for replaces in [Replaces::Remembered(None), Replaces::Any] {
+            let label = format!("enrolling: {enrolling}, {replaces:?}");
+            let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+            let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            let keypair = Keypair::random();
+            let identity = keypair.public_key().z32();
+            let scripted = Scripted::new(&keypair);
+            if enrolling {
+                scripted.begin_enrolling(&store, &keypair).await;
+            }
+            let env = scripted.env(&store);
+            // The grant of an app is left of a former account.
+            let listed = vec![grant_of("to.bitkit", &[7; 16])];
+            let mut revoked = None;
+            let grants = async || {
+                let grants = || std::future::ready(Ok(listed.clone()));
+                let pieces = &mut Vec::new();
+                let revokes =
+                    revoke_app(env.clone(), &store, &keypair, "to.bitkit", grants, pieces);
+                revoked = Some(revokes.await);
+                Ok(listed.clone())
+            };
+            let mut here = None;
+            let signs =
+                restore_listing(&mut here, &env, &store, &keypair, &replaces, grants, None).await;
+            assert_eq!(signs.unwrap(), Signs::None, "{label}");
+            assert_eq!(here.is_some(), enrolling, "{label}");
+            let error = revoked.unwrap().unwrap_err().to_string();
+            assert!(error.contains("dispatch-pending/retry: "), "{error}");
+            assert!(scan_all(&store, &apps_ns(&identity)).unwrap().is_empty());
+
+            // The app can ask again, and is connected then.
+            let (keys, (relay, _)) = (AppKeys::generate().unwrap(), loopback_relay().await);
+            let (link, _) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+            let mut signer = match here {
+                Some(signer) => signer,
+                None => scripted.create(&store, &keypair).await,
+            };
+            let approved = confirm_and_approve(&mut signer, &keypair, &store, &link).await;
+            approved.unwrap_or_else(|error| panic!("{label}: {error}"));
+            let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
+            assert_eq!(known, [keys.app_id_bytes()], "{label}");
+            signer.close().await.unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_revocation_waits_when_the_account_of_another_install_was_not_looked_for() {
+    let keypair = Keypair::random();
+    let (scripted, identity) = (Scripted::new(&keypair), keypair.public_key().z32());
     let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
     let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
-    let keypair = Keypair::random();
-    let identity = keypair.public_key().z32();
-    let env = Scripted::new(&keypair).env(&store);
-    // The grant of an app is left of a former account.
-    let listed = vec![grant_of("to.bitkit", &[7; 16])];
-    let mut revoked = None;
-    let grants = async || {
-        let grants = || std::future::ready(Ok(listed.clone()));
-        let pieces = &mut Vec::new();
-        let revokes = revoke_app(env.clone(), &store, &keypair, "to.bitkit", grants, pieces);
-        revoked = Some(revokes.await);
-        Ok(listed.clone())
-    };
-    let (mut here, any) = (None, Replaces::Any);
-    let signs = restore_listing(&mut here, &env, &store, &keypair, &any, grants, None).await;
+    scripted.begin_enrolling(&store, &keypair).await;
+    let enrolled = Enrolled::on(scripted, keypair, false).await;
+    remember_app(&store, &identity, "to.bitkit", enrolled.app_id).unwrap();
+    put_revoking(&store, &identity, "to.bitkit", true).unwrap();
+    let (env, keypair) = (enrolled.scripted.env(&store), &enrolled.keypair);
+    let (mut here, unknown) = (None, Replaces::Remembered(None));
+    let signs = restore(&mut here, &env, &store, keypair, &unknown, &[], None).await;
     assert_eq!(signs.unwrap(), Signs::None);
-    let error = revoked.unwrap().unwrap_err().to_string();
-    assert!(error.contains("dispatch-pending/retry: "), "{error}");
-
-    // The app can ask again.
-    let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
-    let request = EnrollmentRequest::parse(&link).unwrap();
-    assert_eq!(request.auth.client_id.to_string(), "to.bitkit");
-    stop_revoked(&store, &identity, &request).unwrap();
-    assert!(scan_all(&store, &apps_ns(&identity)).unwrap().is_empty());
+    assert!(revoking(&store, &identity, "to.bitkit").unwrap());
+    let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
+    assert_eq!(known, [enrolled.app_id]);
+    here.unwrap().close().await.unwrap();
+    enrolled.end().await;
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1762,6 +1889,129 @@ async fn an_app_known_by_its_app_id_is_revoked_by_its_client_id_too_and_the_othe
         assert!(!enrolled.says_enrolled("after", revoked), "{revoked}");
         enrolled.end().await;
     }
+}
+
+#[tokio::test]
+async fn an_app_known_by_its_app_id_gets_the_client_id_that_the_host_learned() {
+    let mut enrolled = Enrolled::new(false).await;
+    let store = enrolled.store("after");
+    let (first, second) = (enrolled.app_id, enrolled.connect("to.bitkit").await);
+    let by_id = |app_id: &[u8; 16]| format!("dispatch-app:{}", zbase32_encode(app_id));
+    enrolled.grants.clear();
+    assert!(enrolled.restored(&store, "no grants").await.is_empty());
+    let mut expected = [by_id(&first), by_id(&second)];
+    expected.sort();
+    let listed = || {
+        let mut listed = enrolled.lists("after");
+        listed.sort();
+        listed
+    };
+    assert_eq!(listed(), expected);
+
+    // An app that this device doesn't know, and what is no client ID.
+    assert!(!enrolled.names("after", &[7; 16], "to.bitkit"));
+    assert!(!enrolled.names("after", &first, &by_id(&first)));
+    assert!(!enrolled.names("after", &first, &by_id(&second)));
+    assert_eq!(listed(), expected);
+
+    assert!(enrolled.names("after", &first, "to.bitkit"));
+    assert_eq!(listed(), [by_id(&second).as_str(), "to.bitkit"]);
+    assert!(enrolled.says_enrolled("after", "to.bitkit"));
+    // It keeps the client ID it has.
+    for client_id in ["to.bitkit", "another.example"] {
+        assert!(!enrolled.names("after", &first, client_id), "{client_id}");
+    }
+    assert_eq!(listed(), [by_id(&second).as_str(), "to.bitkit"]);
+
+    // The client's other app comes to the first one, and one revocation ends both.
+    assert!(enrolled.names("after", &second, "to.bitkit"));
+    assert_eq!(listed(), ["to.bitkit"]);
+    assert!(!enrolled.says_enrolled("after", "another.example"));
+    assert!(enrolled.revokes(&store, "to.bitkit").await.unwrap());
+    for app_id in [first, second] {
+        enrolled.assert_removed(&app_id, "with its client");
+        assert!(!enrolled.names("after", &app_id, "to.bitkit"));
+    }
+    assert!(listed().is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_revocation_that_waits_is_not_given_another_app_and_its_app_gets_no_client_id() {
+    on_runtime(naming_during_a_revocation()).await;
+}
+
+async fn naming_during_a_revocation() {
+    let mut enrolled = Enrolled::new(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let by_id = |app_id: &[u8; 16]| format!("dispatch-app:{}", zbase32_encode(app_id));
+    let known = enrolled.grants.clone();
+    let second = enrolled.connect("to.bitkit").await;
+    let shop = enrolled.connect("shop.example").await;
+    let club = enrolled.connect("club.example").await;
+    let grants = std::mem::replace(&mut enrolled.grants, known);
+    assert!(enrolled.restored(&store, "one grant").await.is_empty());
+    let clients = |app_id: &[u8; 16]| clients_of(&store, &identity, app_id).unwrap();
+    let unreachable = || Fault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    };
+
+    // The user confirmed it for the client's app that was listed by then, not for this one.
+    enrolled.scripted.dispatch.fail_next(unreachable());
+    let waits = enrolled.revokes(&store, "to.bitkit").await;
+    waits.unwrap_err();
+    assert!(!enrolled.names("after", &second, "to.bitkit"));
+    assert_eq!(clients(&second), [by_id(&second)]);
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    enrolled.assert_removed(&enrolled.app_id, "to.bitkit");
+    assert!(enrolled.lists("after").contains(&by_id(&second)));
+    assert!(enrolled.names("after", &second, "to.bitkit"));
+
+    // By its App ID, or by the client ID that a grant told since.
+    enrolled.grants = grants;
+    for (app_id, revoked) in [(shop, by_id(&shop)), (club, "club.example".into())] {
+        enrolled.scripted.dispatch.fail_next(unreachable());
+        let waits = enrolled.revokes(&store, &revoked).await;
+        waits.unwrap_err();
+        let before = clients(&app_id);
+        assert!(!enrolled.names("after", &app_id, "to.bitkit"), "{revoked}");
+        assert_eq!(clients(&app_id), before, "{revoked}");
+        let mut signer = enrolled.open(&store).await.unwrap();
+        enrolled.resumed(&store, &mut signer).await.unwrap();
+        signer.close().await.unwrap();
+        enrolled.assert_removed(&app_id, &revoked);
+    }
+    assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[test]
+fn an_app_gets_a_client_id_only_by_a_whole_app_id_and_for_a_pubky() {
+    let dir = std::env::temp_dir().join(format!("dispatch-name-{}", unix_now_nanos()));
+    let identity = Keypair::random().public_key().z32();
+    let name = |app_id: &str, client_id: &str, public_key: &str, key: &str| {
+        let path = dir.to_str().unwrap().to_owned();
+        let (app_id, client_id) = (app_id.into(), client_id.into());
+        dispatch_name_app(app_id, client_id, public_key.into(), path, key.into())
+    };
+    let (app_id, key) = ("07".repeat(16), "ab".repeat(32));
+    assert!(!name(&app_id, "to.bitkit", &identity, "").unwrap());
+    assert!(!dir.exists());
+    for (app_id, client_id, public_key) in [
+        (&app_id[2..], "to.bitkit", identity.as_str()),
+        (&zbase32_encode(&[7; 16]), "to.bitkit", &identity),
+        (&app_id, "", &identity),
+        (&app_id, "to.bitkit", "no key"),
+    ] {
+        let refused = name(app_id, client_id, public_key, &key);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(": not a"), "{refused}");
+    }
+    assert!(!name(&app_id, "to.bitkit", &identity, &key).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

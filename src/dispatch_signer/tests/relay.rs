@@ -76,8 +76,121 @@ async fn nothing_goes_to_a_relay_whose_name_leads_to_a_private_address() {
 async fn a_relay_cannot_send_an_approval_on_to_another_address() {
     let (other, requests) = loopback_relay().await;
     let answer = format!("307 Temporary Redirect\r\nlocation: {other}");
-    let (relay, asked) = answering_relay(&answer, |_| {}).await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let watch = move |request: &str| seen.lock().unwrap().push(request.to_owned());
+    let (relay, _) = answering_relay(&answer, watch).await;
     deliver_at(&relay).await;
-    assert!(asked.load(SeqCst) > 0);
+    // Neither a piece nor its deletion.
+    for method in ["POST /inbox/", "DELETE /inbox/"] {
+        let asked = asked.lock().unwrap();
+        assert!(
+            asked.iter().any(|sent| sent.starts_with(method)),
+            "{asked:?}"
+        );
+    }
     assert_eq!(requests.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_relay_that_never_answers_is_given_up_after_the_limits_of_the_app() {
+    use std::time::Duration;
+
+    use crate::client::ClientSettings;
+
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+    let mut request = EnrollmentRequest::parse(&link).unwrap();
+    request.relay = format!("http://{}/inbox/", silent.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let inbox = request.claim_channel().unwrap();
+    let limit = Some(Duration::from_millis(200));
+    for settings in [
+        ClientSettings {
+            request_timeout: limit,
+            ..Default::default()
+        },
+        ClientSettings {
+            read_timeout: limit,
+            ..Default::default()
+        },
+    ] {
+        let client = RelayClient::within(&settings).unwrap();
+        let ends = |sent| tokio::time::timeout(Duration::from_secs(5), sent);
+        let posted = ends(Box::pin(client.post(&inbox, b"sealed"))).await;
+        let error = posted.expect("it still waits for the post").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PubkyCoreError::Transport {
+                    kind: crate::TransportErrorKind::Timeout,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        let deleted = tokio::time::timeout(Duration::from_secs(5), client.delete(&inbox));
+        deleted.await.expect("it still waits for the deletion");
+    }
+}
+
+/// An earlier version kept approvals with relays that [`is_allowed`] refuses now.
+const FORMER: &str = "http://httprelay.pubky.app/inbox/";
+
+#[tokio::test]
+async fn an_unsigned_approval_for_a_relay_refused_since_leaves_no_app_noted() {
+    let keypair = Keypair::random();
+    let (identity, dir) = (keypair.public_key().z32(), delivery_test_dir());
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let (mut signer, _) = scripted_signer(&store, &keypair).await;
+    let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+    let app_id = EnrollmentRequest::parse(&link)
+        .unwrap()
+        .app_request
+        .body()
+        .app_id;
+    remember_app_to_sign(&store, &identity, "to.bitkit", app_id).unwrap();
+    let kept = Pending::confirmed(&link.replace(DEFAULT, FORMER));
+    save_pending(&store, &identity, &hash, &kept).unwrap();
+
+    let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+    assert_eq!(resumed.unwrap(), 0);
+    assert!(pending(&store, &identity).unwrap().is_empty());
+    let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
+    assert!(known.is_empty());
+    signer.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_signed_approval_for_a_relay_refused_since_leaves_its_app_listed() {
+    use pubky_dispatch_core::keys::AppKeys;
+
+    let keypair = Keypair::random();
+    let (identity, dir) = (keypair.public_key().z32(), delivery_test_dir());
+    let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+    let store = open_store(&path, &key).unwrap();
+    let (mut signer, _) = scripted_signer(&store, &keypair).await;
+    let keys = AppKeys::generate().unwrap();
+    let (link, hash) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+    let (relay, _) = answering_relay("500 Internal Server Error", |_| {}).await;
+    let sent = link.replace(DEFAULT, &relay);
+    let approved = confirm_and_approve(&mut signer, &keypair, &store, &sent).await;
+    approved.unwrap_err();
+    // It stopped there before it noted that the app was signed.
+    let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+    kept.url = link.replace(DEFAULT, FORMER);
+    save_pending(&store, &identity, &hash, &kept).unwrap();
+    forget_apps(&store, &identity, "to.bitkit").unwrap();
+    remember_app_to_sign(&store, &identity, "to.bitkit", keys.app_id_bytes()).unwrap();
+    let listed = || dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
+    assert!(listed().is_empty());
+
+    let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+    assert_eq!(resumed.unwrap(), 0);
+    assert!(pending(&store, &identity).unwrap().is_empty());
+    assert_eq!(listed(), ["to.bitkit"]);
+    signer.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }

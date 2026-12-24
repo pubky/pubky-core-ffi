@@ -505,13 +505,15 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_approve_request() != 50269:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 17309:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps() != 12507:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 35103:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_install_id() != 5016:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_pubkycore_checksum_func_dispatch_name_app() != 61337:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_restore() != 51159:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 23292:
+    if lib.uniffi_pubkycore_checksum_func_dispatch_resume() != 35882:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_pubkycore_checksum_func_dispatch_review_request() != 25917:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -936,6 +938,15 @@ _UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_name_app.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_pubkycore_fn_func_dispatch_name_app.restype = ctypes.c_int8
 _UniffiLib.uniffi_pubkycore_fn_func_dispatch_restore.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -1604,6 +1615,9 @@ _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_enrolled_apps.restype = ctype
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_install_id.restype = ctypes.c_uint16
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_name_app.argtypes = (
+)
+_UniffiLib.uniffi_pubkycore_checksum_func_dispatch_name_app.restype = ctypes.c_uint16
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_restore.argtypes = (
 )
 _UniffiLib.uniffi_pubkycore_checksum_func_dispatch_restore.restype = ctypes.c_uint16
@@ -4504,7 +4518,8 @@ def dispatch_enrolled_apps(public_key: "str",store_dir: "str",store_key: "str") 
     `public_key` (z-base-32), or that a restore or take-over brought. They include an app that
     never used its approval, which the Homeserver doesn't list: [`dispatch_revoke_app`] disconnects
     it too. One whose revocation is under way isn't listed, nor is one whose approval isn't signed
-    yet. Needs no secret key. An empty `store_key` means no store yet.
+    yet. One that left by itself, as when the user unlinked the pubky in it, is listed until the next
+    [`dispatch_resume`]. Needs no secret key. An empty `store_key` means no store yet.
 
     A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
     as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
@@ -4526,15 +4541,19 @@ def dispatch_enrolled_apps(public_key: "str",store_dir: "str",store_key: "str") 
 
 def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> "typing.Optional[str]":
     """
-    The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
-    first approval, and after one that answered [`REFUSED_FIRST_ACCOUNT_PRESENT`]: then an ID kept
-    from before stays. Keep it in device-only secure storage beside `store_key`: if the records in
-    `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
-    The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-    padding: decode both and compare the bytes. A restore or take-over can give this install a new
-    ID, also when it was interrupted, and any other call may finish it. So read it at each start and
-    after every approval, [`dispatch_resume`], [`dispatch_restore`], [`dispatch_take_over_signing`]
-    and [`dispatch_revoke_app`], also after one that failed, and keep the ID. Sends nothing.
+    The ID of this install's signer for the identity of `secret_key` (hex), or `None` until it
+    signed an `identity.json`. An approval that failed can leave it at that, for example with
+    [`REFUSED_FIRST_ACCOUNT_PRESENT`]: then an ID kept from before stays. Keep it in device-only
+    secure storage beside `store_key`: if the records in `store_dir` get lost, an `identity.json`
+    that names it says that this install was the signer. The ID is 16 bytes in lowercase hex, while
+    `signer` in `identity.json` is base64url without padding: decode both and compare the bytes.
+
+    A restore or take-over can give this install a new ID, also when it was interrupted, and any
+    other call may finish it. So read it after every approval, [`dispatch_resume`],
+    [`dispatch_restore`], [`dispatch_take_over_signing`] and [`dispatch_revoke_app`]. Replace an ID
+    kept from before only after a call that succeeded: for a restore or take-over that means the
+    answer `signing`, for a revocation `true`. After any other call, keep the new ID only if none is
+    kept yet. Sends nothing.
     """
 
     _UniffiConverterString.check_lower(secret_key)
@@ -4545,6 +4564,38 @@ def dispatch_install_id(secret_key: "str",store_dir: "str",store_key: "str") -> 
     
     return _UniffiConverterOptionalString.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_install_id,
         _UniffiConverterString.lower(secret_key),
+        _UniffiConverterString.lower(store_dir),
+        _UniffiConverterString.lower(store_key)))
+
+
+def dispatch_name_app(app_id: "str",client_id: "str",public_key: "str",store_dir: "str",store_key: "str") -> "bool":
+    """
+    Give the app `app_id` (32 hex characters), which [`dispatch_enrolled_apps`] lists by its App ID,
+    the client ID `client_id`, which the host learned from the app itself. The app is listed and
+    revoked by that client ID from then on, together with the client's other apps. Returns whether
+    the client ID was saved.
+
+    `false` changes nothing: this device doesn't know the app or knows a client ID for it, or the
+    user is revoking the app or that client ID. Such a revocation is of the apps the user confirmed
+    it for. Once it went through, the client ID can be given.
+
+    Needs no secret key. An empty `store_key` means no store yet.
+    """
+
+    _UniffiConverterString.check_lower(app_id)
+    
+    _UniffiConverterString.check_lower(client_id)
+    
+    _UniffiConverterString.check_lower(public_key)
+    
+    _UniffiConverterString.check_lower(store_dir)
+    
+    _UniffiConverterString.check_lower(store_key)
+    
+    return _UniffiConverterBool.lift(_uniffi_rust_call_with_error(_UniffiConverterTypePubkyCoreError,_UniffiLib.uniffi_pubkycore_fn_func_dispatch_name_app,
+        _UniffiConverterString.lower(app_id),
+        _UniffiConverterString.lower(client_id),
+        _UniffiConverterString.lower(public_key),
         _UniffiConverterString.lower(store_dir),
         _UniffiConverterString.lower(store_key)))
 
@@ -4610,8 +4661,8 @@ def dispatch_resume(secret_key: "str",store_dir: "str",store_key: "str") -> "int
 
     An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
     identity with a [`dispatch_install_id`], success also says that this install signs for it: while
-    another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
-    the identity ended before that, success only says that nothing is left to do until the next one.
+    another one does, the answer is [`REFUSED_OTHER_SIGNER`]. Without one, success only says that
+    nothing is left to do until the next approval.
 
     What may clear up answers `dispatch-pending/retry` or `dispatch-pending/clock`, also when no
     approval is kept: call it again later.
@@ -5282,6 +5333,7 @@ __all__ = [
     "dispatch_approve_request",
     "dispatch_enrolled_apps",
     "dispatch_install_id",
+    "dispatch_name_app",
     "dispatch_restore",
     "dispatch_resume",
     "dispatch_review_request",

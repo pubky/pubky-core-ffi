@@ -223,10 +223,11 @@ new enrollment too. A revoked App ID cannot be reused.
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app`,
-`dispatch_install_id`, `dispatch_restore` and `dispatch_take_over_signing` let a
-signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth link
-(Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
+`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_name_app`,
+`dispatch_revoke_app`, `dispatch_install_id`, `dispatch_restore` and
+`dispatch_take_over_signing` let a signer app approve an app's Pubky Dispatch
+enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
+`src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
@@ -267,17 +268,18 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
   `identity.json` names that ID, and returns `other` for a pubky that another app or
   device signs for. The connected apps stay connected as long as the signer's backup
-  can be used. After an error or an interruption, call it again; it finishes what it
-  started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
+  can be used. Without it, those stay whose certificate the Dispatch or the app's record
+  on the Homeserver shows. After an error or an interruption, call it again; it finishes
+  what it started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
   names the apps to connect again.
 - Read `dispatch_install_id` after every approval, `dispatch_resume`, `dispatch_restore`,
   `dispatch_take_over_signing` and `dispatch_revoke_app`: a restore can give this install a
   new ID, also when it was interrupted, and any other call may finish it. Replace an ID kept
   from before only after a call that succeeded. For a restore or take-over that means the
   answer `signing`, for a revocation the answer `true`. After any other call, keep the new ID
-  only if none is kept yet: its signer may never have signed anything, and
-  `dispatch_restore` needs the ID from before. When it returns none, as after
-  `first-account-present`, the ID kept from before stays.
+  only if none is kept yet: `identity.json` may still name the one from before, and
+  `dispatch_restore` needs that one. As long as this install signed nothing for the pubky,
+  as after `first-account-present`, it returns none, and the ID kept from before stays.
 - `confirm` means that the backup can't be used, that going on revokes connected
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
   accepted that, call again with `survey` as `confirmed`; if the account or `lost`
@@ -287,7 +289,15 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
   approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
   `dispatch_revoke_app` takes that entry in place of a client ID, also after that. When the
-  app gets a grant meanwhile, `dispatch_revoke_app` with its client ID finds it as well.
+  app gets a grant meanwhile, `dispatch_revoke_app` with its client ID finds it as well. An app
+  whose own client ID starts with `dispatch-app:` is refused with `link`.
+- An approval never replaces another app of the same client ID: the user can have the app on two
+  phones. `dispatch_revoke_app` with the client ID revokes both, and with `dispatch-app:<App ID>`,
+  the `app_id` of the review, that one alone.
+- A host that learned the client ID of such an entry from the app itself, for example because
+  it runs on the same device, saves it with `dispatch_name_app`. One revocation then covers every
+  app of that client ID. `false` means that nothing changed: this device doesn't know the App ID or
+  already has a client ID for it, or the app or that client ID is being revoked.
 - The code `restore` means that this device can't sign for the pubky, and that trying again
   later doesn't help by itself. The signer's records can be damaged: go on with an empty
   folder and a new key, as after `store`. They can hold an alarm. Before the first
@@ -298,7 +308,8 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   records, the signer's backup or `identity.json`. Keep `store_dir` and `store_key`, and
   tell the user to update the app: the updated one makes the same call. A revocation can
   have reached the Dispatch already. It stays kept here, and `dispatch_resume` finishes it
-  after the update.
+  after the update. An approval gets this code too when a newer version connected the same
+  app before: the app keeps its access, and it asks again after the update.
 - `dispatch_restore` and `dispatch_take_over_signing` answer `restore` also when the records
   are in the middle of another step, or when the Dispatch needs a newer signer or doesn't
   serve the account as the signed copies say. A Dispatch that is busy or fails for a moment
@@ -312,11 +323,12 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   installs that take over by themselves would take the pubky from each other again and
   again.
 - When `dispatch_resume` succeeds for a pubky that has a `dispatch_install_id`, this
-  device signs for it, also when that run finished a take-over. The exception is a first
-  approval that ended before it enrolled the pubky: only the next approval goes on with
-  that. `dispatch_restore` and `dispatch_take_over_signing` answer `none` until then.
+  device signs for it, also when that run finished a take-over. Without that ID, nothing is
+  left to do until the next approval. After a first approval that ended before it enrolled
+  the pubky, `dispatch_restore` and `dispatch_take_over_signing` answer `none` until then.
 - `other-signer` means that another app or device signs for the pubky, and
-  `first-enrollment-changed` that one set it up before this device could.
+  `first-enrollment-changed` that one set it up before this device could. It can be this app
+  before a reinstall: `dispatch_restore` finds out.
 - Approving the same request again within its hour succeeds without sending
   anything. The app reads the first answer while the relay has it. The review says
   so with `approvalSent`: send the user back to the app without asking again. After

@@ -100,6 +100,17 @@ impl ClientSettings {
         builder
     }
 
+    /// A client that isn't the SDK's, with the same limits for each request.
+    pub(crate) fn limit(&self, mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if let Some(timeout) = self.request_timeout {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(timeout) = self.read_timeout {
+            builder = builder.read_timeout(timeout);
+        }
+        builder
+    }
+
     /// The only place the bindings build a `PubkyHttpClient`.
     ///
     /// The SDK panics on some inputs, for example a testnet host that makes an
@@ -258,7 +269,7 @@ impl NetworkClient {
         self.with_state(|state| state.signer_client(SIGNER_REQUEST_LIMIT))
     }
 
-    fn settings(&self) -> ClientSettings {
+    pub(crate) fn settings(&self) -> ClientSettings {
         let state = self.state.lock().unwrap();
         state
             .as_ref()
