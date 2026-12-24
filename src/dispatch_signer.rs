@@ -5985,12 +5985,13 @@ mod tests {
         tokio::task::spawn_blocking(id).await.unwrap().unwrap()
     }
 
-    /// An inbox relay on loopback that takes every post: its URL, and how many it took.
+    /// An inbox relay on loopback that takes every request: its URL, and how many it took.
     async fn loopback_relay() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         watched_relay(|_| {}).await
     }
 
-    /// [`loopback_relay`], with `watch` told the path of each post before it is answered.
+    /// [`loopback_relay`], with `watch` told the method and path of each request before it is
+    /// answered.
     async fn watched_relay(
         watch: impl FnMut(&str) + Send + 'static,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -6027,7 +6028,7 @@ mod tests {
                 }
                 taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let read = String::from_utf8_lossy(&read);
-                watch(read.split(' ').nth(1).unwrap_or_default());
+                watch(read.split(" HTTP/").next().unwrap_or_default());
                 let _ = socket.write_all(answer.as_bytes()).await;
             }
         });
@@ -6044,9 +6045,9 @@ mod tests {
         let keypair = Keypair::random();
         let identity = keypair.public_key().z32();
         let (mut signer, _) = scripted_signer(&store, &keypair).await;
-        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = paths.clone();
-        let watch = move |path: &str| seen.lock().unwrap().push(path.to_owned());
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let watch = move |request: &str| seen.lock().unwrap().push(request.to_owned());
         let (relay, posts) = watched_relay(watch).await;
         let keep = |grant, age| {
             let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
@@ -6063,14 +6064,17 @@ mod tests {
         assert_eq!(resumed.unwrap(), 1);
         // Its claim, then exactly one grant and nothing more.
         let secret = EnrollmentRequest::parse(&link).unwrap().auth.secret;
-        let claim = format!("/inbox/{}", claim_channel_id(&secret));
+        let claim = format!("POST /inbox/{}", claim_channel_id(&secret));
         let grant = URL_SAFE_NO_PAD.encode(blake3::hash(&secret).as_bytes());
-        let grant = format!("/inbox/{grant}");
+        let grant = format!("POST /inbox/{grant}");
         {
-            let paths = paths.lock().unwrap();
-            assert_eq!(paths[paths.len() - 2..], [claim.clone(), grant.clone()]);
-            assert_eq!(paths.iter().filter(|path| **path == grant).count(), 1);
-            assert_eq!(paths.iter().filter(|path| **path == claim).count(), 1);
+            let requests = requests.lock().unwrap();
+            assert_eq!(
+                requests[requests.len() - 2..],
+                [claim.clone(), grant.clone()]
+            );
+            assert_eq!(requests.iter().filter(|sent| **sent == grant).count(), 1);
+            assert_eq!(requests.iter().filter(|sent| **sent == claim).count(), 1);
         }
         let sent = posts.load(SeqCst);
         // Granted by an earlier call: kept for its hour, for the same request.

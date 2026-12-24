@@ -76,9 +76,19 @@ async fn nothing_goes_to_a_relay_whose_name_leads_to_a_private_address() {
 async fn a_relay_cannot_send_an_approval_on_to_another_address() {
     let (other, requests) = loopback_relay().await;
     let answer = format!("307 Temporary Redirect\r\nlocation: {other}");
-    let (relay, asked) = answering_relay(&answer, |_| {}).await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let watch = move |request: &str| seen.lock().unwrap().push(request.to_owned());
+    let (relay, _) = answering_relay(&answer, watch).await;
     deliver_at(&relay).await;
-    assert!(asked.load(SeqCst) > 0);
+    // Neither a piece nor its deletion.
+    for method in ["POST /inbox/", "DELETE /inbox/"] {
+        let asked = asked.lock().unwrap();
+        assert!(
+            asked.iter().any(|sent| sent.starts_with(method)),
+            "{asked:?}"
+        );
+    }
     assert_eq!(requests.load(SeqCst), 0);
 }
 
