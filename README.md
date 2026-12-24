@@ -321,7 +321,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   left to do until the next approval. After a first approval that ended before it enrolled
   the pubky, `dispatch_restore` and `dispatch_take_over_signing` answer `none` until then.
 - `other-signer` means that another app or device signs for the pubky, and
-  `first-enrollment-changed` that one set it up before this device could.
+  `first-enrollment-changed` that one set it up before this device could. It can be this app
+  before a reinstall: `dispatch_restore` finds out.
 - Approving the same request again within its hour succeeds without sending
   anything. The app reads the first answer while the relay has it. The review says
   so with `approvalSent`: send the user back to the app without asking again. After

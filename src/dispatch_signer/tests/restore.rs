@@ -274,6 +274,14 @@ impl Enrolled {
             .await
     }
 
+    /// What lets another install become the signer.
+    pub(super) fn replaces(&self) -> Replaces {
+        match self.take_over {
+            true => Replaces::Any,
+            false => Replaces::Remembered(Some(hex::encode(self.first.install_id()))),
+        }
+    }
+
     async fn restore_confirmed(
         &self,
         store: &Arc<SqliteStore>,
@@ -283,16 +291,12 @@ impl Enrolled {
     ) -> (Option<Signer>, Result<Signs, PubkyCoreError>) {
         let env = self.env(store, read, write);
         let mut here = None;
-        let replaces = match self.take_over {
-            true => Replaces::Any,
-            false => Replaces::Remembered(Some(hex::encode(self.first.install_id()))),
-        };
         let signs = restore(
             &mut here,
             &env,
             store,
             &self.keypair,
-            &replaces,
+            &self.replaces(),
             &self.grants,
             confirmed,
         )

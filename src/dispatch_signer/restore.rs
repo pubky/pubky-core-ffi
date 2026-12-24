@@ -399,8 +399,11 @@ async fn make_signer(
                 resumed.map_err(restore_error)?;
                 true
             }
+            // One whose first enrollment met the account of another install stands as if it had no
+            // records.
             SignerStatus::ManagedBy { .. }
             | SignerStatus::FirstAccountPresent
+            | SignerStatus::FirstEnrollmentHeld
             | SignerStatus::RecordsBehind { .. } => {
                 // The interrupted recovery comes before a new one: it knows which apps it revokes.
                 if signer.pending_key_recovery().is_some() {
@@ -408,9 +411,6 @@ async fn make_signer(
                 }
                 false
             }
-            // Its own first enrollment met an account that another install had set up, there or at
-            // another Dispatch: only the user can have it give way.
-            SignerStatus::FirstEnrollmentHeld if matches!(replaces, Replaces::Any) => false,
             _ => return Err(stopped(signer, resumed.err())),
         },
     };
