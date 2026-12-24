@@ -2,7 +2,7 @@
 
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::records::{Limits, IDENTITY_PATH};
 
 use super::restore::Enrolled;
 use super::*;
@@ -31,7 +31,7 @@ impl Enrolled {
     }
 
     /// The user approves a new app `client_id` there. Returns its App ID.
-    async fn approves(
+    pub(super) async fn approves(
         &self,
         store: &Arc<SqliteStore>,
         client_id: &str,
@@ -168,5 +168,52 @@ async fn a_new_app_of_a_connected_client_stands_beside_the_one_before_which_can_
     let known = enrolled_apps(&ring, &identity, "to.bitkit").unwrap();
     assert_eq!(known, [second]);
     assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_new_app_of_a_connected_client_can_be_revoked_alone_before_it_is_signed() {
+    let (enrolled, ring, _) = connected().await;
+    let identity = enrolled.identity();
+    let (keys, (relay, _)) = (AppKeys::generate().unwrap(), loopback_relay().await);
+    let (link, hash) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+    let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+    let signer = enrolled.open(&ring).await.unwrap();
+    confirm(&signer, &ring, &identity, &link).unwrap();
+    signer.close().await.unwrap();
+
+    let second = unnamed_app(&keys.app_id_bytes());
+    let known = enrolled.says_enrolled("ring", &second);
+    let revoked = enrolled.revokes(&ring, &second).await.unwrap();
+    let resumed = enrolled.starts(&ring, enrolled.scripted.env(&ring)).await;
+    assert_eq!((known, revoked, resumed), (true, true, Ok(0)));
+    let kept = kept_approval(&ring, &identity, &hash).unwrap();
+    assert!(kept.is_none());
+    assert!(!enrolled.says_enrolled("ring", &second));
+    assert!(!enrolled.is_published(&keys.app_id_bytes()));
+    assert!(enrolled.is_published(&enrolled.app_id));
+    assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn an_app_that_left_takes_no_place_at_the_app_limit() {
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    scripted.dispatch.set_enroll_limits(Limits {
+        app_limit: 1,
+        ..Limits::default()
+    });
+    let enrolled = Enrolled::on(scripted, keypair, true).await;
+    let ring = enrolled.store("ring");
+    assert!(enrolled.restored(&ring, "ring").await.is_empty());
+    let (_, refused) = enrolled.approves(&ring, "to.bitkit").await;
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("dispatch-refused/request: "), "{error}");
+
+    enrolled.scripted.dispatch.leave(enrolled.app_id).unwrap();
+    let (next, approved) = enrolled.approves(&ring, "to.bitkit").await;
+    approved.unwrap();
+    assert!(!enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&next));
     enrolled.end().await;
 }

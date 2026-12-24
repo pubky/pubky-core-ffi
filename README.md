@@ -164,6 +164,8 @@ revokes that app first, with `dispatch_revoke_app`. It may never have used
 its approval, and the Homeserver doesn't list it then:
 `dispatch_enrolled_apps` does. Until the Dispatch took that revocation, the
 label isn't free: a request for it is kept and answers `dispatch-pending/retry`.
+An app that left by itself, as when the user unlinked the pubky in it, holds no
+label against the next one: the signer removes it first.
 An app that already has the label can always renew with it. After a recovery with the identity key alone, the signer may not
 know the labels of the apps connected before, and such a request isn't refused.
 
@@ -284,7 +286,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
   accepted that, call again with `survey` as `confirmed`; if the account or `lost`
   changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
-  that the user has to connect again. Apps are found by their active Homeserver grants: one
+  that the user has to connect again, also when another app of the same client ID stays
+  connected. Apps are found by their active Homeserver grants: one
   without a grant is revoked too, and neither list can name it. One that stays connected
   without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
   approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
@@ -295,9 +298,11 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   phones. `dispatch_revoke_app` with the client ID revokes both, and with `dispatch-app:<App ID>`,
   the `app_id` of the review, that one alone.
 - A host that learned the client ID of such an entry from the app itself, for example because
-  it runs on the same device, saves it with `dispatch_name_app`. One revocation then covers every
-  app of that client ID. `false` means that nothing changed: this device doesn't know the App ID or
-  already has a client ID for it, or the app or that client ID is being revoked.
+  it runs on the same device, saves it with `dispatch_name_app`. That call takes the App ID as 32
+  hex characters. In `dispatch-app:<App ID>` and in a review the same ID is in z-base-32. One
+  revocation then covers every app of that client ID. `false` means that nothing changed: this
+  device doesn't know the App ID or already has a client ID for it, or the app or that client ID is
+  being revoked.
 - The code `restore` means that this device can't sign for the pubky, and that trying again
   later doesn't help by itself. The signer's records can be damaged: go on with an empty
   folder and a new key, as after `store`. They can hold an alarm. Before the first

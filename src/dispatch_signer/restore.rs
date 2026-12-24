@@ -16,6 +16,8 @@ use super::*;
 /// The App IDs that recoveries with the key alone revoked, 16 bytes each, by identity, until their
 /// clients are connected again.
 const LOST_NS: &str = "pubky-core-ffi/dispatch-lost";
+/// Each of them with an app that stayed when it was lost, 32 bytes a pair, by identity.
+const STAYED_NS: &str = "pubky-core-ffi/dispatch-lost-stayed";
 /// Those that the recovery under way revokes, or none for a restore from the backup, by identity.
 /// It stays after an interruption, for whichever call finds this install signing.
 pub(super) const RESTORING_NS: &str = "pubky-core-ffi/dispatch-restoring";
@@ -164,13 +166,14 @@ pub(super) async fn finish_restored(
         return Ok(());
     }
     let resumed = go_on(signer, store, identity, true).await?;
-    // Another install took over since the recovery ended: the user manages the apps there. Those it
-    // revoked are still named, should this install sign again.
-    if signer.pending_key_recovery().is_none()
-        && matches!(signer.status(), SignerStatus::ManagedBy { .. })
-    {
-        keep_lost(store, identity)?;
-        end_unfinished(store, identity, &[])?;
+    if signer.pending_key_recovery().is_none() {
+        // Before an approval that may follow connects one of them again.
+        keep_lost(store, identity, signer)?;
+        // Another install took over since the recovery ended: the user manages the apps there. Those
+        // it revoked are still named, should this install sign again.
+        if matches!(signer.status(), SignerStatus::ManagedBy { .. }) {
+            end_unfinished(store, identity, &[])?;
+        }
     }
     resumed.map_err(signer_error)?;
     if signer.status() == SignerStatus::Signing {
@@ -318,22 +321,14 @@ pub(super) async fn restore(
             here, env, store, keypair, replaces, &grants, confirmed, begun,
         )
         .await?;
+        if signs == Signs::None {
+            end_without_account(here, env, store, keypair).await?;
+        }
         Ok((signs, grants))
     }
     .await;
     match &made {
-        Ok((Signs::This, _)) => {}
-        // Without an account there is no app of one, nor anything left to revoke.
-        Ok((Signs::None, _)) => {
-            put_apps(RESTORING_NS, store, identity, None)?;
-            let waiting = revoking_apps(store, identity)?;
-            if !waiting.is_empty() && no_account(here, env, keypair).await {
-                for client_id in waiting {
-                    let apps = enrolled_apps(store, identity, &client_id)?;
-                    finish_unsigned_revocation(store, identity, &client_id, Some(&apps))?;
-                }
-            }
-        }
+        Ok((Signs::This | Signs::None, _)) => {}
         Err(_) if begun.goes_on => {}
         _ => end_unfinished(store, identity, &begun.known)?,
     }
@@ -379,7 +374,7 @@ async fn make_signer(
         resumed = go_on(signer, store, identity, restoring).await?;
         // What an ended recovery revoked is still named. The next one notes only its own.
         if signer.pending_key_recovery().is_none() {
-            keep_lost(store, identity)?;
+            keep_lost(store, identity, signer)?;
         }
     }
     // The recovery it ended, or another call beside this one, took the note away.
@@ -512,15 +507,56 @@ fn unconfirmed(
     (!accepted).then_some(Signs::Losing { lost, survey })
 }
 
+/// End a call that answers [`Signs::None`]. Without an account there is no app of one, nor anything
+/// left to revoke. After an error the revocations wait, and so does the note of one that came since
+/// this call began: the next call looks again.
+async fn end_without_account(
+    here: &Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+) -> Result<(), PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    let mut has_account = false;
+    loop {
+        let waiting = {
+            // Under one lock, so that a revocation that still finds the note is seen here.
+            let _kept = kept_lock();
+            let waiting = revoking_apps(store, identity)?;
+            if waiting.is_empty() || has_account {
+                return put_apps(RESTORING_NS, store, identity, None);
+            }
+            waiting
+        };
+        has_account = !no_account(here, env, keypair).await?;
+        if !has_account {
+            for client_id in waiting {
+                let apps = enrolled_apps(store, identity, &client_id)?;
+                finish_unsigned_revocation(store, identity, &client_id, Some(&apps))?;
+            }
+        }
+    }
+}
+
 /// Whether [`Signs::None`] means that the identity has no account at all. The signer in `here` that
 /// has yet to enroll it can be left alone before anything was looked up.
-async fn no_account(here: &Option<Signer>, env: &SignerEnv, keypair: &Keypair) -> bool {
-    match here {
-        None => true,
-        Some(signer) => {
-            matches!(has_signed(signer), Ok(false))
-                && matches!(set_up_elsewhere(signer, env, keypair).await, Ok(false))
-        }
+async fn no_account(
+    here: &Option<Signer>,
+    env: &SignerEnv,
+    keypair: &Keypair,
+) -> Result<bool, PubkyCoreError> {
+    // The survey that found no account had this store to itself: no approval set one up meanwhile.
+    let Some(signer) = here else {
+        return Ok(true);
+    };
+    if has_signed(signer).map_err(signer_error)? {
+        return Ok(false);
+    }
+    match set_up_elsewhere(signer, env, keypair).await {
+        Ok(elsewhere) => Ok(!elsewhere),
+        // There is one that `signer` can't go on with.
+        Err(error) if is_refusal(&error) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -648,34 +684,61 @@ pub(super) fn note_restored(
     }
     let listed: Vec<[u8; 16]> = listed.iter().map(|app| app.app_id).collect();
     forget_gone(signer, store, identity)?;
+    keep_lost(store, identity, signer)?;
+    let stayed = apps_in(STAYED_NS, store, identity)?.unwrap_or_default();
     let mut unconnected = Vec::new();
-    for app_id in lost_apps(store, identity)? {
+    for app_id in apps_in(LOST_NS, store, identity)?.unwrap_or_default() {
         // Without a grant the user removed the app since.
         let Some(client_id) = owner(grants, &app_id) else {
             continue;
         };
-        let known = enrolled_apps(store, identity, client_id)?;
+        let mut known = enrolled_apps(store, identity, client_id)?;
+        known.retain(|other| !stayed.chunks(2).any(|pair| pair == [app_id, *other]));
+        // An approval may never have reached its app. The Homeserver lists a grant once the app used
+        // it, and until then the kept approval says that it was sent.
+        let kept = kept_for_app(store, identity, client_id, &[])?;
+        let sent = |app_id: &[u8; 16]| {
+            let mut own = kept.iter().filter(|(_, own, _)| own == app_id);
+            own.any(|(.., kept)| kept.grant == GrantDelivery::Sent)
+        };
+        known.retain(|other| owner(grants, other).is_some() || sent(other));
         if !known.iter().any(|app_id| listed.contains(app_id)) {
             unconnected.push(app_id);
         }
     }
+    let stayed = stayed.chunks(2);
+    let stayed = stayed.filter(|pair| unconnected.contains(&pair[0]));
+    let stayed: Vec<_> = stayed.flatten().copied().collect();
     put_apps(LOST_NS, store, identity, Some(&unconnected))?;
+    put_apps(STAYED_NS, store, identity, Some(&stayed))?;
     put_apps(RESTORING_NS, store, identity, None)?;
     Ok(owners(grants, &unconnected))
 }
 
-/// Name them also after the unfinished recovery's own note is gone.
-fn keep_lost(store: &Arc<SqliteStore>, identity: &str) -> Result<(), PubkyCoreError> {
-    put_apps(LOST_NS, store, identity, Some(&lost_apps(store, identity)?))
-}
-
-/// The App IDs that recoveries with the key alone revoked, the unfinished one included.
-fn lost_apps(store: &Arc<SqliteStore>, identity: &str) -> Result<Vec<[u8; 16]>, PubkyCoreError> {
+/// Name the apps that the recovery revoked also after its own note is gone, and note which others
+/// stayed: they say nothing about whether the client was connected again. Every approval does this
+/// before it signs, or its own app would count as one that stayed.
+pub(super) fn keep_lost(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &Signer,
+) -> Result<(), PubkyCoreError> {
     let mut lost = apps_in(LOST_NS, store, identity)?.unwrap_or_default();
-    lost.extend(apps_in(RESTORING_NS, store, identity)?.unwrap_or_default());
-    lost.sort_unstable();
-    lost.dedup();
-    Ok(lost)
+    let mut newly = apps_in(RESTORING_NS, store, identity)?.unwrap_or_default();
+    newly.retain(|app_id| !lost.contains(app_id));
+    if newly.is_empty() {
+        return Ok(());
+    }
+    let mut stayed = apps_in(STAYED_NS, store, identity)?.unwrap_or_default();
+    for app in signer.apps().map_err(signer_error)? {
+        if app.standing == AppStanding::Listed {
+            let others = newly.iter().filter(|app_id| **app_id != app.app_id);
+            stayed.extend(others.flat_map(|app_id| [*app_id, app.app_id]));
+        }
+    }
+    lost.append(&mut newly);
+    put_apps(STAYED_NS, store, identity, Some(&stayed))?;
+    put_apps(LOST_NS, store, identity, Some(&lost))
 }
 
 /// The App IDs whose record the client `client_id` got the first grant for.
