@@ -2,7 +2,7 @@
 
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::records::{Limits, IDENTITY_PATH};
 
 use super::restore::Enrolled;
 use super::*;
@@ -193,5 +193,27 @@ async fn a_new_app_of_a_connected_client_can_be_revoked_alone_before_it_is_signe
     assert!(!enrolled.is_published(&keys.app_id_bytes()));
     assert!(enrolled.is_published(&enrolled.app_id));
     assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn an_app_that_left_takes_no_place_at_the_app_limit() {
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    scripted.dispatch.set_enroll_limits(Limits {
+        app_limit: 1,
+        ..Limits::default()
+    });
+    let enrolled = Enrolled::on(scripted, keypair, true).await;
+    let ring = enrolled.store("ring");
+    assert!(enrolled.restored(&ring, "ring").await.is_empty());
+    let (_, refused) = enrolled.approves(&ring, "to.bitkit").await;
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("dispatch-refused/request: "), "{error}");
+
+    enrolled.scripted.dispatch.leave(enrolled.app_id).unwrap();
+    let (next, approved) = enrolled.approves(&ring, "to.bitkit").await;
+    approved.unwrap();
+    assert!(!enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&next));
     enrolled.end().await;
 }

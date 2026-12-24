@@ -54,7 +54,7 @@ use pubky_dispatch_client::transport::{BoxFuture, HttpConfig, HttpTransport, Tra
 use pubky_dispatch_core::enc::{app_id_bytes, unb64_array, zbase32_decode, zbase32_encode};
 use pubky_dispatch_core::net::{check_url, UrlUse};
 use pubky_dispatch_core::records::{
-    check_caps, is_origin, AppRequest, AppRequestBody, AuthRequest, PathAccess,
+    check_caps, is_origin, AppRequest, AppRequestBody, AppRequestStep, AuthRequest, PathAccess,
 };
 pub(super) use pubky_dispatch_core::records::{
     APPROVAL_CLAIM_TYPE as CLAIM_TYPE, CLAIM_PARAMETER as CLAIM_PARAM,
@@ -1409,8 +1409,8 @@ async fn finish_removals(
 }
 
 /// The signer's review of `request`. An app that left by itself, as when the user unlinked the pubky
-/// in it, holds its label until the signer removed it: that is done first when an app holds the
-/// label that isn't being disconnected here.
+/// in it, holds its label and its place at the app limit until the signer removed it: that is done
+/// first when either is taken, unless the app that holds the label is being disconnected here.
 async fn review(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
@@ -1420,10 +1420,18 @@ async fn review(
     pieces: &mut Abandoned,
 ) -> Result<Result<AppReview, SignerError>, PubkyCoreError> {
     let review = signer.review(&request.signed, &request.auth);
-    let Err(SignerError::Refused(Refusal::ScopeTaken { app_id, .. })) = &review else {
-        return Ok(review);
+    let may_have_left = match &review {
+        Err(SignerError::Refused(Refusal::ScopeTaken { app_id, .. })) => !matches!(
+            label_holder(signer, store, identity, app_id)?,
+            LabelHolder::Leaving(_)
+        ),
+        Err(SignerError::Refused(Refusal::AppRequest {
+            step: AppRequestStep::AppLimit,
+            ..
+        })) => true,
+        _ => false,
     };
-    if let LabelHolder::Leaving(_) = label_holder(signer, store, identity, app_id)? {
+    if !may_have_left {
         return Ok(review);
     }
     finish_removals(signer, store, identity, request, kept, pieces).await?;
