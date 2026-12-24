@@ -271,11 +271,14 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   can be used. After an error or an interruption, call it again; it finishes what it
   started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
   names the apps to connect again.
-- Read `dispatch_install_id` at each start and after every approval, `dispatch_resume`,
-  `dispatch_restore`, `dispatch_take_over_signing` and `dispatch_revoke_app`, also after
-  one that failed, and keep the ID: a restore can give this install a new one, also when
-  it was interrupted. When it returns none, as after `first-account-present`, an ID kept
-  from before stays.
+- Read `dispatch_install_id` after every approval, `dispatch_resume`, `dispatch_restore`,
+  `dispatch_take_over_signing` and `dispatch_revoke_app`: a restore can give this install a
+  new ID, also when it was interrupted, and any other call may finish it. Replace an ID kept
+  from before only after a call that succeeded. For a restore or take-over that means the
+  answer `signing`, for a revocation the answer `true`. After any other call, keep the new ID
+  only if none is kept yet: its signer may never have signed anything, and
+  `dispatch_restore` needs the ID from before. When it returns none, as after
+  `first-account-present`, the ID kept from before stays.
 - `confirm` means that the backup can't be used, that going on revokes connected
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
   accepted that, call again with `survey` as `confirmed`; if the account or `lost`
