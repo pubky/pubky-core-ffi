@@ -124,3 +124,63 @@ async fn a_relay_that_never_answers_is_given_up_after_the_limits_of_the_app() {
         deleted.await.expect("it still waits for the deletion");
     }
 }
+
+/// An earlier version kept approvals with relays that [`is_allowed`] refuses now.
+const FORMER: &str = "http://httprelay.pubky.app/inbox/";
+
+#[tokio::test]
+async fn an_unsigned_approval_for_a_relay_refused_since_leaves_no_app_noted() {
+    let keypair = Keypair::random();
+    let (identity, dir) = (keypair.public_key().z32(), delivery_test_dir());
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let (mut signer, _) = scripted_signer(&store, &keypair).await;
+    let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+    let app_id = EnrollmentRequest::parse(&link)
+        .unwrap()
+        .app_request
+        .body()
+        .app_id;
+    remember_app_to_sign(&store, &identity, "to.bitkit", app_id).unwrap();
+    let kept = Pending::confirmed(&link.replace(DEFAULT, FORMER));
+    save_pending(&store, &identity, &hash, &kept).unwrap();
+
+    let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+    assert_eq!(resumed.unwrap(), 0);
+    assert!(pending(&store, &identity).unwrap().is_empty());
+    let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
+    assert!(known.is_empty());
+    signer.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_signed_approval_for_a_relay_refused_since_leaves_its_app_listed() {
+    use pubky_dispatch_core::keys::AppKeys;
+
+    let keypair = Keypair::random();
+    let (identity, dir) = (keypair.public_key().z32(), delivery_test_dir());
+    let (path, key) = (dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+    let store = open_store(&path, &key).unwrap();
+    let (mut signer, _) = scripted_signer(&store, &keypair).await;
+    let keys = AppKeys::generate().unwrap();
+    let (link, hash) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+    let (relay, _) = answering_relay("500 Internal Server Error", |_| {}).await;
+    let sent = link.replace(DEFAULT, &relay);
+    let approved = confirm_and_approve(&mut signer, &keypair, &store, &sent).await;
+    approved.unwrap_err();
+    // It stopped there before it noted that the app was signed.
+    let mut kept = kept_approval(&store, &identity, &hash).unwrap().unwrap();
+    kept.url = link.replace(DEFAULT, FORMER);
+    save_pending(&store, &identity, &hash, &kept).unwrap();
+    forget_apps(&store, &identity, "to.bitkit").unwrap();
+    remember_app_to_sign(&store, &identity, "to.bitkit", keys.app_id_bytes()).unwrap();
+    let listed = || dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
+    assert!(listed().is_empty());
+
+    let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+    assert_eq!(resumed.unwrap(), 0);
+    assert!(pending(&store, &identity).unwrap().is_empty());
+    assert_eq!(listed(), ["to.bitkit"]);
+    signer.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

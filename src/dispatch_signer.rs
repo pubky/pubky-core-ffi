@@ -1863,6 +1863,20 @@ impl EnrollmentRequest {
     }
 
     pub(super) fn parse(auth_url: &str) -> Result<Self, PubkyCoreError> {
+        let request = Self::read(auth_url)?;
+        let url = Url::parse(auth_url).map_err(|_| validation("not a URL"))?;
+        if !unique_query(&url, "relay")?.is_some_and(|relay| is_allowed(&relay)) {
+            return Err(refused(
+                REFUSED_LINK,
+                "Dispatch approval needs an inbox relay at a public HTTPS address",
+            ));
+        }
+        Ok(request)
+    }
+
+    /// [`EnrollmentRequest::parse`] for what is noted here about a kept approval. An earlier version
+    /// allowed other relays, so nothing may be sent to this one.
+    fn read(auth_url: &str) -> Result<Self, PubkyCoreError> {
         let url = Url::parse(auth_url).map_err(|_| validation("not a URL"))?;
         // Ring's own scheme carries the same requests (`pubkyring://signin_grant?…`).
         if !matches!(url.scheme(), "pubkyauth" | "pubkyring") {
@@ -1915,7 +1929,7 @@ impl EnrollmentRequest {
                 "a Dispatch enrollment needs a shared-secret grant request",
             ));
         };
-        if !unique_query(&url, "relay")?.is_some_and(|relay| is_allowed(&relay))
+        if unique_query(&url, "relay")?.is_none()
             || unique_query(&url, "secret")?.is_none()
             || !relay
                 .path()
@@ -1925,7 +1939,7 @@ impl EnrollmentRequest {
         {
             return Err(refused(
                 REFUSED_LINK,
-                "Dispatch approval needs an inbox relay at a public HTTPS address",
+                "Dispatch approval needs an inbox relay",
             ));
         }
 
@@ -2381,7 +2395,7 @@ fn kept_for_app(
         .into_iter()
         .filter_map(|(hash, kept)| {
             let kept = kept?;
-            let request = EnrollmentRequest::parse(&kept.url).ok()?;
+            let request = EnrollmentRequest::read(&kept.url).ok()?;
             let app_id = request.app_request.body().app_id;
             (request.auth.client_id == client_id || app_ids.contains(&app_id))
                 .then_some((hash, app_id, kept))
@@ -3322,7 +3336,7 @@ fn note_signed(
     identity: &str,
 ) -> Result<(), PubkyCoreError> {
     for (hash, kept) in pending(store, identity)? {
-        let request = kept.map(|kept| EnrollmentRequest::parse(&kept.url));
+        let request = kept.map(|kept| EnrollmentRequest::read(&kept.url));
         let (Some(Ok(request)), Some(approved)) =
             (request, signer.approved(&hash).map_err(signer_error)?)
         else {
@@ -3352,7 +3366,7 @@ fn forget_dropped(
     identity: &str,
     dropped: Option<&Pending>,
 ) -> Result<(), PubkyCoreError> {
-    match dropped.map(|kept| EnrollmentRequest::parse(&kept.url)) {
+    match dropped.map(|kept| EnrollmentRequest::read(&kept.url)) {
         Some(Ok(request)) => forget_unsigned(signer, store, identity, &request),
         _ => Ok(()),
     }
