@@ -412,8 +412,8 @@ pub fn dispatch_approve_request(
 ///
 /// An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
 /// identity with a [`dispatch_install_id`], success also says that this install signs for it: while
-/// another one does, the answer is [`REFUSED_OTHER_SIGNER`]. When the approval that should enroll
-/// the identity ended before that, success only says that nothing is left to do until the next one.
+/// another one does, the answer is [`REFUSED_OTHER_SIGNER`]. Without one, success only says that
+/// nothing is left to do until the next approval.
 ///
 /// What may clear up answers `dispatch-pending/retry` or `dispatch-pending/clock`, also when no
 /// approval is kept: call it again later.
@@ -532,15 +532,19 @@ pub fn dispatch_take_over_signing(
     ))
 }
 
-/// The ID of this install's signer for the identity of `secret_key` (hex), or `None` before its
-/// first approval, and after one that answered [`REFUSED_FIRST_ACCOUNT_PRESENT`]: then an ID kept
-/// from before stays. Keep it in device-only secure storage beside `store_key`: if the records in
-/// `store_dir` get lost, an `identity.json` that names it says that this install was the signer.
-/// The ID is 16 bytes in lowercase hex, while `signer` in `identity.json` is base64url without
-/// padding: decode both and compare the bytes. A restore or take-over can give this install a new
-/// ID, also when it was interrupted, and any other call may finish it. So read it at each start and
-/// after every approval, [`dispatch_resume`], [`dispatch_restore`], [`dispatch_take_over_signing`]
-/// and [`dispatch_revoke_app`], also after one that failed, and keep the ID. Sends nothing.
+/// The ID of this install's signer for the identity of `secret_key` (hex), or `None` until it
+/// signed an `identity.json`. An approval that failed can leave it at that, for example with
+/// [`REFUSED_FIRST_ACCOUNT_PRESENT`]: then an ID kept from before stays. Keep it in device-only
+/// secure storage beside `store_key`: if the records in `store_dir` get lost, an `identity.json`
+/// that names it says that this install was the signer. The ID is 16 bytes in lowercase hex, while
+/// `signer` in `identity.json` is base64url without padding: decode both and compare the bytes.
+///
+/// A restore or take-over can give this install a new ID, also when it was interrupted, and any
+/// other call may finish it. So read it after every approval, [`dispatch_resume`],
+/// [`dispatch_restore`], [`dispatch_take_over_signing`] and [`dispatch_revoke_app`]. Replace an ID
+/// kept from before only after a call that succeeded: for a restore or take-over that means the
+/// answer `signing`, for a revocation `true`. After any other call, keep the new ID only if none is
+/// kept yet. Sends nothing.
 #[uniffi::export]
 pub fn dispatch_install_id(
     secret_key: String,
@@ -557,11 +561,10 @@ pub fn dispatch_install_id(
         let Some(signer) = open_signer(signer_env(&store, &home)?, &keypair).await? else {
             return Ok(None);
         };
-        // One that met another install's account signed nothing: a restore by its ID finds nothing.
-        let signs = signer.status() != SignerStatus::FirstAccountPresent;
-        let install = signs.then(|| hex::encode(signer.install_id()));
+        let signed = has_signed(&signer).map_err(signer_error);
+        let install = signed.map(|signed| signed.then(|| hex::encode(signer.install_id())));
         let identity = keypair.public_key().z32();
-        close(signer, home, &store, &identity, Ok(install)).await
+        close(signer, home, &store, &identity, install).await
     })
 }
 
@@ -960,6 +963,14 @@ fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str
 fn enrolls_first(signer: &Signer) -> bool {
     matches!(signer.status(), SignerStatus::Enrolling)
         && !matches!(signer.first_enrollment_origin(), Ok(None))
+}
+
+/// Whether an `identity.json` can name this install, because it signed one. During its first
+/// enrollment it hasn't yet, nor has one whose first records an unfinished recovery made.
+fn has_signed(signer: &Signer) -> Result<bool, SignerError> {
+    let enrolls = signer.first_enrollment_origin()?.is_some();
+    let recovers = signer.pending_key_recovery().is_some() && signer.identity_doc()?.is_none();
+    Ok(!enrolls && !recovers)
 }
 
 /// The kept approval a first enrollment goes on for: within its hour, of an app the user didn't
@@ -5878,14 +5889,15 @@ mod tests {
         bitkit.close().await.unwrap();
         drop(store);
         // The ID this install would sign with isn't one to restore by.
-        let here = dir.join("here").to_str().unwrap().to_owned();
-        let secret = hex::encode(keypair.secret());
-        let id = move || dispatch_install_id(secret, here, "ab".repeat(32));
-        assert_eq!(
-            tokio::task::spawn_blocking(id).await.unwrap().unwrap(),
-            None
-        );
+        assert_eq!(install_id(&keypair, dir.join("here")).await, None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What [`dispatch_install_id`] answers for the install whose records are in `dir`.
+    async fn install_id(keypair: &Keypair, dir: PathBuf) -> Option<String> {
+        let (secret, dir) = (hex::encode(keypair.secret()), dir.to_str().unwrap().into());
+        let id = move || dispatch_install_id(secret, dir, "ab".repeat(32));
+        tokio::task::spawn_blocking(id).await.unwrap().unwrap()
     }
 
     /// An inbox relay on loopback that takes every post: its URL, and how many it took.

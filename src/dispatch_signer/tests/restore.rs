@@ -222,6 +222,11 @@ impl Enrolled {
         dispatch_name_app(app_id, client_id.into(), self.identity(), path, key).unwrap()
     }
 
+    /// What [`dispatch_install_id`] answers for it.
+    pub(super) async fn install_id(&self, name: &str) -> Option<String> {
+        install_id(&self.keypair, self.dir.join(name)).await
+    }
+
     /// The user revokes the app `client_id` with the signer that `store` holds.
     async fn revokes(
         &self,
@@ -402,6 +407,62 @@ async fn only_the_remembered_install_is_restored_and_its_app_stays_connected() {
     assert_eq!(signs.unwrap(), Signs::Other);
     here.unwrap().close().await.unwrap();
     let _ = std::fs::remove_dir_all(enrolled.dir);
+}
+
+#[tokio::test]
+async fn an_install_has_an_id_only_once_it_signed_a_version() {
+    // A new pubky: before its first enrollment, and with a version whose delivery failed.
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    let dir = std::env::temp_dir().join(format!("dispatch-id-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let signer = scripted.create(&store, &keypair).await;
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    signer.close().await.unwrap();
+    assert_eq!(install_id(&keypair, dir.clone()).await, None);
+    scripted.lose_next_version();
+    let env = scripted.env(&store);
+    let mut signer = Signer::open(env, keyring(&keypair).unwrap()).await.unwrap();
+    signer.resume().await.unwrap_err();
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    let id = hex::encode(signer.install_id());
+    signer.close().await.unwrap();
+    assert_eq!(install_id(&keypair, dir.clone()).await, Some(id));
+    let _ = std::fs::remove_dir_all(dir);
+
+    // An approval after a reinstall, for a Dispatch that doesn't have the pubky's account.
+    let enrolled = Enrolled::new(true).await;
+    let elsewhere = Scripted {
+        files: enrolled.scripted.files.clone(),
+        ..Scripted::new(&enrolled.keypair)
+    };
+    let store = enrolled.store("elsewhere");
+    let mut signer = elsewhere.create(&store, &enrolled.keypair).await;
+    let _ = signer.resume().await;
+    assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
+    signer.close().await.unwrap();
+    assert_eq!(enrolled.install_id("elsewhere").await, None);
+
+    // A take-over with the key alone, interrupted before it signed.
+    let store = enrolled.store("after");
+    let (signer, signs) = enrolled.key_alone(&store, None).await;
+    close_any(signer).await;
+    let survey = shown(signs, enrolled.app_id);
+    enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+        path: "/v1/enroll".into(),
+        after: 0,
+    });
+    for signed in [false, true] {
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        assert_eq!(signs.is_ok(), signed, "{signs:?}");
+        close_any(signer).await;
+        let signer = enrolled.open_key_alone(&store).await.unwrap();
+        assert_eq!(signer.pending_key_recovery().is_none(), signed);
+        let id = signed.then(|| hex::encode(signer.install_id()));
+        signer.close().await.unwrap();
+        assert_eq!(enrolled.install_id("after").await, id);
+    }
+    enrolled.end().await;
 }
 
 #[tokio::test]

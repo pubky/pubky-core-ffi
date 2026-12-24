@@ -276,9 +276,9 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   new ID, also when it was interrupted, and any other call may finish it. Replace an ID kept
   from before only after a call that succeeded. For a restore or take-over that means the
   answer `signing`, for a revocation the answer `true`. After any other call, keep the new ID
-  only if none is kept yet: its signer may never have signed anything, and
-  `dispatch_restore` needs the ID from before. When it returns none, as after
-  `first-account-present`, the ID kept from before stays.
+  only if none is kept yet: `identity.json` may still name the one from before, and
+  `dispatch_restore` needs that one. As long as this install signed nothing for the pubky,
+  as after `first-account-present`, it returns none, and the ID kept from before stays.
 - `confirm` means that the backup can't be used, that going on revokes connected
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
   accepted that, call again with `survey` as `confirmed`; if the account or `lost`
@@ -317,9 +317,9 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   installs that take over by themselves would take the pubky from each other again and
   again.
 - When `dispatch_resume` succeeds for a pubky that has a `dispatch_install_id`, this
-  device signs for it, also when that run finished a take-over. The exception is a first
-  approval that ended before it enrolled the pubky: only the next approval goes on with
-  that. `dispatch_restore` and `dispatch_take_over_signing` answer `none` until then.
+  device signs for it, also when that run finished a take-over. Without that ID, nothing is
+  left to do until the next approval. After a first approval that ended before it enrolled
+  the pubky, `dispatch_restore` and `dispatch_take_over_signing` answer `none` until then.
 - `other-signer` means that another app or device signs for the pubky, and
   `first-enrollment-changed` that one set it up before this device could.
 - Approving the same request again within its hour succeeds without sending
