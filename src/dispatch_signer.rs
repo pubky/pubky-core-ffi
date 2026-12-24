@@ -8341,6 +8341,8 @@ mod tests {
             assert_eq!(resumed.unwrap(), 0);
             assert!(scripted.dispatch.identity_doc().is_none());
             assert!(pending(&store, &identity).unwrap().is_empty());
+            // So [`dispatch_install_id`] answers none, and the host keeps an ID from before.
+            assert!(!has_signed(&signer).unwrap());
 
             // One the user confirms now finishes it.
             keep(0);
@@ -8349,6 +8351,7 @@ mod tests {
                 resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 1);
             assert!(scripted.dispatch.identity_doc().is_some());
+            assert!(has_signed(&signer).unwrap());
             signer.close().await.unwrap();
             drop(store);
             let _ = std::fs::remove_dir_all(dir);
