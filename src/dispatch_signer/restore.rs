@@ -318,22 +318,14 @@ pub(super) async fn restore(
             here, env, store, keypair, replaces, &grants, confirmed, begun,
         )
         .await?;
+        if signs == Signs::None {
+            end_without_account(here, env, store, keypair).await?;
+        }
         Ok((signs, grants))
     }
     .await;
     match &made {
-        Ok((Signs::This, _)) => {}
-        // Without an account there is no app of one, nor anything left to revoke.
-        Ok((Signs::None, _)) => {
-            put_apps(RESTORING_NS, store, identity, None)?;
-            let waiting = revoking_apps(store, identity)?;
-            if !waiting.is_empty() && no_account(here, env, keypair).await {
-                for client_id in waiting {
-                    let apps = enrolled_apps(store, identity, &client_id)?;
-                    finish_unsigned_revocation(store, identity, &client_id, Some(&apps))?;
-                }
-            }
-        }
+        Ok((Signs::This | Signs::None, _)) => {}
         Err(_) if begun.goes_on => {}
         _ => end_unfinished(store, identity, &begun.known)?,
     }
@@ -512,15 +504,55 @@ fn unconfirmed(
     (!accepted).then_some(Signs::Losing { lost, survey })
 }
 
+/// End a call that answers [`Signs::None`]. Without an account there is no app of one, nor anything
+/// left to revoke. After an error the revocations wait, and so does the note of one that came since
+/// this call began: the next call looks again.
+async fn end_without_account(
+    here: &Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+) -> Result<(), PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    let mut has_account = false;
+    loop {
+        let waiting = {
+            // Under one lock, so that a revocation that still finds the note is seen here.
+            let _kept = kept_lock();
+            let waiting = revoking_apps(store, identity)?;
+            if waiting.is_empty() || has_account {
+                return put_apps(RESTORING_NS, store, identity, None);
+            }
+            waiting
+        };
+        has_account = !no_account(here, env, keypair).await?;
+        if !has_account {
+            for client_id in waiting {
+                let apps = enrolled_apps(store, identity, &client_id)?;
+                finish_unsigned_revocation(store, identity, &client_id, Some(&apps))?;
+            }
+        }
+    }
+}
+
 /// Whether [`Signs::None`] means that the identity has no account at all. The signer in `here` that
 /// has yet to enroll it can be left alone before anything was looked up.
-async fn no_account(here: &Option<Signer>, env: &SignerEnv, keypair: &Keypair) -> bool {
-    match here {
-        None => true,
-        Some(signer) => {
-            matches!(has_signed(signer), Ok(false))
-                && matches!(set_up_elsewhere(signer, env, keypair).await, Ok(false))
-        }
+async fn no_account(
+    here: &Option<Signer>,
+    env: &SignerEnv,
+    keypair: &Keypair,
+) -> Result<bool, PubkyCoreError> {
+    let Some(signer) = here else {
+        return Ok(true);
+    };
+    if has_signed(signer).map_err(signer_error)? {
+        return Ok(false);
+    }
+    match set_up_elsewhere(signer, env, keypair).await {
+        Ok(elsewhere) => Ok(!elsewhere),
+        // There is one that `signer` can't go on with.
+        Err(error) if is_refusal(&error) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

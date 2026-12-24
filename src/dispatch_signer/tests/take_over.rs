@@ -205,6 +205,10 @@ async fn a_first_enrollment_for_another_dispatch_gives_way_once_an_approval_met_
         };
         let signer = Signer::create(env.clone(), keyring(keypair).unwrap(), OTHER).await;
         signer.unwrap().close().await.unwrap();
+        // A revocation waits here: whether its app is left there can't be told yet.
+        let identity = enrolled.identity();
+        remember_app(&store, &identity, "app.example", [7; 16]).unwrap();
+        put_revoking(&store, &identity, "app.example", true).unwrap();
         for approved in [false, true] {
             let (mut here, replaces) = (None, enrolled.replaces());
             let grants = &enrolled.grants;
@@ -220,6 +224,7 @@ async fn a_first_enrollment_for_another_dispatch_gives_way_once_an_approval_met_
                 } else {
                     assert_eq!(signs.unwrap(), Signs::None);
                 }
+                assert!(revoking(&store, &identity, "app.example").unwrap());
                 // Nothing was sent to the other one, unless an approval does.
                 assert!(!router.log().iter().any(|sent| sent.ends_with("/v1/enroll")));
                 let error = signer.resume().await.err();

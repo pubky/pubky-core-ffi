@@ -1287,6 +1287,55 @@ async fn a_revocation_during_a_restore_that_finds_no_account_is_done_with_it() {
 }
 
 #[tokio::test]
+async fn a_revocation_waits_for_the_next_restore_when_the_account_could_not_be_looked_for() {
+    let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let keypair = Keypair::random();
+    let (scripted, identity) = (Scripted::new(&keypair), keypair.public_key().z32());
+    scripted.begin_enrolling(&store, &keypair).await;
+    let env = scripted.env(&store);
+    let mut offline_env = env.clone();
+    offline_env.homeserver = Arc::new(Faulty {
+        real: env.homeserver.clone(),
+        read: |_: &str| Some(Err(offline())),
+        write: |_: &str| None,
+    });
+    // The grant of an app is left of a former account, and the user revokes the app meanwhile.
+    let listed = vec![grant_of("to.bitkit", &[7; 16])];
+    let grants = async || {
+        let grants = || std::future::ready(Ok(listed.clone()));
+        let pieces = &mut Vec::new();
+        let revokes = revoke_app(env.clone(), &store, &keypair, "to.bitkit", grants, pieces);
+        revokes.await.unwrap_err();
+        Ok(listed.clone())
+    };
+    let (mut here, replaces) = (None, Replaces::Remembered(None));
+    let signs = restore_listing(
+        &mut here,
+        &offline_env,
+        &store,
+        &keypair,
+        &replaces,
+        grants,
+        None,
+    );
+    let error = signs.await.unwrap_err().to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    assert!(revoking(&store, &identity, "to.bitkit").unwrap());
+    here.take().unwrap().close().await.unwrap();
+
+    // The host calls it again.
+    let signs = restore(&mut here, &env, &store, &keypair, &replaces, &listed, None).await;
+    assert_eq!(signs.unwrap(), Signs::None);
+    assert!(!revoking(&store, &identity, "to.bitkit").unwrap());
+    assert!(!unfinished(&store, &identity).unwrap());
+    let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
+    assert!(known.is_empty());
+    here.unwrap().close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_revocation_waits_when_the_account_of_another_install_was_not_looked_for() {
     let keypair = Keypair::random();
     let (scripted, identity) = (Scripted::new(&keypair), keypair.public_key().z32());
