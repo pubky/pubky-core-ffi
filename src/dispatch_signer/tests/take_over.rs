@@ -46,6 +46,38 @@ pub(super) async fn take_back(mut enrolled: Enrolled) -> Enrolled {
 }
 
 #[tokio::test]
+async fn an_account_that_another_install_started_again_stays_its_own_until_a_take_over() {
+    use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+    use pubky_dispatch_signer::KeyRecoveryConfirmed;
+
+    let mut enrolled = Enrolled::new(true).await;
+    let dispatch = &enrolled.scripted.dispatch;
+    let generation = dispatch.identity_doc().unwrap().generation();
+    dispatch.lose_account();
+    dispatch.retire(generation);
+    enrolled.scripted.clock.advance_ms(1_000);
+    let there = enrolled.store("there");
+    let env = || enrolled.scripted.env(&there);
+    let key = || keyring(&enrolled.keypair).unwrap();
+    let survey = Signer::survey_provider_loss_with_key(env(), key(), DISPATCH_ORIGIN).await;
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&survey.unwrap(), &[]);
+    let other = Signer::declare_provider_loss_with_key(env(), key(), shown).await;
+    let named = other.unwrap().install_id();
+
+    let (store, identity) = (enrolled.store("first"), enrolled.identity());
+    for _ in 0..2 {
+        let (signer, keypair) = (&mut enrolled.first, &enrolled.keypair);
+        let resumed = resume_open(signer, keypair, &store, &identity, &mut Vec::new()).await;
+        let error = resumed.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+        assert_eq!(enrolled.named().await, named);
+    }
+    let enrolled = take_back(enrolled).await;
+    assert_eq!(enrolled.named().await, enrolled.first.install_id());
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_over() {
     let keypair = Keypair::random();
     let scripted = Scripted::new(&keypair);
