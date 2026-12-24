@@ -545,6 +545,7 @@ async fn no_account(
     env: &SignerEnv,
     keypair: &Keypair,
 ) -> Result<bool, PubkyCoreError> {
+    // The survey that found no account had this store to itself: no approval set one up meanwhile.
     let Some(signer) = here else {
         return Ok(true);
     };

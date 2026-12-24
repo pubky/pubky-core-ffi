@@ -1424,6 +1424,46 @@ async fn a_revocation_waits_for_the_next_restore_when_the_account_could_not_be_l
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a restore without a signer relies on when it finds no account.
+#[tokio::test]
+async fn no_approval_sets_up_the_account_while_a_restore_looks_for_it() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    let mut env = scripted.env(&store);
+    let (approval, tries) = (
+        (env.clone(), keypair.clone()),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let tried = tries.clone();
+    env.homeserver = Arc::new(Faulty {
+        real: env.homeserver.clone(),
+        read: move |_: &str| {
+            let (env, keypair) = &approval;
+            let origin = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+            let creates = Signer::create(env.clone(), keyring(keypair).unwrap(), origin);
+            let created = creates.now_or_never().unwrap().map(drop);
+            assert!(
+                matches!(created, Err(SignerError::Store(StoreError::InUse))),
+                "{created:?}"
+            );
+            tried.fetch_add(1, SeqCst);
+            None
+        },
+        write: |_: &str| None,
+    });
+    let (mut here, any) = (None, Replaces::Any);
+    let signs = restore(&mut here, &env, &store, &keypair, &any, &[], None).await;
+    assert_eq!(signs.unwrap(), Signs::None);
+    assert!(here.is_none());
+    assert!(tries.load(SeqCst) > 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn a_revocation_waits_when_the_account_of_another_install_was_not_looked_for() {
     let keypair = Keypair::random();
