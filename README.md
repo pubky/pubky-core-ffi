@@ -305,7 +305,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   records, the signer's backup or `identity.json`. Keep `store_dir` and `store_key`, and
   tell the user to update the app: the updated one makes the same call. A revocation can
   have reached the Dispatch already. It stays kept here, and `dispatch_resume` finishes it
-  after the update.
+  after the update. An approval gets this code too when a newer version connected the same
+  app before: the app keeps its access, and it asks again after the update.
 - `dispatch_restore` and `dispatch_take_over_signing` answer `restore` also when the records
   are in the middle of another step, or when the Dispatch needs a newer signer or doesn't
   serve the account as the signed copies say. A Dispatch that is busy or fails for a moment

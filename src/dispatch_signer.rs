@@ -172,6 +172,9 @@ pub const REFUSED_STORE: &str = "store";
 /// A newer version of the signer wrote this device's signer records, the signer's backup or
 /// `identity.json`. They are kept as they are: the user updates the app, and the updated one makes
 /// the same call. A revocation stays kept, and can have reached the Dispatch already.
+///
+/// From an approval also: a newer version connected the same app before. The app keeps its access,
+/// and it asks again after the update.
 pub const REFUSED_UPDATE: &str = "update-required";
 /// The approval is kept and [`dispatch_resume`] finishes it; this attempt failed on something
 /// that may clear up (network, Dispatch, Homeserver).
@@ -1413,7 +1416,7 @@ async fn resume_one(
                     let code = review_code(&error);
                     let refusal = drop_refused(signer, store, identity, request, &kept, error)?;
                     return match code {
-                        REFUSED_LABEL_TAKEN => Err(refusal),
+                        REFUSED_LABEL_TAKEN | REFUSED_UPDATE => Err(refusal),
                         // The app asks again.
                         _ => Ok(false),
                     };
@@ -3598,6 +3601,7 @@ fn review_code(error: &SignerError) -> &'static str {
     match error {
         SignerError::NotNamed { .. } => REFUSED_OTHER_SIGNER,
         SignerError::Refused(Refusal::ScopeTaken { .. }) => REFUSED_LABEL_TAKEN,
+        SignerError::Refused(Refusal::WrittenByLaterVersion) => REFUSED_UPDATE,
         _ => REFUSED_REQUEST,
     }
 }
@@ -6781,11 +6785,97 @@ mod tests {
             dispatch_app_enrolled(client.into(), identity, path, key).unwrap()
         }
 
+        /// A newer version of the signer renewed the shop's app, on another install that this one
+        /// took over from since. Its certificate names a permission this version doesn't know.
+        async fn renewed_by_a_newer_version(&mut self) {
+            use pubky_dispatch_core::ops::OpKind;
+            use pubky_dispatch_core::records::{
+                AppCert, IdentityDoc, Limits, RenewedCert, SignerBackup, SignerRecords,
+                IDENTITY_PATH, SIGNER_BACKUP_PATH,
+            };
+
+            let key = pubky_dispatch_core::keys::IdentityKey::from_secret(self.keypair.secret());
+            let dispatch = &self.scripted.dispatch;
+            let before = dispatch.identity_doc().unwrap();
+            let old = self.signer.certificates().unwrap().remove(0);
+            let app_id = old.app_id();
+            let mut body = old.body().clone();
+            body.issued_at += 1;
+            body.permissions.push("claims.admin".into());
+            let label = pubky_dispatch_core::labels::sig::APP_CERT;
+            let signed = key.sign_doc(label, &[], body.to_json().unwrap());
+            let cert = AppCert::verify(&signed, &key.public()).unwrap();
+            let put = OpKind::CertPut {
+                target_app_id: app_id,
+                cert: signed,
+            };
+            dispatch.signer_op(put).unwrap();
+            let mut body = before.body().clone();
+            body.version += 1;
+            let mut listed = body.apps.iter_mut();
+            listed.find(|app| app.app_id == app_id).unwrap().cert = cert.hash();
+            body.renewed.push(RenewedCert {
+                app_id,
+                cert: old.hash(),
+                until: None,
+            });
+            let doc = IdentityDoc::sign(&key, body).unwrap();
+            dispatch.deliver_identity(&doc).unwrap();
+            let records = SignerRecords::new(
+                pubky_dispatch_core::keys::IdentityKey::from_secret(self.keypair.secret()),
+                doc.clone(),
+                dispatch.created(),
+                &[],
+                &[old, cert],
+                Limits::default(),
+                &[],
+                Some(before.hash()),
+            );
+            let backup = SignerBackup::seal(&key, &records.unwrap()).unwrap();
+            let identity = dispatch.identity();
+            for (path, bytes) in [
+                (IDENTITY_PATH, serde_json::to_vec(doc.signed()).unwrap()),
+                (SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap()),
+            ] {
+                self.scripted.files.put(identity, path, bytes);
+            }
+
+            let here = self.dir.join("there");
+            self.store = open_store(here.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+            self.signer = self.scripted.take_over(&self.store, &self.keypair).await;
+        }
+
         async fn close(self) {
             self.signer.close().await.unwrap();
             drop(self.store);
             let _ = std::fs::remove_dir_all(self.dir);
         }
+    }
+
+    #[tokio::test]
+    async fn an_app_that_a_newer_version_renewed_connects_again_only_after_an_update() {
+        let mut shop = ConnectedShop::new().await;
+        shop.renewed_by_a_newer_version().await;
+        let renewal = shop.link("shop.example");
+        let hash = EnrollmentRequest::parse(&renewal).unwrap().hash;
+        let refused = shop.approve(&renewal).await;
+        confirm(&shop.signer, &shop.store, &shop.identity, &renewal).unwrap();
+        for error in [refused.unwrap_err(), shop.resume().await.unwrap_err()] {
+            assert!(
+                error.contains("dispatch-refused/update-required: "),
+                "{error}"
+            );
+        }
+        assert!(kept_approval(&shop.store, &shop.identity, &hash)
+            .unwrap()
+            .is_none());
+        // Every other app connects as before.
+        let other = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let (link, _) = app_link(&other, "other.example", &["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &shop.relay);
+        shop.approve(&link).await.unwrap();
+        assert_eq!(shop.signer.apps().unwrap().len(), 2);
+        shop.close().await;
     }
 
     #[tokio::test]
