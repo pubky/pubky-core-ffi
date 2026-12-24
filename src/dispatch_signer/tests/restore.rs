@@ -213,7 +213,7 @@ impl Enrolled {
         let (identity, pieces) = (self.identity(), &mut Vec::new());
         let grants = async || Ok(self.grants.clone());
         let restored = finish_restored(store, &identity, signer, grants).await;
-        let resumed = resume_open(signer, &self.keypair, store, &identity, pieces).await;
+        let resumed = resume_kept(signer, &self.keypair, store, &identity, pieces).await;
         resumed.and_then(|delivered| restored.map(|()| delivered))
     }
 
@@ -2017,26 +2017,19 @@ async fn a_signed_approval_goes_on_only_while_this_install_signs_for_its_app() {
             let went_on = match resumes {
                 true => {
                     let pieces = &mut Vec::new();
-                    resume_open(signer, &keypair, &store, &identity, pieces).await
+                    resume_kept(signer, &keypair, &store, &identity, pieces).await
                 }
                 false => confirm_and_approve(signer, &keypair, &store, &link)
                     .await
                     .map(|()| 1),
             };
-            let code = match (since, resumes) {
-                (TakenOver | RevokedThere, _) => Some("dispatch-refused/other-signer: "),
-                (Unreachable, _) => Some("dispatch-pending/retry: "),
-                (_, false) => Some("dispatch-refused/request: "),
-                (_, true) => None,
+            let code = match since {
+                TakenOver | RevokedThere => "dispatch-refused/other-signer: ",
+                Unreachable => "dispatch-pending/retry: ",
+                RevokedThereAndTakenBack | Revoked => "dispatch-refused/request: ",
             };
-            match (went_on, code) {
-                (Err(error), Some(code)) => {
-                    assert!(error.to_string().contains(code), "{label}: {error}");
-                }
-                (went_on, code) => {
-                    assert_eq!((went_on.unwrap(), code), (0, None), "{label}");
-                }
-            }
+            let error = went_on.unwrap_err().to_string();
+            assert!(error.contains(code), "{label}: {error}");
             // Neither the claim nor the grant went out.
             assert_eq!(posts.load(SeqCst), 0, "{label}");
             let kept = kept_approval(&store, &identity, &hash).unwrap();
@@ -2045,7 +2038,7 @@ async fn a_signed_approval_goes_on_only_while_this_install_signs_for_its_app() {
                 assert_eq!(kept.grant, GrantDelivery::Unsent, "{label}");
                 let pieces = &mut Vec::new();
                 let signer = &mut enrolled.first;
-                let resumed = resume_open(signer, &keypair, &store, &identity, pieces).await;
+                let resumed = resume_kept(signer, &keypair, &store, &identity, pieces).await;
                 assert_eq!(resumed.unwrap(), 1, "{label}");
                 assert!(posts.load(SeqCst) > 0, "{label}");
             }

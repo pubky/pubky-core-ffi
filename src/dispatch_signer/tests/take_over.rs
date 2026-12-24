@@ -22,7 +22,7 @@ async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_t
     let identity = enrolled.keypair.public_key().z32();
     for _ in 0..2 {
         let (signer, keypair) = (&mut enrolled.first, &enrolled.keypair);
-        let resumed = resume_open(signer, keypair, &store, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(signer, keypair, &store, &identity, &mut Vec::new()).await;
         let error = resumed.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
         assert_eq!(enrolled.named().await, named);
@@ -67,7 +67,7 @@ async fn an_account_that_another_install_started_again_stays_its_own_until_a_tak
     let (store, identity) = (enrolled.store("first"), enrolled.identity());
     for _ in 0..2 {
         let (signer, keypair) = (&mut enrolled.first, &enrolled.keypair);
-        let resumed = resume_open(signer, keypair, &store, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(signer, keypair, &store, &identity, &mut Vec::new()).await;
         let error = resumed.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
         assert_eq!(enrolled.named().await, named);
@@ -372,7 +372,7 @@ async fn kept_revocation_reaches_inherited_apps() {
         let pieces = &mut Vec::new();
         if starts {
             let keypair = &enrolled.keypair;
-            let resumed = resume_open(&mut signer, keypair, &store, &identity, pieces).await;
+            let resumed = resume_kept(&mut signer, keypair, &store, &identity, pieces).await;
             resumed.unwrap_err();
         }
         for client in clients {

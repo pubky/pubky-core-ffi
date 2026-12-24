@@ -237,6 +237,46 @@ pub struct DispatchEnrollmentReview {
     pub approval_sent: bool,
 }
 
+/// What [`dispatch_resume`] did.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchResumed {
+    /// The approvals it found unfinished, only the newest one of each app.
+    pub approvals: Vec<DispatchResumedApproval>,
+    /// Why the other work isn't done: a revocation, a restore or the signer's own. The details of
+    /// an error, with the same codes; `None` once it is done.
+    pub due: Option<String>,
+}
+
+/// A kept approval and how far [`dispatch_resume`] got with it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchResumedApproval {
+    /// The App ID, z-base-32.
+    pub app_id: String,
+    /// The client ID it was approved for.
+    pub client_id: String,
+    pub outcome: DispatchApprovalOutcome,
+    /// Why it was dropped or still waits, where that is known: the details of an error, with the
+    /// same codes. `None` for one that was dropped because its hour was over, or together with the
+    /// others because the signer stopped, which [`DispatchResumed::due`] says.
+    pub error: Option<String>,
+}
+
+/// How far a kept approval is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DispatchApprovalOutcome {
+    /// The app's grant went out.
+    Completed,
+    /// It stays kept: a later [`dispatch_resume`] goes on with it.
+    Pending,
+    /// The app may have its grant ([`PENDING_UNCONFIRMED`]). Every call within its hour says so.
+    Unconfirmed,
+    /// It ended without a grant, and only this call says so: the user signs in from the app again.
+    Dropped,
+}
+
 /// Check an enrollment request carried by a Pubky Auth URL for the identity `public_key`
 /// (z-base-32) and say what approving it grants, as the JSON of a
 /// [`DispatchEnrollmentReview`]. Sends nothing and signs nothing. An empty `store_key` means
@@ -414,14 +454,15 @@ pub fn dispatch_approve_request(
 }
 
 /// Finish the approvals of this identity that were confirmed but not delivered, then run the
-/// signer's periodic work (signer host guide 2.14, 3.1, 3.2). Returns how many approvals it
-/// delivered. Call it at each start and from time to time. An empty `store_key` means no store
-/// yet: nothing to do, and nothing is created.
+/// signer's periodic work (signer host guide 2.14, 3.1, 3.2). Returns the JSON of a
+/// [`DispatchResumed`]: what became of each approval, and whether the other work is done. An error
+/// means that the signer couldn't be opened and nothing changed. Call it at each start and from
+/// time to time. An empty `store_key` means no store yet: nothing to do, and nothing is created.
 ///
 /// An interrupted [`dispatch_restore`] or [`dispatch_take_over_signing`] is finished first. For an
-/// identity with a [`dispatch_install_id`], success also says that this install signs for it: while
-/// another one does, the answer is [`REFUSED_OTHER_SIGNER`]. Without one, success only says that
-/// nothing is left to do until the next approval.
+/// identity with a [`dispatch_install_id`], an answer without `due` also says that this install
+/// signs for it: while another one does, `due` is [`REFUSED_OTHER_SIGNER`]. Without one, it only
+/// says that nothing is left to do until the next approval.
 ///
 /// What may clear up answers `dispatch-pending/retry` or `dispatch-pending/clock`, also when no
 /// approval is kept: call it again later.
@@ -430,52 +471,167 @@ pub fn dispatch_resume(
     secret_key: String,
     store_dir: String,
     store_key: String,
-) -> Result<u32, PubkyCoreError> {
+) -> Result<String, PubkyCoreError> {
+    let answer = |resumed: DispatchResumed| {
+        serde_json::to_string(&resumed).map_err(|error| PubkyCoreError::DecodeJson {
+            details: error.to_string(),
+        })
+    };
     if store_key.is_empty() {
-        return Ok(0);
+        return answer(DispatchResumed {
+            approvals: Vec::new(),
+            due: None,
+        });
     }
     run(with_cleanup(discard_pieces, async move |pieces| {
         let keypair = keypair(&secret_key)?;
         let store = open_store(&store_dir, &store_key)?;
         let identity = keypair.public_key().z32();
         let home = Arc::new(RootHomeserver::new(keypair.clone()));
-        let mut signer = match open_signer(signer_env(&store, &home)?, &keypair).await? {
-            Some(signer) => signer,
-            None => {
-                // No signer: a kept revocation with nothing signed for the app only drops what is
-                // kept. One with enrolled apps waits for the signer an approval just created.
-                for client_id in revoking_apps(&store, &identity)? {
-                    finish_unsigned_revocation(&store, &identity, &client_id, None)?;
+        let signer = open_signer(signer_env(&store, &home)?, &keypair).await?;
+        // Once the signer is open here, no other call finishes one of them.
+        let open = open_approvals(&store, &identity)?;
+        let mut tried = Vec::new();
+        let due = resume_all(
+            signer, home, &keypair, &store, &identity, &mut tried, pieces,
+        )
+        .await;
+        answer(DispatchResumed {
+            approvals: resumed_approvals(&store, &identity, open, tried),
+            due: due.err().map(error_details),
+        })
+    }))
+}
+
+/// The work of [`dispatch_resume`] with the `signer` open here, if there is one. How it went with
+/// the approvals it got to is added to `tried`.
+async fn resume_all(
+    signer: Option<Signer>,
+    home: Arc<RootHomeserver>,
+    keypair: &Keypair,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    tried: &mut Vec<Tried>,
+    pieces: &mut Abandoned,
+) -> Result<(), PubkyCoreError> {
+    let mut signer = match signer {
+        Some(signer) => signer,
+        None => {
+            // No signer: a kept revocation with nothing signed for the app only drops what is
+            // kept. One with enrolled apps waits for the signer an approval just created.
+            for client_id in revoking_apps(store, identity)? {
+                finish_unsigned_revocation(store, identity, &client_id, None)?;
+            }
+            let Some((request, kept)) = first_to_enroll(store, identity, None, pieces)? else {
+                return Ok(());
+            };
+            match open_or_create(store, keypair, &home, &request, &kept, pieces).await {
+                Ok(signer) => signer,
+                // Revoked meanwhile: nothing starts for it, and the others stay kept.
+                Err(_) if kept_approval(store, identity, &request.hash)?.is_none() => {
+                    return Ok(());
                 }
-                let Some((request, kept)) = first_to_enroll(&store, &identity, None, pieces)?
-                else {
-                    return Ok(0);
-                };
-                match open_or_create(&store, &keypair, &home, &request, &kept, pieces).await {
-                    Ok(signer) => signer,
-                    // Revoked meanwhile: nothing starts for it, and the others stay kept.
-                    Err(_) if kept_approval(&store, &identity, &request.hash)?.is_none() => {
-                        return Ok(0);
-                    }
-                    Err(error) => {
-                        // Refused for good: nothing kept can finish.
-                        if is_refusal(&error) {
-                            for (hash, _) in pending(&store, &identity)? {
-                                drop_pending(&store, &identity, &hash)?;
-                            }
+                Err(error) => {
+                    // Refused for good: nothing kept can finish.
+                    if is_refusal(&error) {
+                        for (hash, _) in pending(store, identity)? {
+                            drop_pending(store, identity, &hash)?;
                         }
-                        return Err(error);
                     }
+                    return Err(error);
                 }
             }
-        };
-        // First, so that a kept revocation finds every app of its client.
-        let grants = async || active_grants(&home).await;
-        let restored = finish_restored(&store, &identity, &mut signer, grants).await;
-        let outcome = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
-        let outcome = outcome.and_then(|delivered| restored.map(|()| delivered));
-        close(signer, home, &store, &identity, outcome).await
-    }))
+        }
+    };
+    // First, so that a kept revocation finds every app of its client.
+    let grants = async || active_grants(&home).await;
+    let restored = finish_restored(store, identity, &mut signer, grants).await;
+    let resumed = resume_open(&mut signer, keypair, store, identity, tried, pieces).await;
+    close(signer, home, store, identity, resumed.and(restored)).await
+}
+
+/// An approval that [`resume_open`] tried to finish, by its request: delivered, or why it wasn't.
+type Tried = ([u8; 32], Result<(), PubkyCoreError>);
+
+/// The approvals that still wait for their answer, each with its request: the newest one of each
+/// app, which waits for no earlier one any more. One whose grant may have gone out counts for its
+/// hour.
+fn open_approvals(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+) -> Result<Vec<EnrollmentRequest>, PubkyCoreError> {
+    let mut kept: Vec<(EnrollmentRequest, Pending)> = pending(store, identity)?
+        .into_iter()
+        .filter_map(|(_, kept)| {
+            let kept = kept?;
+            Some((EnrollmentRequest::read(&kept.url).ok()?, kept))
+        })
+        .collect();
+    kept.sort_by_key(|(_, kept)| kept.saved_at);
+    let app_id = |request: &EnrollmentRequest| request.app_request.body().app_id;
+    let newest = kept
+        .iter()
+        .map(|(request, _)| (app_id(request), request.hash));
+    let newest: HashMap<_, _> = newest.collect();
+    let now = unix_now();
+    kept.retain(|(request, kept)| {
+        newest[&app_id(request)] == request.hash
+            && match kept.grant {
+                GrantDelivery::Unsent => true,
+                GrantDelivery::Unconfirmed => kept.is_live(now),
+                GrantDelivery::Sent => false,
+            }
+    });
+    Ok(kept.into_iter().map(|(request, _)| request).collect())
+}
+
+/// What became of the approvals that were `open` before a resume `tried` to finish them. One of an
+/// app that the user revoked meanwhile isn't named: they know that it has no access.
+fn resumed_approvals(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    open: Vec<EnrollmentRequest>,
+    mut tried: Vec<Tried>,
+) -> Vec<DispatchResumedApproval> {
+    let mut approvals = Vec::new();
+    for request in open {
+        let app_id = request.app_request.body().app_id;
+        let at = tried.iter().position(|(hash, _)| *hash == request.hash);
+        let tried = at.map(|at| tried.swap_remove(at).1);
+        let kept = kept_approval(store, identity, &request.hash);
+        let outcome = outcome_of(tried.as_ref(), kept.map(|kept| kept.map(|kept| kept.grant)));
+        let ended = outcome == DispatchApprovalOutcome::Dropped;
+        if ended && revoked(store, identity, &app_id).unwrap_or(false) {
+            continue;
+        }
+        // One that failed for now can have ended since, with what stopped the signer.
+        let error = tried.and_then(Result::err);
+        let error = error.filter(|error| is_refusal(error) == ended);
+        approvals.push(DispatchResumedApproval {
+            app_id: zbase32_encode(&app_id),
+            client_id: request.auth.client_id.clone(),
+            outcome,
+            error: error.map(error_details),
+        });
+    }
+    approvals
+}
+
+/// How far an approval is that a resume `tried` to finish, with its grant as it is `kept` since. No
+/// later call names one that ended, so what was tried counts while the store can't be read.
+fn outcome_of(
+    tried: Option<&Result<(), PubkyCoreError>>,
+    kept: Result<Option<GrantDelivery>, PubkyCoreError>,
+) -> DispatchApprovalOutcome {
+    match (tried, kept) {
+        (Some(Ok(())), _) | (_, Ok(Some(GrantDelivery::Sent))) => {
+            DispatchApprovalOutcome::Completed
+        }
+        (_, Ok(Some(GrantDelivery::Unconfirmed))) => DispatchApprovalOutcome::Unconfirmed,
+        (_, Ok(None)) => DispatchApprovalOutcome::Dropped,
+        (Some(Err(error)), Err(_)) if is_refusal(error) => DispatchApprovalOutcome::Dropped,
+        (_, Ok(Some(GrantDelivery::Unsent)) | Err(_)) => DispatchApprovalOutcome::Pending,
+    }
 }
 
 /// Have this install sign for the identity of `secret_key` again after its records got lost, for
@@ -1210,8 +1366,9 @@ async fn resume_open(
     keypair: &Keypair,
     store: &Arc<SqliteStore>,
     identity: &str,
+    tried: &mut Vec<Tried>,
     pieces: &mut Abandoned,
-) -> Result<u32, PubkyCoreError> {
+) -> Result<(), PubkyCoreError> {
     // A signer just created here is bound to its origin before anything can fail.
     save_origin(store, identity, signer, None).map_err(pending_error)?;
     // A revocation with nothing signed for the app is done without the Dispatch.
@@ -1225,12 +1382,12 @@ async fn resume_open(
         let Some((request, kept)) = first_to_enroll(store, identity, Some(signer), pieces)? else {
             // Unless an ended restore left it without records, which the next start finds out.
             signer.first_enrollment_origin().map_err(signer_error)?;
-            return Ok(0);
+            return Ok(());
         };
         match while_approved(store, identity, &request, &kept, signer.resume(), pieces).await {
             Ok(resumed) => resumed,
             // Revoked meanwhile: nothing starts for it, and the others stay kept.
-            Err(_) if kept_approval(store, identity, &request.hash)?.is_none() => return Ok(0),
+            Err(_) if kept_approval(store, identity, &request.hash)?.is_none() => return Ok(()),
             Err(error) => return Err(error),
         }
     } else {
@@ -1254,7 +1411,6 @@ async fn resume_open(
     if let Err(error) = resumed {
         return end_resume(signer, store, identity, error, None, pieces);
     }
-    let mut delivered = 0;
     // A revocation, done or failed, may leave the signer's newest version unpublished: finish
     // it before anything else is signed, or stop here.
     if !revocations.is_empty() {
@@ -1315,11 +1471,11 @@ async fn resume_open(
         }
         // One approval that can't be finished now doesn't hold back the others.
         match resume_one(signer, keypair, store, identity, &request, kept, pieces).await {
-            Ok(true) => delivered += 1,
+            Ok(true) => tried.push((hash, Ok(()))),
             Ok(false) => {}
             Err(error) => {
+                tried.push((hash, Err(error)));
                 // As above: the next approval is read against a published version, or waits.
-                failure.get_or_insert(error);
                 if let Err(error) = signer.resume().await {
                     return end_resume(signer, store, identity, error, failure, pieces);
                 }
@@ -1331,10 +1487,7 @@ async fn resume_open(
         return end_resume(signer, store, identity, error, failure, pieces);
     }
     forget_gone(signer, store, identity)?;
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(delivered),
-    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// End a resume that the signer stopped with `error`, after an earlier `failure`.
@@ -1345,7 +1498,7 @@ fn end_resume(
     error: SignerError,
     failure: Option<PubkyCoreError>,
     pieces: &mut Abandoned,
-) -> Result<u32, PubkyCoreError> {
+) -> Result<(), PubkyCoreError> {
     let Some(code) = stopped_for_user(signer, &error) else {
         return Err(failure.unwrap_or_else(|| signer_error(error)));
     };
@@ -1440,8 +1593,8 @@ async fn review(
     Ok(signer.review(&request.signed, &request.auth))
 }
 
-/// Sign and deliver one kept approval whose grant hasn't gone out. `Ok(false)` when it was
-/// dropped instead.
+/// Sign and deliver one kept approval whose grant hasn't gone out. `Ok(false)` when it was dropped
+/// instead, as what the user confirmed no longer applies.
 async fn resume_one(
     signer: &mut Signer,
     keypair: &Keypair,
@@ -1476,13 +1629,8 @@ async fn resume_one(
                         drop_unsigned(signer, store, identity, request, &kept)?;
                         return Ok(false);
                     }
-                    let code = review_code(&error);
                     let refusal = drop_refused(signer, store, identity, request, &kept, error)?;
-                    return match code {
-                        REFUSED_LABEL_TAKEN | REFUSED_UPDATE => Err(refusal),
-                        // The app asks again.
-                        _ => Ok(false),
-                    };
+                    return Err(refusal);
                 }
             };
             // Sign only what the user confirmed (signer host guide 3.2): their saved choice,
@@ -3755,6 +3903,14 @@ fn pending_error(error: PubkyCoreError) -> PubkyCoreError {
     }
 }
 
+/// The details of `error`, which start with its code if it has one.
+fn error_details(error: PubkyCoreError) -> String {
+    match error {
+        PubkyCoreError::Validation { details } | PubkyCoreError::State { details } => details,
+        error => error.to_string(),
+    }
+}
+
 fn store_error(error: StoreError) -> PubkyCoreError {
     match error {
         StoreError::Corrupt => refused(REFUSED_STORE, &error.to_string()),
@@ -3777,6 +3933,7 @@ mod tests {
     mod leave;
     mod relay;
     mod restore;
+    mod resume;
     mod take_over;
 
     thread_local! {
@@ -4605,15 +4762,30 @@ mod tests {
             String::new()
         )
         .unwrap());
-        assert_eq!(
-            dispatch_resume(
-                hex::encode(Keypair::random().secret_key()),
-                "/unused".into(),
-                String::new()
-            )
-            .unwrap(),
-            0
-        );
+        let secret = hex::encode(Keypair::random().secret_key());
+        assert_eq!(resumed(secret, "/unused", ""), nothing_kept());
+    }
+
+    /// The answer of [`dispatch_resume`].
+    fn resumed(secret: String, path: &str, key: &str) -> serde_json::Value {
+        let resumed = dispatch_resume(secret, path.into(), key.into()).unwrap();
+        serde_json::from_str(&resumed).unwrap()
+    }
+
+    fn nothing_kept() -> serde_json::Value {
+        serde_json::json!({ "approvals": [], "due": null })
+    }
+
+    /// The answer when the approval of `request`, the only one kept, ended without a refusal.
+    fn only_dropped(request: &EnrollmentRequest) -> serde_json::Value {
+        let app_id = zbase32_encode(&request.app_request.body().app_id);
+        let client_id = &request.auth.client_id;
+        serde_json::json!({
+            "approvals": [
+                { "appId": app_id, "clientId": client_id, "outcome": "dropped", "error": null },
+            ],
+            "due": null,
+        })
     }
 
     #[test]
@@ -4699,8 +4871,8 @@ mod tests {
             save_pending(&open_store(&path, &key).unwrap(), &identity, &hash, &kept).unwrap();
             hashes.push(hash);
         }
-        let resumed = dispatch_resume(hex::encode(keypair.secret_key()), path.clone(), key.clone());
-        assert_eq!(resumed.unwrap(), 0);
+        let resumed = resumed(hex::encode(keypair.secret_key()), &path, &key);
+        assert_eq!(resumed, nothing_kept());
         let store = open_store(&path, &key).unwrap();
         for hash in &hashes {
             assert!(kept_approval(&store, &identity, hash).unwrap().is_some());
@@ -4725,8 +4897,8 @@ mod tests {
             expired.saved_at = 0;
             save_pending(&store, &identity, &request.hash, &expired).unwrap();
         }
-        let resumed = dispatch_resume(hex::encode(keypair.secret_key()), path.clone(), key.clone());
-        assert_eq!(resumed.unwrap(), 0);
+        let resumed = resumed(hex::encode(keypair.secret_key()), &path, &key);
+        assert_eq!(resumed, only_dropped(&request));
         let store = open_store(&path, &key).unwrap();
         assert!(!revoking(&store, &identity, "gone.app").unwrap());
         assert!(pending(&store, &identity).unwrap().is_empty());
@@ -5357,7 +5529,7 @@ mod tests {
             let store = open_store(&path, &key)?;
             let (mut signer, _) = scripted_signer(&store, &keypair).await;
             assert_eq!(
-                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await?,
+                resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await?,
                 0
             );
             let shown = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
@@ -5491,7 +5663,7 @@ mod tests {
                     .await;
                 },
                 async |pieces| {
-                    let completed = resume_open(&mut signer, &keypair, &store, &identity, pieces)
+                    let completed = resume_kept(&mut signer, &keypair, &store, &identity, pieces)
                         .await
                         .unwrap();
                     assert_eq!(completed, 0);
@@ -5568,7 +5740,7 @@ mod tests {
                 },
                 async |pieces| {
                     assert_eq!(
-                        resume_open(&mut signer, &keypair, &store, &identity, pieces)
+                        resume_kept(&mut signer, &keypair, &store, &identity, pieces)
                             .await
                             .unwrap(),
                         0
@@ -6193,7 +6365,7 @@ mod tests {
             (kept.url, hash)
         };
         let (link, sent_now) = keep(GrantDelivery::Unsent, 0);
-        let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
         assert_eq!(resumed.unwrap(), 1);
         // Its claim, then exactly one grant and nothing more.
         let secret = EnrollmentRequest::parse(&link).unwrap().auth.secret;
@@ -6217,7 +6389,7 @@ mod tests {
 
         for _ in 0..2 {
             let resumed =
-                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+                resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 0);
             let left = pending(&store, &identity).unwrap();
             let left: std::collections::BTreeSet<_> = left.iter().map(|(hash, _)| *hash).collect();
@@ -6261,6 +6433,20 @@ mod tests {
         confirmed.origin_shown = Some(pubky_dispatch_client::testing::DISPATCH_ORIGIN.into());
         keep_confirmed(store, identity, &request.hash, confirmed)?;
         Ok(request)
+    }
+
+    /// [`resume_open`], with how many approvals it delivered, or the first thing that failed.
+    async fn resume_kept(
+        signer: &mut Signer,
+        keypair: &Keypair,
+        store: &Arc<SqliteStore>,
+        identity: &str,
+        pieces: &mut Abandoned,
+    ) -> Result<u32, PubkyCoreError> {
+        let mut tried = Vec::new();
+        resume_open(signer, keypair, store, identity, &mut tried, pieces).await?;
+        let delivered: Result<Vec<()>, _> = tried.into_iter().map(|(_, tried)| tried).collect();
+        Ok(u32::try_from(delivered?.len()).unwrap())
     }
 
     /// The user confirms the review of `link` and approves it at the scripted Dispatch.
@@ -6308,7 +6494,7 @@ mod tests {
                 save_pending(&store, &identity, &hash, &kept).unwrap();
             }
             let resumed =
-                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+                resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 0);
         }
         // Revoked, the same request brings nothing back.
@@ -6707,7 +6893,7 @@ mod tests {
         put_revoking(&store, &identity, "shop.example", true).unwrap();
         unreachable("/revoke");
         let pieces = &mut Vec::new();
-        let failed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+        let failed = resume_kept(&mut signer, &keypair, &store, &identity, pieces).await;
         let error = failed.unwrap_err().to_string();
         assert!(error.contains("dispatch-pending/retry: "), "{error}");
         let enrolled =
@@ -6721,7 +6907,7 @@ mod tests {
         assert!(signed(&signer, &free) && !signed(&signer, &waits));
         assert!(kept(&waiting).is_some());
         // The next resume finds the label free.
-        let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+        let resumed = resume_kept(&mut signer, &keypair, &store, &identity, pieces).await;
         assert_eq!(resumed.unwrap(), 1);
         assert!(signed(&signer, &waits));
         signer.close().await.unwrap();
@@ -6798,7 +6984,7 @@ mod tests {
             "{error}"
         );
         let after_refusal = revocable();
-        let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
         assert_eq!(resumed.unwrap(), 0);
         assert_eq!([after_refusal, revocable()], [[true, false], [false; 2]]);
         assert_eq!(enrolled(), ["other.example", "shop.example"]);
@@ -6866,7 +7052,7 @@ mod tests {
             let [(again, replaced), (_, expired)] = &failed;
             expire(expired);
             let pieces = &mut Vec::new();
-            let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+            let resumed = resume_kept(&mut signer, &keypair, &store, &identity, pieces).await;
             assert_eq!(resumed.unwrap(), 0);
             for hash in [replaced, expired] {
                 assert!(kept_approval(&store, &identity, hash).unwrap().is_none());
@@ -6946,7 +7132,7 @@ mod tests {
         async fn resume(&mut self) -> Result<u32, String> {
             let (store, identity) = (&self.store, &self.identity);
             let pieces = &mut Vec::new();
-            let resumed = resume_open(&mut self.signer, &self.keypair, store, identity, pieces);
+            let resumed = resume_kept(&mut self.signer, &self.keypair, store, identity, pieces);
             resumed.await.map_err(|error| error.to_string())
         }
 
@@ -7430,7 +7616,7 @@ mod tests {
 
         let (signer, store, identity) = (&mut shop.signer, &shop.store, &shop.identity);
         let pieces = &mut Vec::new();
-        let resumed = resume_open(signer, &shop.keypair, store, identity, pieces).await;
+        let resumed = resume_kept(signer, &shop.keypair, store, identity, pieces).await;
         let error = resumed.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
         assert!(kept_approval(store, identity, &hash).unwrap().is_none());
@@ -7447,7 +7633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_resume_says_first_why_an_approval_was_refused() {
+    async fn a_resume_tells_a_refused_approval_from_its_own_failure() {
         let mut shop = ConnectedShop::new().await;
         let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
         let taken = shop.link_of(&keys, "other.example");
@@ -7462,7 +7648,16 @@ mod tests {
         assert!(error.contains("dispatch-pending/retry: "), "{error}");
         // The signer's own work after that can't reach it.
         shop.scripted.dispatch.fail_next(unreachable(1));
-        let error = shop.resume().await.unwrap_err();
+        let (store, identity) = (&shop.store, &shop.identity);
+        let (mut tried, pieces) = (Vec::new(), &mut Vec::new());
+        let (signer, keypair) = (&mut shop.signer, &shop.keypair);
+        let due = resume_open(signer, keypair, store, identity, &mut tried, pieces).await;
+        let error = due.unwrap_err().to_string();
+        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        let [(_, Err(error))] = &tried[..] else {
+            panic!("{} approvals were tried", tried.len());
+        };
+        let error = error.to_string();
         assert!(
             error.contains("dispatch-refused/label-taken: shop.example"),
             "{error}"
@@ -7694,7 +7889,7 @@ mod tests {
                 kept.saved_at -= PENDING_TTL_SECS;
                 save_pending(&store, &identity, &hash, &kept).unwrap();
                 let pieces = &mut Vec::new();
-                let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+                let resumed = resume_kept(&mut signer, &keypair, &store, &identity, pieces).await;
                 assert_eq!(resumed.unwrap(), 0);
             }
             if resumes {
@@ -7704,7 +7899,7 @@ mod tests {
                     .await
                     .unwrap();
                 let resumed =
-                    resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+                    resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
                 assert_eq!(resumed.unwrap(), 1);
             } else {
                 confirm_and_approve(&mut signer, &keypair, &store, &link)
@@ -7898,7 +8093,7 @@ mod tests {
             }
 
             let pieces = &mut Vec::new();
-            let resumed = resume_open(&mut signer, &keypair, &here, &identity, pieces).await;
+            let resumed = resume_kept(&mut signer, &keypair, &here, &identity, pieces).await;
             let error = resumed.unwrap_err().to_string();
             assert!(
                 error.contains("dispatch-refused/other-signer: "),
@@ -8075,7 +8270,7 @@ mod tests {
             files.put(scripted.dispatch.identity(), path, b"damaged".to_vec());
             let stopped = if resumes {
                 let pieces = &mut Vec::new();
-                let resumed = resume_open(&mut signer, &keypair, &store, &identity, pieces).await;
+                let resumed = resume_kept(&mut signer, &keypair, &store, &identity, pieces).await;
                 resumed.map(|_| ())
             } else {
                 approve(&mut signer).await
@@ -8232,7 +8427,7 @@ mod tests {
             &mut Vec::new(),
         )
         .await;
-        let resumed = resume_open(&mut signer, &keypair, &here, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(&mut signer, &keypair, &here, &identity, &mut Vec::new()).await;
         for error in [revoked.unwrap_err(), resumed.unwrap_err()] {
             assert!(error.to_string().contains(OTHER), "{error}");
         }
@@ -8279,7 +8474,7 @@ mod tests {
             .unwrap_err();
         let other = scripted.take_over(&there, &keypair).await;
 
-        let error = resume_open(&mut signer, &keypair, &here, &identity, &mut Vec::new())
+        let error = resume_kept(&mut signer, &keypair, &here, &identity, &mut Vec::new())
             .await
             .unwrap_err()
             .to_string();
@@ -8396,7 +8591,7 @@ mod tests {
         for (hash, kept) in &before {
             save_pending(&store, &identity, hash, kept).unwrap();
         }
-        let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
         assert!(confirmed_again.lock().unwrap().is_none());
         assert_eq!(resumed.unwrap(), 2);
         assert_eq!(signer.certificates().unwrap().len(), 2);
@@ -8629,7 +8824,7 @@ mod tests {
             );
             // The newer one is signed and delivered as confirmed.
             let resumed =
-                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+                resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 1);
             signer.close().await.unwrap();
             drop(store);
@@ -8702,7 +8897,7 @@ mod tests {
             // Nor does a later launch enroll the identity for it, or for one that ended since.
             keep(PENDING_TTL_SECS);
             let resumed =
-                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+                resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 0);
             assert!(scripted.dispatch.identity_doc().is_none());
             assert!(pending(&store, &identity).unwrap().is_empty());
@@ -8713,7 +8908,7 @@ mod tests {
             keep(0);
             set_revoking(&store, &identity, &request.auth.client_id, false).unwrap();
             let resumed =
-                resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+                resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
             assert_eq!(resumed.unwrap(), 1);
             assert!(scripted.dispatch.identity_doc().is_some());
             assert!(has_signed(&signer).unwrap());
@@ -9086,8 +9281,8 @@ mod tests {
             save_pending(&store, &identity, &request.hash, &kept).unwrap();
             mark_revoked(&store, &identity, &[app_id]).unwrap();
         }
-        let resumed = dispatch_resume(hex::encode(keypair.secret_key()), path.clone(), key.clone());
-        assert_eq!(resumed.unwrap(), 0);
+        let resumed = resumed(hex::encode(keypair.secret_key()), &path, &key);
+        assert_eq!(resumed, nothing_kept());
         let store = open_store(&path, &key).unwrap();
         assert!(pending(&store, &identity).unwrap().is_empty());
         assert!(revoked(&store, &identity, &app_id).unwrap());
@@ -9113,8 +9308,8 @@ mod tests {
             &Pending::confirmed(&link),
         )
         .unwrap();
-        let resumed = dispatch_resume(hex::encode(keypair.secret_key()), path.clone(), key.clone());
-        assert_eq!(resumed.unwrap(), 0);
+        let resumed = resumed(hex::encode(keypair.secret_key()), &path, &key);
+        assert_eq!(resumed, only_dropped(&request));
         let store = open_store(&path, &key).unwrap();
         assert!(pending(&store, &identity).unwrap().is_empty());
         assert!(load_origin(&store, &identity).unwrap().is_none());

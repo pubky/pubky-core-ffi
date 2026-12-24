@@ -256,13 +256,26 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   for one hour after confirmation, measured on the device clock. Correcting
   the clock can cause the confirmation to expire. Once it expires, the user
   must approve again.
-- `dispatch_resume` can answer these codes also when no approval is kept, as when a server
+- `dispatch_resume` returns JSON. `approvals` names each approval it found unfinished, with
+  `appId`, `clientId`, `outcome` and `error`:
+  - `completed`: the app's grant went out.
+  - `pending`: a later call goes on with it.
+  - `unconfirmed`: the app may have its grant, as below. Every call within its hour says so.
+  - `dropped`: it ended, and only this call says so. The user signs in from the app again,
+    whatever the reason was. `error` says why. It is `null` when the hour was over, or when
+    the signer stopped for all of them, which `due` says.
+
+  `due` says why the other work isn't done: a revocation, a restore or the signer's own. It is
+  `null` once that is done. `error` and `due` start with the codes of this list, such as
+  `dispatch-refused/label-taken: `. The call itself fails only when the signer can't be opened,
+  and then nothing changed.
+- `due` can have the code `retry` or `clock` also when no approval is kept, as when a server
   can't be reached. Nothing is lost: call it again later.
 - If the signer stops while sending the grant or loses the relay's reply,
   repeating the approval returns `dispatch-pending/unconfirmed`. Check the
-  requesting app before starting a new sign-in. `dispatch_resume` skips this
-  approval without counting it as delivered, and keeps it past its hour: only
-  revoking the app removes it.
+  requesting app before starting a new sign-in. `dispatch_resume` sends this
+  approval no second time, and keeps it past its hour: only revoking the app
+  removes it.
 - A first enrollment that the Dispatch didn't take answers `dispatch-pending/retry`.
   `dispatch_resume` goes on with it while the approval holds, and after that the next
   approval does. After `first-enrollment-changed`, `first-account-present` and
@@ -329,7 +342,7 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   user asks for it: the other one stops, and learns it with `other-signer`. Two
   installs that take over by themselves would take the pubky from each other again and
   again.
-- When `dispatch_resume` succeeds for a pubky that has a `dispatch_install_id`, this
+- When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled
   the pubky, `dispatch_restore` and `dispatch_take_over_signing` answer `none` until then.
@@ -356,8 +369,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   and `dispatch_app_enrolled` answers `true` for every app: `dispatch_revoke_app` finds out.
 - `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
   user revokes it on the device or in the app that manages the pubky. The
-  revocation stays kept here, as after `restore`. `dispatch_resume` returns the same
-  refusal until this device signs for the pubky again, then finishes it.
+  revocation stays kept here, as after `restore`. `dispatch_resume` has the same
+  refusal in `due` until this device signs for the pubky again, then finishes it.
 
 ## Building the SDK
 
