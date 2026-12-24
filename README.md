@@ -268,8 +268,9 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   by a reinstall. Pass the ID `dispatch_install_id` gave before: it restores only when
   `identity.json` names that ID, and returns `other` for a pubky that another app or
   device signs for. The connected apps stay connected as long as the signer's backup
-  can be used. After an error or an interruption, call it again; it finishes what it
-  started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
+  can be used. Without it, those stay whose certificate the Dispatch or the app's record
+  on the Homeserver shows. After an error or an interruption, call it again; it finishes
+  what it started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
   names the apps to connect again.
 - Read `dispatch_install_id` after every approval, `dispatch_resume`, `dispatch_restore`,
   `dispatch_take_over_signing` and `dispatch_revoke_app`: a restore can give this install a

@@ -142,7 +142,8 @@ impl Enrolled {
         enrolled
     }
 
-    /// The app `client_id` connects at the install `first`, with a new App ID.
+    /// The app `client_id` connects at the install `first`, with a new App ID. Neither the
+    /// Homeserver nor the Dispatch shows its certificate, so a recovery with the key alone loses it.
     pub(super) async fn connect(&mut self, client_id: &str) -> [u8; 16] {
         let (relay, _) = loopback_relay().await;
         let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
@@ -154,6 +155,8 @@ impl Enrolled {
             .unwrap();
         join(&self.scripted.dispatch, &keys, &self.first);
         let app_id = keys.app_id_bytes();
+        let dispatch = &self.scripted.dispatch;
+        dispatch.show_listed_cert(app_id, serde_json::Value::Null);
         self.grants.push(grant_of(client_id, &app_id));
         app_id
     }
@@ -705,6 +708,22 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
         assert!(enrolled.restored(&store, "connected").await.is_empty());
         enrolled.end().await;
     }
+}
+
+#[tokio::test]
+async fn the_key_alone_restores_at_once_when_the_dispatch_shows_every_certificate() {
+    let enrolled = Enrolled::new(false).await;
+    let cert = enrolled.first.certificates().unwrap().remove(0);
+    let shown = serde_json::to_value(cert.signed()).unwrap();
+    let dispatch = &enrolled.scripted.dispatch;
+    dispatch.show_listed_cert(enrolled.app_id, shown);
+    let store = enrolled.store("after");
+    let (signer, signs) = enrolled.key_alone(&store, None).await;
+    assert_eq!(signs.unwrap(), Signs::This);
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "key alone").await;
+    assert!(reconnect.is_empty());
+    enrolled.assert_connected(&store, "key alone");
+    enrolled.end().await;
 }
 
 #[tokio::test]
