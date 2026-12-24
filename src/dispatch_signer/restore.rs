@@ -707,8 +707,9 @@ pub(super) fn note_restored(
 }
 
 /// Name the apps that the recovery revoked also after its own note is gone, and note which others
-/// stayed: they say nothing about whether the client was connected again.
-fn keep_lost(
+/// stayed: they say nothing about whether the client was connected again. Every approval does this
+/// before it signs, or its own app would count as one that stayed.
+pub(super) fn keep_lost(
     store: &Arc<SqliteStore>,
     identity: &str,
     signer: &Signer,

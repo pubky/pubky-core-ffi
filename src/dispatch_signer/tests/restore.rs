@@ -721,16 +721,23 @@ async fn a_lost_app_is_named_although_another_one_of_its_client_stays_connected(
     .await;
 }
 
-async fn lost_beside_another(take_over: bool) {
+/// The user has the app on two devices, and the Dispatch shows the certificate of the second one
+/// only. Returns the survey that a restore on the store "after" with the key alone shows.
+async fn on_two_devices(take_over: bool) -> (Enrolled, String) {
     let mut enrolled = Enrolled::new(take_over).await;
-    // The user has the app on two devices. The Dispatch shows the certificate of the second one.
     let second = enrolled.connect("to.bitkit").await;
     let certs = enrolled.first.certificates().unwrap();
     let cert = certs.iter().find(|cert| cert.app_id() == second).unwrap();
     let cert = serde_json::to_value(cert.signed()).unwrap();
     enrolled.scripted.dispatch.show_listed_cert(second, cert);
+    let (_, signs) = enrolled.key_alone(&enrolled.store("after"), None).await;
+    let survey = shown(signs, enrolled.app_id);
+    (enrolled, survey)
+}
+
+async fn lost_beside_another(take_over: bool) {
+    let (enrolled, survey) = on_two_devices(take_over).await;
     let store = enrolled.store("after");
-    let survey = shown(enrolled.key_alone(&store, None).await.1, enrolled.app_id);
     let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
     assert_eq!(signs.unwrap(), Signs::This);
     let reconnect = enrolled.signs(&store, signer.unwrap(), "lost").await;
@@ -741,6 +748,55 @@ async fn lost_beside_another(take_over: bool) {
     assert_eq!(enrolled.restored(&store, "again").await, ["to.bitkit"]);
     enrolled.approves(&store, "to.bitkit").await.1.unwrap();
     assert!(enrolled.restored(&store, "connected").await.is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_lost_app_connected_again_before_its_restore_was_finished_is_named_no_more() {
+    on_runtime(async {
+        for resumes in [false, true] {
+            connected_before_the_restore_finished(resumes).await;
+        }
+    })
+    .await;
+}
+
+/// The user approves the app again, or a resume goes on with that.
+async fn connected_before_the_restore_finished(resumes: bool) {
+    let (enrolled, survey) = on_two_devices(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    // The Dispatch can't be reached for the restore, nor when the app starts again.
+    let unreachable = || {
+        enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+            path: "/v1/enroll".into(),
+            after: 0,
+        });
+    };
+    unreachable();
+    let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+    signs.unwrap_err();
+    close_any(signer).await;
+    unreachable();
+    let mut signer = enrolled.open_key_alone(&store).await.unwrap();
+    assert!(signer.pending_key_recovery().is_some());
+    let (keys, (relay, _)) = (AppKeys::generate().unwrap(), loopback_relay().await);
+    let (link, _) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+    let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+    if resumes {
+        confirm(&signer, &store, &identity, &link).unwrap();
+        enrolled.resumed(&store, &mut signer).await.unwrap_err();
+    } else {
+        let grants = async || Ok(enrolled.grants.clone());
+        let finished = finish_restored(&store, &identity, &mut signer, grants).await;
+        finished.unwrap_err();
+        let approved = confirm_and_approve(&mut signer, &enrolled.keypair, &store, &link).await;
+        approved.unwrap();
+    }
+    signer.close().await.unwrap();
+    let doc = enrolled.scripted.dispatch.identity_doc().unwrap();
+    assert!(doc.listed_cert(&keys.app_id_bytes()).is_some());
+    let reconnect = enrolled.restored(&store, "connected").await;
+    assert!(reconnect.is_empty(), "resumes: {resumes}, {reconnect:?}");
     enrolled.end().await;
 }
 

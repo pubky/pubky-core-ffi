@@ -80,7 +80,8 @@ use crate::{
 
 mod restore;
 use restore::{
-    active_grants, apps_of, finish_restored, restore_signer, restoring, unfinished, Replaces,
+    active_grants, apps_of, finish_restored, keep_lost, restore_signer, restoring, unfinished,
+    Replaces,
 };
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
@@ -1121,6 +1122,7 @@ async fn approve_open(
     mark_enrolled(store, identity).map_err(pending_error)?;
     save_origin(store, identity, signer, None).map_err(pending_error)?;
     note_signed(signer, store, identity)?;
+    keep_lost(store, identity, signer)?;
     // An app the user disconnected keeps its label until the Dispatch took the revocation: try
     // that again first, before the review, which it changes.
     while let Some(client_id) = leaving_holder(signer, store, identity, request)? {
@@ -1260,6 +1262,7 @@ async fn resume_open(
         }
     }
     note_signed(signer, store, identity)?;
+    keep_lost(store, identity, signer)?;
     // A revocation that failed holds back only a request for its app's label, as [`approve`] says.
     for (hash, _) in pending(store, identity)? {
         // The rows before may have taken a while: the user can have confirmed this one again.
