@@ -23,10 +23,10 @@ pub(super) enum Failed {
 }
 
 /// The Homeserver, with some of its answers replaced.
-struct Faulty<R, W> {
-    real: Arc<dyn Homeserver>,
-    read: R,
-    write: W,
+pub(super) struct Faulty<R, W> {
+    pub(super) real: Arc<dyn Homeserver>,
+    pub(super) read: R,
+    pub(super) write: W,
 }
 
 impl<R, W> Homeserver for Faulty<R, W>

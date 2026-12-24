@@ -3419,8 +3419,8 @@ fn forget_dropped(
 
 /// After an approval of `request` was dropped unsigned: forget the App ID recorded for its client
 /// ID, so neither a review nor a revocation reads it as enrolled. It stays once an approval of
-/// that client ID was signed, and as the only record of an app the signer lists: that one was. A
-/// revocation of the client ID finds its app by it, and forgets it then.
+/// that client ID was signed, and as the only record of an app the signer lists or holds the claim
+/// of: that one was. A revocation of the client ID finds its app by it, and forgets it then.
 fn forget_unsigned(
     signer: &Signer,
     store: &Arc<SqliteStore>,
@@ -3429,17 +3429,18 @@ fn forget_unsigned(
 ) -> Result<(), PubkyCoreError> {
     let client_id = &request.auth.client_id;
     let app_id = request.app_request.body().app_id;
-    let listed = signer
-        .apps()
-        .map_err(signer_error)?
-        .iter()
-        .any(|app| app.app_id == app_id && app.listed_cert.is_some());
+    let signed = signer.holds_claim(&request.hash).map_err(signer_error)?
+        || signer
+            .apps()
+            .map_err(signer_error)?
+            .iter()
+            .any(|app| app.app_id == app_id && app.listed_cert.is_some());
     // From the reads to the write, so that no revocation is saved in between.
     let _kept = kept_lock();
     if revoking(store, identity, client_id)? {
         return Ok(());
     }
-    if listed {
+    if signed {
         if was_signed(store, identity, client_id, &app_id)? {
             return Ok(());
         }
@@ -7037,6 +7038,49 @@ mod tests {
         let link = link.replace("https://httprelay.pubky.app/inbox/", &shop.relay);
         shop.approve(&link).await.unwrap();
         assert_eq!(shop.signer.apps().unwrap().len(), 2);
+        shop.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_app_signed_before_an_update_was_needed_is_known_after_it() {
+        use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let mut shop = ConnectedShop::new().await;
+        let identity = shop.scripted.dispatch.identity();
+        let files = shop.scripted.files.clone();
+        let backup = files.file(identity, SIGNER_BACKUP_PATH).unwrap();
+        shop.backed_up_by_a_newer_version();
+        let newer = files.file(identity, SIGNER_BACKUP_PATH).unwrap();
+        files.put(identity, SIGNER_BACKUP_PATH, backup);
+        // The signer reads the backup before it signs, and again before it writes its own.
+        let (mut env, reads) = (shop.scripted.env(&shop.store), AtomicUsize::new(0));
+        env.homeserver = Arc::new(restore::Faulty {
+            real: env.homeserver.clone(),
+            read: move |path: &str| {
+                let again = path == SIGNER_BACKUP_PATH && reads.fetch_add(1, SeqCst) == 1;
+                again.then(|| Ok(Some(newer.clone())))
+            },
+            write: |_: &str| None,
+        });
+        shop.signer.close().await.unwrap();
+        let opened = Signer::open(env, keyring(&shop.keypair).unwrap()).await;
+        shop.signer = opened.unwrap();
+        let other = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let (link, hash) = app_link(&other, "other.example", &["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &shop.relay);
+        let error = shop.approve(&link).await.unwrap_err();
+        assert!(
+            error.contains("dispatch-refused/update-required: "),
+            "{error}"
+        );
+        assert!(shop.signer.holds_claim(&hash).unwrap());
+
+        // After the update the signer finishes what it signed.
+        assert_eq!(shop.resume().await, Ok(0));
+        let doc = shop.scripted.dispatch.identity_doc().unwrap();
+        assert!(doc.listed_cert(&other.app_id_bytes()).is_some());
+        assert_eq!(shop.enrolled(), ["other.example", "shop.example"]);
         shop.close().await;
     }
 
