@@ -634,20 +634,7 @@ pub(super) fn note_restored(
         }
     }
     let listed: Vec<[u8; 16]> = listed.iter().map(|app| app.app_id).collect();
-    // Another install may have revoked an app, and later dropped what named it as removed.
-    let left = apps
-        .iter()
-        .filter(|app| app.standing != AppStanding::Removed);
-    let left: Vec<[u8; 16]> = left.map(|app| app.app_id).collect();
-    for (client_id, app_ids) in scan_all(store, &apps_ns(identity))? {
-        let client_id = String::from_utf8_lossy(&client_id);
-        for app_id in app_ids.as_chunks::<16>().0 {
-            // An approval notes its app before it is signed.
-            if !left.contains(app_id) && was_signed(store, identity, &client_id, app_id)? {
-                forget_app(store, identity, &client_id, *app_id)?;
-            }
-        }
-    }
+    forget_gone(signer, store, identity)?;
     let mut unconnected = Vec::new();
     for app_id in lost_apps(store, identity)? {
         // Without a grant the user removed the app since.

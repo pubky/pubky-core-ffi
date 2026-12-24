@@ -610,7 +610,8 @@ pub fn dispatch_app_enrolled(
 /// `public_key` (z-base-32), or that a restore or take-over brought. They include an app that
 /// never used its approval, which the Homeserver doesn't list: [`dispatch_revoke_app`] disconnects
 /// it too. One whose revocation is under way isn't listed, nor is one whose approval isn't signed
-/// yet. Needs no secret key. An empty `store_key` means no store yet.
+/// yet. One that left by itself, as when the user unlinked the pubky in it, is listed until the next
+/// [`dispatch_resume`]. Needs no secret key. An empty `store_key` means no store yet.
 ///
 /// A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
 /// as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
@@ -1308,10 +1309,11 @@ async fn resume_open(
             }
         }
     }
-    // This also finds out when another install took over earlier.
+    // This also finds out when another install took over earlier, and removes the apps that left.
     if let Err(error) = signer.run_due().await {
         return end_resume(signer, store, identity, error, failure, pieces);
     }
+    forget_gone(signer, store, identity)?;
     match failure {
         Some(error) => Err(error),
         None => Ok(delivered),
@@ -3389,6 +3391,35 @@ fn forget_unsigned(
     drop_app(store, identity, client_id, app_id)
 }
 
+/// Forget the apps that the signer's newest version lists no more, once it is published: they left by
+/// themselves, or another install revoked them.
+fn forget_gone(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+) -> Result<(), PubkyCoreError> {
+    let apps = signer.apps().map_err(signer_error)?;
+    let _kept = kept_lock();
+    let revoking = revoking_apps(store, identity)?;
+    for (client_id, app_ids) in scan_all(store, &apps_ns(identity))? {
+        let client_id = String::from_utf8_lossy(&client_id);
+        // A revocation that waits needs its App IDs, and forgets them itself.
+        if revoking.iter().any(|revoked| *revoked == client_id) {
+            continue;
+        }
+        for app_id in app_ids.as_chunks::<16>().0 {
+            let mut listed = apps.iter().filter(|app| app.listed_cert.is_some());
+            // An approval notes its app before it is signed.
+            if !listed.any(|app| app.app_id == *app_id)
+                && was_signed(store, identity, &client_id, app_id)?
+            {
+                drop_app(store, identity, &client_id, *app_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Forget the app `client_id`, and the App IDs revoked with it under every other client of the
 /// identity, in one write.
 fn forget_revoked_apps(
@@ -3428,17 +3459,7 @@ fn forget_revoked_apps(
     store.commit(batch).map_err(store_error)
 }
 
-/// Forget one App ID of `client_id`.
-fn forget_app(
-    store: &Arc<SqliteStore>,
-    identity: &str,
-    client_id: &str,
-    app_id: [u8; 16],
-) -> Result<(), PubkyCoreError> {
-    let _kept = kept_lock();
-    drop_app(store, identity, client_id, app_id)
-}
-
+/// Forget one App ID of `client_id`. The caller holds [`kept_lock`].
 fn drop_app(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -3636,6 +3657,7 @@ mod tests {
 
     use super::*;
 
+    mod leave;
     mod relay;
     mod restore;
     mod take_over;
@@ -4217,12 +4239,12 @@ mod tests {
         let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
         remember_app(&store, "me", "to.bitkit", [1u8; 16]).unwrap();
         remember_app(&store, "me", "to.bitkit", [2u8; 16]).unwrap();
-        forget_app(&store, "me", "to.bitkit", [1u8; 16]).unwrap();
+        drop_app(&store, "me", "to.bitkit", [1u8; 16]).unwrap();
         assert_eq!(
             enrolled_apps(&store, "me", "to.bitkit").unwrap(),
             vec![[2u8; 16]]
         );
-        forget_app(&store, "me", "to.bitkit", [2u8; 16]).unwrap();
+        drop_app(&store, "me", "to.bitkit", [2u8; 16]).unwrap();
         assert!(enrolled_apps(&store, "me", "to.bitkit").unwrap().is_empty());
         // An App ID revoked under one client goes from every client that recorded it.
         remember_app(&store, "me", "to.bitkit", [3u8; 16]).unwrap();
@@ -7006,7 +7028,8 @@ mod tests {
         std::thread::scope(|scope| {
             let forgets = scope.spawn(|| {
                 for (client, app_id) in (0..NOTED).map(note) {
-                    forget_app(&store, &identity, &client, app_id).unwrap();
+                    let _kept = kept_lock();
+                    drop_app(&store, &identity, &client, app_id).unwrap();
                 }
             });
             while !forgets.is_finished() {

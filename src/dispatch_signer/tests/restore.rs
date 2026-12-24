@@ -213,7 +213,7 @@ impl Enrolled {
     }
 
     /// What [`dispatch_enrolled_apps`] answers for it.
-    fn lists(&self, name: &str) -> Vec<String> {
+    pub(super) fn lists(&self, name: &str) -> Vec<String> {
         let path = self.dir.join(name).to_str().unwrap().to_owned();
         dispatch_enrolled_apps(self.identity(), path, "ab".repeat(32)).unwrap()
     }
@@ -231,7 +231,7 @@ impl Enrolled {
     }
 
     /// The user revokes the app `client_id` with the signer that `store` holds.
-    async fn revokes(
+    pub(super) async fn revokes(
         &self,
         store: &Arc<SqliteStore>,
         client_id: &str,
