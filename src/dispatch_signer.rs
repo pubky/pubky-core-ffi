@@ -7628,6 +7628,13 @@ mod tests {
             path: "/v1/enroll".into(),
             code: ErrorCode::TooLarge,
         };
+        // Of a later Dispatch: it says nothing for good, whatever its status.
+        let unknown = |status| Fault::UnknownCode {
+            path: "/v1/enroll".into(),
+            status,
+            code: "later_rule".into(),
+            retry_after: None,
+        };
         let binding = |binding: &str| {
             let current = serde_json::json!({ "binding": binding });
             refused(ErrorCode::Conflict, current)
@@ -7637,6 +7644,8 @@ mod tests {
         for (faults, outcomes, passing, enrolls) in [
             (vec![too_large()], [LATER, None], None, 2),
             (vec![unsigned()], [LATER, None], None, 2),
+            (vec![unknown(422)], [LATER, None], None, 2),
+            (vec![unknown(503)], [LATER, None], None, 2),
             // Once per approval, not until it works.
             (vec![too_large(), unsigned()], [LATER, LATER], None, 2),
             // The Dispatch says that it can't take it any more: a new one is sent at once.
