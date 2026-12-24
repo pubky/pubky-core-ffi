@@ -4,18 +4,13 @@
 //! through [`ClientSettings::build`], so a setting applied on one path is kept
 //! when another path replaces the client. Certificate trust and TLS setup are
 //! the Pubky SDK's defaults on every path, except that on Android pkarr relay
-//! requests use the client from [`relay_tls`].
+//! requests use the client from [`crate::relay_tls`].
 
 use crate::{PubkyClientConfig, PubkyCoreError};
 use once_cell::sync::Lazy;
 use pubky::{Pubky, PubkyHttpClient, PubkyHttpClientBuilder};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-// Only this module builds clients, so the relay TLS policy lives beside it.
-#[cfg(any(target_os = "android", test))]
-#[path = "relay_tls.rs"]
-mod relay_tls;
 
 /// The network the client resolves keys and records on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -126,7 +121,7 @@ impl ClientSettings {
         #[cfg(target_os = "android")]
         {
             let relay_http =
-                relay_tls::relay_http_client().map_err(|error| PubkyCoreError::Build {
+                crate::relay_tls::relay_http_client().map_err(|error| PubkyCoreError::Build {
                     details: format!("pkarr relay HTTP client: {error}"),
                 })?;
             builder.pkarr(|pkarr| pkarr.reqwest_client(relay_http));

@@ -88,6 +88,18 @@ async fn restore_listing(
     restored.map(|(signs, _)| signs)
 }
 
+fn grant_of(client_id: &str, app_id: &[u8; 16]) -> GrantInfo {
+    GrantInfo {
+        grant_id: pubky::GrantId::generate(),
+        client_id: client_id.into(),
+        capabilities: format!("/pub/x/:r,{}:rw", app_record_path(app_id)),
+        issued_at: 10,
+        expires_at: 0,
+        kind: Default::default(),
+        parent_id: None,
+    }
+}
+
 /// An identity that the install `first` enrolled at its Dispatch, with one app connected. Another
 /// install becomes its signer, because it remembers the ID of `first` or because the user has it
 /// take over.
@@ -142,15 +154,7 @@ impl Enrolled {
             .unwrap();
         join(&self.scripted.dispatch, &keys, &self.first);
         let app_id = keys.app_id_bytes();
-        self.grants.push(GrantInfo {
-            grant_id: pubky::GrantId::generate(),
-            client_id: client_id.into(),
-            capabilities: format!("/pub/x/:r,{}:rw", app_record_path(&app_id)),
-            issued_at: 10,
-            expires_at: 0,
-            kind: Default::default(),
-            parent_id: None,
-        });
+        self.grants.push(grant_of(client_id, &app_id));
         app_id
     }
 
@@ -633,16 +637,23 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
 
 #[tokio::test]
 async fn records_that_cannot_be_read_are_left_as_they_are() {
-    for take_over in [false, true] {
+    for (take_over, later) in [(false, false), (false, true), (true, false), (true, true)] {
         let enrolled = Enrolled::new(take_over).await;
         let store = enrolled.store("after");
         enrolled.restored(&store, "before").await;
-        // As records of an earlier layout, which lack what a later one added.
+        // As records of an earlier layout, which lack what a later one added, or of a later version,
+        // which may have anything else in another form.
         let (records, key) = (format!("signer/{}", enrolled.identity()), b"state".to_vec());
         let state = store.get(&records, &key).unwrap().unwrap();
         let mut state: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&state).unwrap();
-        state.remove("backed_up").unwrap();
+        if later {
+            let version = state["v"].as_u64().unwrap();
+            state.insert("v".into(), (version + 1).into());
+            state.insert("identity".into(), "another form".into());
+        } else {
+            state.remove("backed_up").unwrap();
+        }
         let mut batch = WriteBatch::new();
         batch
             .put(&records, key, serde_json::to_vec(&state).unwrap())
@@ -653,14 +664,18 @@ async fn records_that_cannot_be_read_are_left_as_they_are() {
             [&records, &apps].map(|ns| scan_all(&store, ns).unwrap())
         };
         let (before, sent) = (saved(), enrolled.scripted.transport.requests().len());
+        let refusal = match later {
+            true => "dispatch-refused/update-required: ",
+            false => "dispatch-refused/restore: ",
+        };
 
         let env = enrolled.scripted.env(&store);
         let opened = open_signer(env, &enrolled.keypair).await;
         let error = opened.err().unwrap().to_string();
-        assert!(error.contains("dispatch-refused/restore: "), "{error}");
+        assert!(error.contains(refusal), "{error}");
         let (signer, signs) = enrolled.restore(&store, |_| None, |_| None).await;
         let error = signs.unwrap_err().to_string();
-        assert!(error.contains("dispatch-refused/restore: "), "{error}");
+        assert!(error.contains(refusal), "{error}");
         assert!(signer.is_none());
 
         assert_eq!(saved(), before);
@@ -784,6 +799,47 @@ pub(super) async fn accepted_loss_interrupted(take_over: bool, signed_before: bo
             "{name}: no try failed before the recovery signed"
         );
     }
+}
+
+#[tokio::test]
+async fn a_restore_that_fails_leaves_what_another_one_noted() {
+    let enrolled = Enrolled::new(true).await;
+    let (store, keypair) = (enrolled.store("after"), &enrolled.keypair);
+    let (signer, signs) = enrolled.key_alone(&store, None).await;
+    close_any(signer).await;
+    let survey = shown(signs, enrolled.app_id);
+
+    // While the first one waits for the grants, the other one is cut off with an app to lose.
+    let env = enrolled.scripted.env(&store);
+    let (lists, cut_off) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let grants = async || {
+        lists.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(1), cut_off.notified()).await;
+        Err(validation("offline"))
+    };
+    let (mut here, any) = (None, Replaces::Any);
+    let first = restore_listing(&mut here, &env, &store, keypair, &any, grants, None);
+    let other = async {
+        lists.notified().await;
+        enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+            path: "/v1/enroll".into(),
+            after: 0,
+        });
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        cut_off.notify_one();
+        close_any(signer).await;
+        signs
+    };
+    let (first, other) = tokio::join!(first, other);
+    first.unwrap_err();
+    other.unwrap_err();
+
+    let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+    assert_eq!(signs.unwrap(), Signs::This);
+    enrolled.assert_removed(&enrolled.app_id, "finished");
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "finished").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
+    enrolled.end().await;
 }
 
 #[tokio::test]
@@ -1094,6 +1150,38 @@ async fn a_revocation_while_a_restore_reads_the_grants_waits_for_it() {
 }
 
 #[tokio::test]
+async fn a_revocation_during_a_restore_that_finds_no_account_is_done_with_it() {
+    let dir = std::env::temp_dir().join(format!("dispatch-restore-{}", unix_now_nanos()));
+    let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let keypair = Keypair::random();
+    let identity = keypair.public_key().z32();
+    let env = Scripted::new(&keypair).env(&store);
+    // The grant of an app is left of a former account.
+    let listed = vec![grant_of("to.bitkit", &[7; 16])];
+    let mut revoked = None;
+    let grants = async || {
+        let grants = || std::future::ready(Ok(listed.clone()));
+        let pieces = &mut Vec::new();
+        let revokes = revoke_app(env.clone(), &store, &keypair, "to.bitkit", grants, pieces);
+        revoked = Some(revokes.await);
+        Ok(listed.clone())
+    };
+    let (mut here, any) = (None, Replaces::Any);
+    let signs = restore_listing(&mut here, &env, &store, &keypair, &any, grants, None).await;
+    assert_eq!(signs.unwrap(), Signs::None);
+    let error = revoked.unwrap().unwrap_err().to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+
+    // The app can ask again.
+    let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+    let request = EnrollmentRequest::parse(&link).unwrap();
+    assert_eq!(request.auth.client_id.to_string(), "to.bitkit");
+    stop_revoked(&store, &identity, &request).unwrap();
+    assert!(scan_all(&store, &apps_ns(&identity)).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_restore_that_could_not_list_the_grants_leaves_nothing_to_finish() {
     let enrolled = Enrolled::new(true).await;
     let (store, identity) = (enrolled.store("after"), enrolled.identity());
@@ -1273,7 +1361,6 @@ fn only_a_failure_that_may_clear_up_is_worth_another_try() {
         seen_version: 2,
     };
     let stops = [
-        KeyRecoveryStop::UnknownMembers,
         KeyRecoveryStop::NotServing,
         KeyRecoveryStop::DispatchCopy,
         behind,
@@ -1291,6 +1378,11 @@ fn only_a_failure_that_may_clear_up_is_worth_another_try() {
     }
     let error = restore_error(SignerError::Homeserver(offline())).to_string();
     assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    let error = restore_error(Refusal::WrittenByLaterVersion.into()).to_string();
+    assert!(
+        error.contains("dispatch-refused/update-required: "),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -1614,6 +1706,30 @@ async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_rest
     assert!(enrolled.revokes(&store, "later.example").await.unwrap());
     enrolled.assert_removed(&later, "by its client ID");
     assert!(enrolled.lists("after").is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn an_app_is_revoked_although_nobody_can_say_whose_another_one_is() {
+    let mut enrolled = Enrolled::new(false).await;
+    let store = enrolled.store("after");
+    let later = enrolled.connect("later.example").await;
+    let known = |grant: &GrantInfo| grant.client_id == "later.example";
+    enrolled.grants.retain(known);
+    assert!(enrolled.restored(&store, "one unnamed").await.is_empty());
+    let by_id = format!("dispatch-app:{}", zbase32_encode(&enrolled.app_id));
+
+    let env = enrolled.scripted.env(&store);
+    let failing = || std::future::ready(Err(validation("offline")));
+    let (keypair, pieces) = (&enrolled.keypair, &mut Vec::new());
+    let revoked = revoke_app(env, &store, keypair, "later.example", failing, pieces).await;
+    enrolled.assert_removed(&later, "without the grants");
+    assert_eq!(enrolled.lists("after"), [by_id.as_str()]);
+    // The other one may be the client's too, so the host keeps the grants and the user tries again.
+    let error = revoked.unwrap_err().to_string();
+    assert!(!error.contains("dispatch-"), "{error}");
+    assert!(!enrolled.revokes(&store, "later.example").await.unwrap());
+    assert_eq!(enrolled.lists("after"), [by_id.as_str()]);
     enrolled.end().await;
 }
 

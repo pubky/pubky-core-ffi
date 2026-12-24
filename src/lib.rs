@@ -5,11 +5,13 @@ mod auth_flow;
 mod binding_error;
 mod client;
 mod dispatch_companion;
+mod dispatch_relay;
 mod dispatch_signer;
 mod events;
 mod grant_features;
 mod keypair;
 mod locks;
+mod relay_tls;
 #[cfg(target_os = "android")]
 mod rustls_init;
 mod storage;
@@ -83,8 +85,8 @@ pub fn switch_network(use_testnet: bool) -> Vec<String> {
     }
 }
 
-/// The stack of every runtime thread. The deepest signer call needs about 0.3 MiB in a release
-/// build and 1.9 MiB in a debug one, where Tokio's default of 2 MiB leaves no room.
+/// The stack of every runtime thread. The deepest signer call needs far less in a release build,
+/// but more than 2 MiB, Tokio's default, in a debug one.
 const THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 
 static TOKIO_RUNTIME: Lazy<Arc<Runtime>> = Lazy::new(|| {

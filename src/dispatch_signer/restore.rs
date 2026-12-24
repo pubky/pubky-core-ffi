@@ -307,6 +307,9 @@ pub(super) async fn restore(
     confirmed: Option<&str>,
 ) -> Result<(Signs, Vec<GrantInfo>), PubkyCoreError> {
     let identity = &keypair.public_key().z32();
+    // Two calls at once would share one note, and the first to fail would take it from the other.
+    let turn = turn(identity.clone(), RESTORING_NS.into());
+    let _turn = turn.lock().await;
     let mut begun = begin(store, identity)?;
     let made = async {
         let grants = grants().await?;
@@ -320,8 +323,16 @@ pub(super) async fn restore(
     .await;
     match &made {
         Ok((Signs::This, _)) => {}
-        // Without an account there is no app of one.
-        Ok((Signs::None, _)) => put_apps(RESTORING_NS, store, identity, None)?,
+        // Without an account there is no app of one, nor anything left to revoke.
+        Ok((Signs::None, _)) => {
+            put_apps(RESTORING_NS, store, identity, None)?;
+            if here.is_none() {
+                for client_id in revoking_apps(store, identity)? {
+                    let apps = enrolled_apps(store, identity, &client_id)?;
+                    finish_unsigned_revocation(store, identity, &client_id, Some(&apps))?;
+                }
+            }
+        }
         Err(_) if begun.goes_on => {}
         _ => end_unfinished(store, identity, &begun.known)?,
     }
@@ -556,11 +567,11 @@ fn outdated(error: &SignerError) -> bool {
 /// Here some more things don't pass by waiting: an account that its Dispatch doesn't serve as the
 /// signed copies say, and one that needs a newer signer.
 pub(super) fn restore_error(error: SignerError) -> PubkyCoreError {
-    use KeyRecoveryStop::{DispatchCopy, NotServing, ServiceBehind, UnknownMembers};
+    use KeyRecoveryStop::{DispatchCopy, NotServing, ServiceBehind};
     match &error {
         SignerError::Refused(
             Refusal::FirstEnrollmentUnavailable
-            | Refusal::KeyRecovery(DispatchCopy | NotServing | ServiceBehind { .. } | UnknownMembers),
+            | Refusal::KeyRecovery(DispatchCopy | NotServing | ServiceBehind { .. }),
         ) => refused(REFUSED_RESTORE, &format!("signer: {error}")),
         _ => signer_error(error),
     }
