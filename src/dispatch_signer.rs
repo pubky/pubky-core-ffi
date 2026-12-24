@@ -1124,8 +1124,8 @@ async fn approve_open(
     save_origin(store, identity, signer, None).map_err(pending_error)?;
     note_signed(signer, store, identity)?;
     keep_lost(store, identity, signer)?;
-    // An app the user disconnected keeps its label until the Dispatch took the revocation: try
-    // that again first, before the review, which it changes.
+    // An app the user disconnected keeps its label and its place at the app limit until the
+    // Dispatch took the revocation: try that again first, before the review, which it changes.
     while let Some(client_id) = leaving_holder(signer, store, identity, request)? {
         let freed = async {
             revoke_kept(signer, store, identity, &client_id, true, pieces).await?;
@@ -1264,7 +1264,8 @@ async fn resume_open(
     }
     note_signed(signer, store, identity)?;
     keep_lost(store, identity, signer)?;
-    // A revocation that failed holds back only a request for its app's label, as [`approve`] says.
+    // A revocation that failed holds back only a request for what its app holds, as
+    // [`drop_refused`] says.
     for (hash, _) in pending(store, identity)? {
         // The rows before may have taken a while: the user can have confirmed this one again.
         let kept = kept_approval(store, identity, &hash)?;
@@ -1423,8 +1424,8 @@ async fn review(
     let review = signer.review(&request.signed, &request.auth);
     let may_have_left = match &review {
         Err(SignerError::Refused(Refusal::ScopeTaken { app_id, .. })) => !matches!(
-            label_holder(signer, store, identity, app_id)?,
-            LabelHolder::Leaving(_)
+            known_as(signer, store, identity, app_id)?,
+            Holder::Leaving(_)
         ),
         Err(SignerError::Refused(Refusal::AppRequest {
             step: AppRequestStep::AppLimit,
@@ -1584,9 +1585,9 @@ async fn approve(
     }
 }
 
-/// Another app that holds a label an app asks for. Payers tell shops apart by the label, so the
-/// signer gives it to one app only.
-enum LabelHolder {
+/// Another app that holds what an app asks for: its label, by which payers tell shops apart, so the
+/// signer gives it to one app only, or a place at the app limit.
+enum Holder {
     /// The client ID it is connected with.
     Connected(String),
     /// The client ID the user disconnected it by, though the Dispatch hasn't taken that yet.
@@ -1596,55 +1597,83 @@ enum LabelHolder {
     Revoked,
 }
 
-/// Who `app_id` is, which the signer named in [`Refusal::ScopeTaken`].
-fn label_holder(
+/// Who `app_id` is, an app that the signer lists.
+fn known_as(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     app_id: &[u8; 16],
-) -> Result<LabelHolder, PubkyCoreError> {
+) -> Result<Holder, PubkyCoreError> {
     let revoking = revoking_apps(store, identity)?;
     let mut clients = clients_of(store, identity, app_id)?;
     if let Some(at) = clients.iter().position(|id| revoking.contains(id)) {
-        return Ok(LabelHolder::Leaving(clients.swap_remove(at)));
+        return Ok(Holder::Leaving(clients.swap_remove(at)));
     }
     let apps = signer.apps().map_err(signer_error)?;
     let holder = apps.iter().find(|app| app.app_id == *app_id);
     if holder.is_some_and(|app| matches!(app.standing, AppStanding::Revoking { .. })) {
-        return Ok(LabelHolder::Revoked);
+        return Ok(Holder::Revoked);
     }
     // The one the user knows it by, not one of a renewal that isn't signed.
     for client_id in &clients {
         if was_signed(store, identity, client_id, app_id)? {
-            return Ok(LabelHolder::Connected(client_id.clone()));
+            return Ok(Holder::Connected(client_id.clone()));
         }
     }
     let known = clients.into_iter().next().unwrap_or_default();
-    Ok(LabelHolder::Connected(known))
+    Ok(Holder::Connected(known))
 }
 
-/// The client ID of an app that the user disconnected and that still holds a label `request` asks
-/// for.
+/// The app that holds what another one asks for, which the signer refused with `error`. At the app
+/// limit it is one the user disconnected already: the connected ones keep their places.
+fn holder(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    error: &SignerError,
+) -> Result<Option<Holder>, PubkyCoreError> {
+    match error {
+        SignerError::Refused(Refusal::ScopeTaken { app_id, .. }) => {
+            known_as(signer, store, identity, app_id).map(Some)
+        }
+        SignerError::Refused(Refusal::AppRequest {
+            step: AppRequestStep::AppLimit,
+            ..
+        }) => {
+            let mut revoked = None;
+            let apps = signer.apps().map_err(signer_error)?;
+            for app in apps.iter().filter(|app| app.listed_cert.is_some()) {
+                match known_as(signer, store, identity, &app.app_id)? {
+                    Holder::Connected(_) => {}
+                    leaving @ Holder::Leaving(_) => return Ok(Some(leaving)),
+                    Holder::Revoked => revoked = Some(Holder::Revoked),
+                }
+            }
+            Ok(revoked)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The client ID of an app that the user disconnected and that still holds what `request` asks for.
 fn leaving_holder(
     signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     request: &EnrollmentRequest,
 ) -> Result<Option<String>, PubkyCoreError> {
-    let Err(SignerError::Refused(Refusal::ScopeTaken { app_id, .. })) =
-        signer.review(&request.signed, &request.auth)
-    else {
+    let Err(error) = signer.review(&request.signed, &request.auth) else {
         return Ok(None);
     };
-    Ok(match label_holder(signer, store, identity, &app_id)? {
-        LabelHolder::Leaving(client_id) => Some(client_id),
-        LabelHolder::Connected(_) | LabelHolder::Revoked => None,
+    Ok(match holder(signer, store, identity, &error)? {
+        Some(Holder::Leaving(client_id)) => Some(client_id),
+        Some(Holder::Connected(_) | Holder::Revoked) | None => None,
     })
 }
 
 /// Drop the approval of `request`, as the caller read it as `kept`, because the signer refused it
 /// with `error`. Returns the refusal. An error is returned, and the approval stays kept, while the
-/// label it asks for only waits until the Dispatch took a revocation.
+/// label or the place it asks for only waits until the Dispatch took a revocation.
 fn drop_refused(
     signer: &Signer,
     store: &Arc<SqliteStore>,
@@ -1653,18 +1682,14 @@ fn drop_refused(
     kept: &Pending,
     error: SignerError,
 ) -> Result<PubkyCoreError, PubkyCoreError> {
-    let refusal = match &error {
-        SignerError::Refused(Refusal::ScopeTaken { app_id, .. }) => {
-            match label_holder(signer, store, identity, app_id)? {
-                LabelHolder::Connected(client_id) => refused(REFUSED_LABEL_TAKEN, &client_id),
-                LabelHolder::Leaving(_) | LabelHolder::Revoked => {
-                    return Err(pending_error(validation(
-                        "the Dispatch still serves the disconnected app that holds this label",
-                    )));
-                }
-            }
+    let refusal = match holder(signer, store, identity, &error)? {
+        Some(Holder::Connected(client_id)) => refused(REFUSED_LABEL_TAKEN, &client_id),
+        Some(Holder::Leaving(_) | Holder::Revoked) => {
+            return Err(pending_error(validation(
+                "the Dispatch still serves a disconnected app that holds what this one needs",
+            )));
         }
-        _ => review_error(error),
+        None => review_error(error),
     };
     drop_unsigned(signer, store, identity, request, kept)?;
     Ok(refusal)

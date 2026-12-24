@@ -1,6 +1,6 @@
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH, SIGNER_BACKUP_PATH};
+use pubky_dispatch_core::records::{app_record_path, Limits, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
 use super::*;
@@ -118,6 +118,17 @@ impl Enrolled {
     pub(super) async fn new(take_over: bool) -> Self {
         let keypair = Keypair::random();
         let scripted = Scripted::new(&keypair);
+        Self::on(scripted, keypair, take_over).await
+    }
+
+    /// [`Enrolled::new`] at a Dispatch that takes no more than `app_limit` apps.
+    pub(super) async fn with_app_limit(app_limit: u64, take_over: bool) -> Self {
+        let keypair = Keypair::random();
+        let scripted = Scripted::new(&keypair);
+        scripted.dispatch.set_enroll_limits(Limits {
+            app_limit,
+            ..Limits::default()
+        });
         Self::on(scripted, keypair, take_over).await
     }
 
@@ -2327,18 +2338,20 @@ async fn an_app_revoked_before_the_restore_that_brings_it_is_listed_and_can_be_r
 }
 
 #[tokio::test]
-async fn a_restore_frees_the_label_of_an_app_that_was_revoked_before() {
+async fn a_restore_frees_what_an_app_held_that_was_revoked_before() {
     on_runtime(async {
-        // The user approves the next app of the label again, or a resume goes on with it.
-        for resumes in [false, true] {
-            restored_with_a_revoked_label(resumes).await;
+        // The next app asks for its label, or for its place at the app limit. The user approves it
+        // again, or a resume goes on with it.
+        for (at_limit, resumes) in [(false, false), (false, true), (true, false), (true, true)] {
+            restored_with_a_revoked_app(at_limit, resumes).await;
         }
     })
     .await;
 }
 
-async fn restored_with_a_revoked_label(resumes: bool) {
-    let mut enrolled = Enrolled::new(false).await;
+async fn restored_with_a_revoked_app(at_limit: bool, resumes: bool) {
+    let app_limit = if at_limit { 3 } else { 4 };
+    let mut enrolled = Enrolled::with_app_limit(app_limit, false).await;
     let (relay, _) = loopback_relay().await;
     let [shop, other, back] = [(); 3].map(|()| AppKeys::generate().unwrap());
     let link = |keys: &AppKeys, client: &str, scopes: &[&str]| {
@@ -2383,7 +2396,11 @@ async fn restored_with_a_revoked_label(resumes: bool) {
     assert!(matches!(standing, AppStanding::Revoking { .. }));
     // The Dispatch still can't take it.
     enrolled.scripted.dispatch.fail_next(unreachable());
-    let back = link(&back, "shop.example", &SHOP);
+    let (client, scopes): (_, &[&str]) = match at_limit {
+        true => ("next.example", &["paykit_pay", "paykit_contacts"]),
+        false => ("shop.example", &SHOP),
+    };
+    let back = link(&back, client, scopes);
     let keypair = &enrolled.keypair;
     let waits = if resumes {
         confirm(&signer, &store, &identity, &back).unwrap();
@@ -2402,7 +2419,7 @@ async fn restored_with_a_revoked_label(resumes: bool) {
     assert_eq!(resumed.unwrap(), u32::from(resumes));
     enrolled.assert_removed(&shop, "after the restore");
     signer.close().await.unwrap();
-    assert!(enrolled.lists("after").contains(&"shop.example".to_owned()));
+    assert!(enrolled.lists("after").contains(&client.to_owned()));
     enrolled.end().await;
 }
 
@@ -2427,7 +2444,7 @@ async fn a_client_that_may_only_read_an_apps_record_is_not_taken_for_the_app() {
 #[tokio::test]
 async fn a_backup_of_a_former_dispatch_that_is_gone_does_not_stop_a_restore() {
     use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
-    use pubky_dispatch_core::records::{IdentityDoc, Inbox, Limits, SignerBackup, SignerRecords};
+    use pubky_dispatch_core::records::{IdentityDoc, Inbox, SignerBackup, SignerRecords};
 
     const FORMER: &str = "https://former.example";
     let enrolled = Enrolled::new(false).await;

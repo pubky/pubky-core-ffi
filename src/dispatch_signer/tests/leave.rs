@@ -2,9 +2,9 @@
 
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{Limits, IDENTITY_PATH};
+use pubky_dispatch_core::records::IDENTITY_PATH;
 
-use super::restore::Enrolled;
+use super::restore::{on_runtime, Enrolled};
 use super::*;
 
 /// The install with its records in `ring` signs, and two apps are connected there. Also returns
@@ -196,17 +196,17 @@ async fn a_new_app_of_a_connected_client_can_be_revoked_alone_before_it_is_signe
     enrolled.end().await;
 }
 
-#[tokio::test]
-async fn an_app_that_left_takes_no_place_at_the_app_limit() {
-    let keypair = Keypair::random();
-    let scripted = Scripted::new(&keypair);
-    scripted.dispatch.set_enroll_limits(Limits {
-        app_limit: 1,
-        ..Limits::default()
-    });
-    let enrolled = Enrolled::on(scripted, keypair, true).await;
+/// An identity whose Dispatch takes one app, and its signer in the store "ring" with that app.
+async fn at_the_app_limit() -> (Enrolled, Arc<SqliteStore>) {
+    let enrolled = Enrolled::with_app_limit(1, true).await;
     let ring = enrolled.store("ring");
     assert!(enrolled.restored(&ring, "ring").await.is_empty());
+    (enrolled, ring)
+}
+
+#[tokio::test]
+async fn an_app_that_left_takes_no_place_at_the_app_limit() {
+    let (enrolled, ring) = at_the_app_limit().await;
     let (_, refused) = enrolled.approves(&ring, "to.bitkit").await;
     let error = refused.unwrap_err().to_string();
     assert!(error.contains("dispatch-refused/request: "), "{error}");
@@ -216,4 +216,38 @@ async fn an_app_that_left_takes_no_place_at_the_app_limit() {
     approved.unwrap();
     assert!(!enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&next));
     enrolled.end().await;
+}
+
+#[tokio::test]
+async fn an_approval_at_the_app_limit_waits_for_a_revocation() {
+    on_runtime(revoked_at_the_app_limit()).await;
+}
+
+async fn revoked_at_the_app_limit() {
+    // How many requests of the revocation fail, from the approval on.
+    for unreachable in [0, 1, 4] {
+        let (enrolled, ring) = at_the_app_limit().await;
+        // The user disconnected the app, and the Dispatch hasn't taken that yet.
+        put_revoking(&ring, &enrolled.identity(), "to.bitkit", true).unwrap();
+        for _ in 0..unreachable {
+            enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+                path: "/revoke".into(),
+                after: 0,
+            });
+        }
+        let (next, mut approved) = enrolled.approves(&ring, "next.example").await;
+        let mut starts = 0;
+        while let Err(error) = approved {
+            let error = error.to_string();
+            assert!(error.contains("dispatch-pending/retry: "), "{error}");
+            assert!(starts < 4, "{unreachable}: {error}");
+            starts += 1;
+            let started = enrolled.starts(&ring, enrolled.scripted.env(&ring)).await;
+            approved = started.map(drop).map_err(validation);
+        }
+        assert_eq!(starts > 0, unreachable > 0);
+        assert!(!enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&next));
+        assert_eq!(enrolled.lists("ring"), ["next.example"]);
+        enrolled.end().await;
+    }
 }
