@@ -4287,11 +4287,16 @@ mod tests {
         assert!(!shown_renewal_of(&kept, Some(shown)));
     }
 
+    /// For the name of a test's folder: never the same twice, also for tests that start together.
     fn unix_now_nanos() -> u128 {
-        std::time::SystemTime::now()
+        static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
+        let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos();
+        let mut last = LAST.lock().unwrap();
+        *last = now.max(*last + 1);
+        *last
     }
 
     #[test]
