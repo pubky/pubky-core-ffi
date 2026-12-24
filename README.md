@@ -298,9 +298,11 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   phones. `dispatch_revoke_app` with the client ID revokes both, and with `dispatch-app:<App ID>`,
   the `app_id` of the review, that one alone.
 - A host that learned the client ID of such an entry from the app itself, for example because
-  it runs on the same device, saves it with `dispatch_name_app`. One revocation then covers every
-  app of that client ID. `false` means that nothing changed: this device doesn't know the App ID or
-  already has a client ID for it, or the app or that client ID is being revoked.
+  it runs on the same device, saves it with `dispatch_name_app`. That call takes the App ID as 32
+  hex characters. In `dispatch-app:<App ID>` and in a review the same ID is in z-base-32. One
+  revocation then covers every app of that client ID. `false` means that nothing changed: this
+  device doesn't know the App ID or already has a client ID for it, or the app or that client ID is
+  being revoked.
 - The code `restore` means that this device can't sign for the pubky, and that trying again
   later doesn't help by itself. The signer's records can be damaged: go on with an empty
   folder and a new key, as after `store`. They can hold an alarm. Before the first
