@@ -715,25 +715,17 @@ async fn records_that_cannot_be_read_are_left_as_they_are() {
         enrolled.restored(&store, "before").await;
         // As records of an earlier layout, which lack what a later one added, or of a later version,
         // which may have anything else in another form.
-        let (records, key) = (format!("signer/{}", enrolled.identity()), b"state".to_vec());
-        let state = store.get(&records, &key).unwrap().unwrap();
-        let mut state: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&state).unwrap();
         if later {
-            let version = state["v"].as_u64().unwrap();
-            state.insert("v".into(), (version + 1).into());
-            state.insert("identity".into(), "another form".into());
+            write_by_later_version(&store, &enrolled.identity());
         } else {
-            state.remove("backed_up").unwrap();
+            edit_state(&store, &enrolled.identity(), |state| {
+                state.remove("backed_up").unwrap();
+            });
         }
-        let mut batch = WriteBatch::new();
-        batch
-            .put(&records, key, serde_json::to_vec(&state).unwrap())
-            .unwrap();
-        store.commit(batch).unwrap();
         let saved = || {
-            let apps = apps_ns(&enrolled.identity());
-            [&records, &apps].map(|ns| scan_all(&store, ns).unwrap())
+            let identity = enrolled.identity();
+            let records = [records_ns(&identity), apps_ns(&identity)];
+            records.map(|ns| scan_all(&store, &ns).unwrap())
         };
         let (before, sent) = (saved(), enrolled.scripted.transport.requests().len());
         let refusal = match later {

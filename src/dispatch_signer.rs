@@ -383,8 +383,13 @@ pub fn dispatch_approve_request(
             match open_or_create(&store, &keypair, &home, &request, &confirmed, pieces).await {
                 Ok(signer) => signer,
                 Err(error) => {
+                    // A grant that may have gone out stays noted, or the next approval would send
+                    // the app a second one.
                     if is_refusal(&error) {
-                        drop_pending(&store, &identity, &request.hash).map_err(pending_error)?;
+                        if let Some(kept) = kept_approval(&store, &identity, &request.hash)? {
+                            kept.retire_claim(&store, &identity, &request, pieces)
+                                .map_err(pending_error)?;
+                        }
                     }
                     return Err(error);
                 }
@@ -8371,6 +8376,84 @@ mod tests {
         assert!(error.contains("dispatch-refused/origin: "), "{error}");
         let store = open_store(&path, &key).unwrap();
         assert!(pending(&store, &identity).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Where the signer keeps its records.
+    fn records_ns(identity: &str) -> String {
+        format!("signer/{identity}")
+    }
+
+    /// Change the signer's state record.
+    fn edit_state(
+        store: &Arc<SqliteStore>,
+        identity: &str,
+        change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
+        let (records, key) = (records_ns(identity), b"state".to_vec());
+        let state = store.get(&records, &key).unwrap().unwrap();
+        let mut state = serde_json::from_slice(&state).unwrap();
+        change(&mut state);
+        let mut batch = WriteBatch::new();
+        let state = serde_json::to_vec(&state).unwrap();
+        batch.put(&records, key, state).unwrap();
+        store.commit(batch).unwrap();
+    }
+
+    /// Leave the signer's records as a later version could, which may have anything but their
+    /// version in another form.
+    fn write_by_later_version(store: &Arc<SqliteStore>, identity: &str) {
+        edit_state(store, identity, |state| {
+            let version = state["v"].as_u64().unwrap();
+            state.insert("v".into(), (version + 1).into());
+            state.insert("identity".into(), "another form".into());
+        });
+    }
+
+    #[test]
+    fn a_grant_that_may_have_been_sent_stays_noted_when_the_signer_needs_an_update() {
+        let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+        let keypair = Keypair::random();
+        let identity = keypair.public_key().z32();
+        let dir = std::env::temp_dir().join(format!("dispatch-later-test-{}", unix_now_nanos()));
+        let (path, key) = (dir.to_str().unwrap().to_owned(), "cd".repeat(32));
+        run({
+            let (path, key, keypair) = (path.clone(), key.clone(), keypair.clone());
+            async move {
+                let store = open_store(&path, &key)?;
+                let (signer, _) = scripted_signer(&store, &keypair).await;
+                signer.close().await.map_err(signer_error)
+            }
+        })
+        .unwrap();
+        let store = open_store(&path, &key).unwrap();
+        write_by_later_version(&store, &identity);
+        let origin = "https://dispatch.staging.pubky.app";
+        for (grant, stays) in [
+            (GrantDelivery::Unsent, false),
+            (GrantDelivery::Unconfirmed, true),
+            (GrantDelivery::Sent, true),
+        ] {
+            let mut kept = Pending::confirmed(&link);
+            kept.grant = grant;
+            save_pending(&store, &identity, &hash, &kept).unwrap();
+            let error = dispatch_approve_request(
+                link.clone(),
+                hex::encode(keypair.secret_key()),
+                path.clone(),
+                key.clone(),
+                review_json(&link, &identity, false, origin),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("dispatch-refused/update-required: "),
+                "{error}"
+            );
+            let kept = kept_approval(&store, &identity, &hash).unwrap();
+            assert_eq!(kept.map(|kept| kept.grant), stays.then_some(grant));
+        }
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
