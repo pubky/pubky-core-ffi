@@ -1124,8 +1124,20 @@ async fn approve_open(
     // An app the user disconnected keeps its label until the Dispatch took the revocation: try
     // that again first, before the review, which it changes.
     while let Some(client_id) = leaving_holder(signer, store, identity, request)? {
-        revoke_kept(signer, store, identity, &client_id, true, pieces).await?;
-        signer.resume().await.map_err(signer_error)?;
+        let freed = async {
+            revoke_kept(signer, store, identity, &client_id, true, pieces).await?;
+            signer.resume().await.map_err(signer_error)
+        }
+        .await;
+        if let Err(error) = freed {
+            if is_refusal(&error) {
+                earlier
+                    .retire_claim(store, identity, request, pieces)
+                    .map_err(pending_error)?;
+                forget_unsigned(signer, store, identity, request)?;
+            }
+            return Err(error);
+        }
     }
     // A consent that nothing was signed with gives way to what the user confirmed now.
     if earlier.sealed_claim.is_some()
@@ -1519,8 +1531,8 @@ async fn resume_one(
     Ok(true)
 }
 
-/// Sign the reviewed approval. A refusal here may clear up (the clock, a held claim, records
-/// behind), so the approval stays kept for [`dispatch_resume`], except a changed review.
+/// Sign the reviewed approval. What fails here may clear up (the clock, a held claim, records
+/// behind), so the approval stays kept for [`dispatch_resume`], unless [`ends_approval`].
 async fn approve(
     signer: &mut Signer,
     store: &Arc<SqliteStore>,
@@ -1683,12 +1695,11 @@ fn ends_approval(error: &SignerError, renews: bool) -> bool {
             | Refusal::CutOff
             | Refusal::IdentityTooLarge { .. }
             | Refusal::ScopeTaken { .. }
-            | Refusal::AppRequest { .. }
-            | Refusal::WrittenByLaterVersion,
+            | Refusal::AppRequest { .. },
         ) => true,
         SignerError::Refused(Refusal::Superseded { .. }) => renews,
-        SignerError::NotNamed { .. } => true,
-        _ => false,
+        // Nothing is kept for what waits for the user.
+        _ => refusal_code(error).is_some(),
     }
 }
 
@@ -3690,10 +3701,8 @@ fn review_error(error: SignerError) -> PubkyCoreError {
 
 fn review_code(error: &SignerError) -> &'static str {
     match error {
-        SignerError::NotNamed { .. } => REFUSED_OTHER_SIGNER,
         SignerError::Refused(Refusal::ScopeTaken { .. }) => REFUSED_LABEL_TAKEN,
-        SignerError::Refused(Refusal::WrittenByLaterVersion) => REFUSED_UPDATE,
-        _ => REFUSED_REQUEST,
+        _ => refusal_code(error).unwrap_or(REFUSED_REQUEST),
     }
 }
 
@@ -4384,6 +4393,10 @@ mod tests {
             &SignerError::Refused(Refusal::FlowInProgress),
             true
         ));
+        // Nor does what waits for the user clear up.
+        let erased = SignerError::Refused(Refusal::Erased);
+        assert!(ends_approval(&erased, false));
+        assert_eq!(review_code(&erased), REFUSED_RESTORE);
     }
 
     #[test]
@@ -7145,6 +7158,38 @@ mod tests {
             let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
             assert!(kept.is_none(), "resumes: {resumes}");
             assert_eq!(shop.enrolled(), ["shop.example"]);
+            shop.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn no_approval_is_kept_when_the_revocation_it_waits_for_is_refused() {
+        for taken_over in [false, true] {
+            let mut shop = ConnectedShop::new().await;
+            // The user disconnected the shop, and the Dispatch hasn't taken that yet.
+            put_revoking(&shop.store, &shop.identity, "shop.example", true).unwrap();
+            let (code, other) = if taken_over {
+                let there = shop.dir.join("there");
+                let there = open_store(there.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+                let other = shop.scripted.take_over(&there, &shop.keypair).await;
+                ("other-signer", Some(other))
+            } else {
+                shop.backed_up_by_a_newer_version();
+                ("update-required", None)
+            };
+            let next = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+            let link = shop.link_of(&next, "next.example");
+            let hash = EnrollmentRequest::parse(&link).unwrap().hash;
+            let error = shop.approve(&link).await.unwrap_err();
+            assert!(
+                error.contains(&format!("dispatch-refused/{code}: ")),
+                "{error}"
+            );
+            let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
+            assert!(kept.is_none(), "{code}");
+            if let Some(other) = other {
+                other.close().await.unwrap();
+            }
             shop.close().await;
         }
     }
