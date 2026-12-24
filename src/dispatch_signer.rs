@@ -3760,6 +3760,10 @@ mod tests {
         );
     }
 
+    /// The limit of a request to [`stalling_homeserver`]. It covers the TLS handshake, which takes a
+    /// while when many tests run at once.
+    const LIMIT: Duration = Duration::from_secs(5);
+
     /// The settings to reach a Homeserver that never answers the first request for a resource, and
     /// the requests a client gave up on it.
     async fn stalling_homeserver(
@@ -3865,7 +3869,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_homeserver_that_never_answers_ends_only_that_request() {
-        const LIMIT: Duration = Duration::from_secs(1);
         const PATH: &str = "/pub/test/record.json";
 
         async fn within<T>(call: impl std::future::Future<Output = T>) -> T {
@@ -3921,7 +3924,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_starts_only_once_the_one_before_it_has_ended() {
-        const LIMIT: Duration = Duration::from_secs(1);
         const PATH: &str = "/pub/test/record.json";
 
         let keypair = Keypair::random();
