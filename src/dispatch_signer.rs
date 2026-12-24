@@ -1886,6 +1886,10 @@ impl EnrollmentRequest {
             p.client_id.clone(),
             p.client_pk.clone(),
         );
+        // An app without a known client ID is listed and revoked by such a name.
+        if client_id.as_str().starts_with(UNNAMED_APP) {
+            return Err(refused(REFUSED_LINK, "the client ID stands for an App ID"));
+        }
         let expected_signer = p.expected_signer.as_ref().map(pubky::PublicKey::z32);
         let GrantRelayChannel::SharedSecret(secret) = channel else {
             return Err(refused(
@@ -7279,6 +7283,14 @@ mod tests {
         assert_eq!(known, [other]);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_client_id_that_stands_for_an_app_id_is_refused() {
+        // Revoking it would take along the app with that App ID.
+        let (link, _) = client_link(&unnamed_app(&[1; 16]), &SHOP);
+        let error = EnrollmentRequest::parse(&link).err().unwrap().to_string();
+        assert!(error.contains("dispatch-refused/link: "), "{error}");
     }
 
     #[tokio::test]
