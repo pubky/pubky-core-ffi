@@ -223,10 +223,11 @@ new enrollment too. A revoked App ID cannot be reused.
 ## Pubky Dispatch enrollment signing
 
 `dispatch_review_request`, `dispatch_approve_request`, `dispatch_resume`,
-`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_revoke_app`,
-`dispatch_install_id`, `dispatch_restore` and `dispatch_take_over_signing` let a
-signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth link
-(Paykit). Their doc comments in `src/dispatch_signer.rs` say what each does.
+`dispatch_app_enrolled`, `dispatch_enrolled_apps`, `dispatch_name_app`,
+`dispatch_revoke_app`, `dispatch_install_id`, `dispatch_restore` and
+`dispatch_take_over_signing` let a signer app approve an app's Pubky Dispatch
+enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
+`src/dispatch_signer.rs` say what each does.
 
 - Keep `store_key` (64 hex characters, generated once) in device-only secure
   storage, apart from the identity key, and keep `store_dir` (an absolute
@@ -285,6 +286,10 @@ signer app approve an app's Pubky Dispatch enrollment carried by a Pubky Auth li
   approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
   `dispatch_revoke_app` takes that entry in place of a client ID, also after that. When the
   app gets a grant meanwhile, `dispatch_revoke_app` with its client ID finds it as well.
+- A host that learned the client ID of such an entry from the app itself, for example because
+  it runs on the same device, saves it with `dispatch_name_app`. One revocation then covers every
+  app of that client ID. `false` means that nothing changed: this device doesn't know the App ID or
+  already has a client ID for it, or the app or that client ID is being revoked.
 - The code `restore` means that this device can't sign for the pubky, and that trying again
   later doesn't help by itself. The signer's records can be damaged: go on with an empty
   folder and a new key, as after `store`. They can hold an alarm. Before the first

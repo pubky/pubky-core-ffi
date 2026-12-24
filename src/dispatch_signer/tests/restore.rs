@@ -215,6 +215,13 @@ impl Enrolled {
         dispatch_enrolled_apps(self.identity(), path, "ab".repeat(32)).unwrap()
     }
 
+    /// What [`dispatch_name_app`] answers for it.
+    fn names(&self, name: &str, app_id: &[u8; 16], client_id: &str) -> bool {
+        let path = self.dir.join(name).to_str().unwrap().to_owned();
+        let (app_id, key) = (hex::encode(app_id), "ab".repeat(32));
+        dispatch_name_app(app_id, client_id.into(), self.identity(), path, key).unwrap()
+    }
+
     /// The user revokes the app `client_id` with the signer that `store` holds.
     async fn revokes(
         &self,
@@ -1762,6 +1769,129 @@ async fn an_app_known_by_its_app_id_is_revoked_by_its_client_id_too_and_the_othe
         assert!(!enrolled.says_enrolled("after", revoked), "{revoked}");
         enrolled.end().await;
     }
+}
+
+#[tokio::test]
+async fn an_app_known_by_its_app_id_gets_the_client_id_that_the_host_learned() {
+    let mut enrolled = Enrolled::new(false).await;
+    let store = enrolled.store("after");
+    let (first, second) = (enrolled.app_id, enrolled.connect("to.bitkit").await);
+    let by_id = |app_id: &[u8; 16]| format!("dispatch-app:{}", zbase32_encode(app_id));
+    enrolled.grants.clear();
+    assert!(enrolled.restored(&store, "no grants").await.is_empty());
+    let mut expected = [by_id(&first), by_id(&second)];
+    expected.sort();
+    let listed = || {
+        let mut listed = enrolled.lists("after");
+        listed.sort();
+        listed
+    };
+    assert_eq!(listed(), expected);
+
+    // An app that this device doesn't know, and what is no client ID.
+    assert!(!enrolled.names("after", &[7; 16], "to.bitkit"));
+    assert!(!enrolled.names("after", &first, &by_id(&first)));
+    assert!(!enrolled.names("after", &first, &by_id(&second)));
+    assert_eq!(listed(), expected);
+
+    assert!(enrolled.names("after", &first, "to.bitkit"));
+    assert_eq!(listed(), [by_id(&second).as_str(), "to.bitkit"]);
+    assert!(enrolled.says_enrolled("after", "to.bitkit"));
+    // It keeps the client ID it has.
+    for client_id in ["to.bitkit", "another.example"] {
+        assert!(!enrolled.names("after", &first, client_id), "{client_id}");
+    }
+    assert_eq!(listed(), [by_id(&second).as_str(), "to.bitkit"]);
+
+    // The client's other app comes to the first one, and one revocation ends both.
+    assert!(enrolled.names("after", &second, "to.bitkit"));
+    assert_eq!(listed(), ["to.bitkit"]);
+    assert!(!enrolled.says_enrolled("after", "another.example"));
+    assert!(enrolled.revokes(&store, "to.bitkit").await.unwrap());
+    for app_id in [first, second] {
+        enrolled.assert_removed(&app_id, "with its client");
+        assert!(!enrolled.names("after", &app_id, "to.bitkit"));
+    }
+    assert!(listed().is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_revocation_that_waits_is_not_given_another_app_and_its_app_gets_no_client_id() {
+    on_runtime(naming_during_a_revocation()).await;
+}
+
+async fn naming_during_a_revocation() {
+    let mut enrolled = Enrolled::new(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let by_id = |app_id: &[u8; 16]| format!("dispatch-app:{}", zbase32_encode(app_id));
+    let known = enrolled.grants.clone();
+    let second = enrolled.connect("to.bitkit").await;
+    let shop = enrolled.connect("shop.example").await;
+    let club = enrolled.connect("club.example").await;
+    let grants = std::mem::replace(&mut enrolled.grants, known);
+    assert!(enrolled.restored(&store, "one grant").await.is_empty());
+    let clients = |app_id: &[u8; 16]| clients_of(&store, &identity, app_id).unwrap();
+    let unreachable = || Fault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    };
+
+    // The user confirmed it for the client's app that was listed by then, not for this one.
+    enrolled.scripted.dispatch.fail_next(unreachable());
+    let waits = enrolled.revokes(&store, "to.bitkit").await;
+    waits.unwrap_err();
+    assert!(!enrolled.names("after", &second, "to.bitkit"));
+    assert_eq!(clients(&second), [by_id(&second)]);
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    enrolled.assert_removed(&enrolled.app_id, "to.bitkit");
+    assert!(enrolled.lists("after").contains(&by_id(&second)));
+    assert!(enrolled.names("after", &second, "to.bitkit"));
+
+    // By its App ID, or by the client ID that a grant told since.
+    enrolled.grants = grants;
+    for (app_id, revoked) in [(shop, by_id(&shop)), (club, "club.example".into())] {
+        enrolled.scripted.dispatch.fail_next(unreachable());
+        let waits = enrolled.revokes(&store, &revoked).await;
+        waits.unwrap_err();
+        let before = clients(&app_id);
+        assert!(!enrolled.names("after", &app_id, "to.bitkit"), "{revoked}");
+        assert_eq!(clients(&app_id), before, "{revoked}");
+        let mut signer = enrolled.open(&store).await.unwrap();
+        enrolled.resumed(&store, &mut signer).await.unwrap();
+        signer.close().await.unwrap();
+        enrolled.assert_removed(&app_id, &revoked);
+    }
+    assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+    enrolled.end().await;
+}
+
+#[test]
+fn an_app_gets_a_client_id_only_by_a_whole_app_id_and_for_a_pubky() {
+    let dir = std::env::temp_dir().join(format!("dispatch-name-{}", unix_now_nanos()));
+    let identity = Keypair::random().public_key().z32();
+    let name = |app_id: &str, client_id: &str, public_key: &str, key: &str| {
+        let path = dir.to_str().unwrap().to_owned();
+        let (app_id, client_id) = (app_id.into(), client_id.into());
+        dispatch_name_app(app_id, client_id, public_key.into(), path, key.into())
+    };
+    let (app_id, key) = ("07".repeat(16), "ab".repeat(32));
+    assert!(!name(&app_id, "to.bitkit", &identity, "").unwrap());
+    assert!(!dir.exists());
+    for (app_id, client_id, public_key) in [
+        (&app_id[2..], "to.bitkit", identity.as_str()),
+        (&zbase32_encode(&[7; 16]), "to.bitkit", &identity),
+        (&app_id, "", &identity),
+        (&app_id, "to.bitkit", "no key"),
+    ] {
+        let refused = name(app_id, client_id, public_key, &key);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(": not a"), "{refused}");
+    }
+    assert!(!name(&app_id, "to.bitkit", &identity, &key).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

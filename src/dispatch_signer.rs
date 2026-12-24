@@ -643,6 +643,49 @@ pub fn dispatch_enrolled_apps(
     Ok(enrolled)
 }
 
+/// Give the app `app_id` (32 hex characters), which [`dispatch_enrolled_apps`] lists by its App ID,
+/// the client ID `client_id`, which the host learned from the app itself. The app is listed and
+/// revoked by that client ID from then on, together with the client's other apps. Returns whether
+/// the client ID was saved.
+///
+/// `false` changes nothing: this device doesn't know the app or knows a client ID for it, or the
+/// user is revoking the app or that client ID. Such a revocation is of the apps the user confirmed
+/// it for. Once it went through, the client ID can be given.
+///
+/// Needs no secret key. An empty `store_key` means no store yet.
+#[uniffi::export]
+pub fn dispatch_name_app(
+    app_id: String,
+    client_id: String,
+    public_key: String,
+    store_dir: String,
+    store_key: String,
+) -> Result<bool, PubkyCoreError> {
+    if store_key.is_empty() {
+        return Ok(false);
+    }
+    let mut id = [0; 16];
+    hex::decode_to_slice(&app_id, &mut id).map_err(|_| validation("not an App ID in hex"))?;
+    ClientId::new(&client_id).map_err(|_| validation("not a client ID"))?;
+    let identity = pubky::PublicKey::try_from(public_key.as_str())
+        .map_err(|_| validation("not a Pubky public key"))?
+        .z32();
+    let store = open_store(&store_dir, &store_key)?;
+    let _kept = kept_lock();
+    let clients = clients_of(&store, &identity, &id)?;
+    if !clients.contains(&unnamed_app(&id)) || client_id.starts_with(UNNAMED_APP) {
+        return Ok(false);
+    }
+    // The client's revocation would take this app along, which the user didn't confirm. An app that
+    // is being revoked itself needs no client ID any more.
+    let mut revoking = revoking_apps(&store, &identity)?.into_iter();
+    if revoking.any(|revoked| revoked == client_id || clients.contains(&revoked)) {
+        return Ok(false);
+    }
+    put_app(&store, &identity, &client_id, id)?;
+    Ok(true)
+}
+
 /// Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
 /// `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
 /// whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
