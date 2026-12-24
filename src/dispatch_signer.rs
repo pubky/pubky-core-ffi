@@ -8583,6 +8583,14 @@ mod tests {
         });
     }
 
+    /// The signer refuses records of any other version than its own alike, and `update-required` is the
+    /// answer for a later one only. With a second version there can be earlier ones: before the pin
+    /// moves there, test that the new signer opens them, or give them another answer.
+    #[test]
+    fn no_earlier_version_of_the_signers_records_exists_yet() {
+        assert_eq!(pubky_dispatch_signer::state::SCHEMA_VERSION, 1);
+    }
+
     #[test]
     fn a_grant_that_may_have_been_sent_stays_noted_when_the_signer_needs_an_update() {
         let (link, hash) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
