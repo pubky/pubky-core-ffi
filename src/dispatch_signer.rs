@@ -3297,13 +3297,12 @@ fn put_app(
 ) -> Result<(), PubkyCoreError> {
     let mut batch = WriteBatch::new();
     add_apps(&mut batch, store, identity, client_id, &[app_id])?;
-    store.commit(batch).map_err(store_error)?;
     // Its client is known now. Only a queued revocation still finds the app by its App ID.
     let unnamed = unnamed_app(&app_id);
-    if client_id == unnamed || revoking(store, identity, &unnamed)? {
-        return Ok(());
+    if client_id != unnamed && !revoking(store, identity, &unnamed)? {
+        take_app(&mut batch, store, identity, &unnamed, &app_id)?;
     }
-    drop_app(store, identity, &unnamed, app_id)
+    store.commit(batch).map_err(store_error)
 }
 
 /// Add to `batch` that `app_ids` are enrolled for `client_id`, by an approval that was signed.
@@ -3526,20 +3525,30 @@ fn drop_app(
     client_id: &str,
     app_id: [u8; 16],
 ) -> Result<(), PubkyCoreError> {
-    let apps: Vec<[u8; 16]> = enrolled_apps(store, identity, client_id)?
-        .into_iter()
-        .filter(|kept| *kept != app_id)
-        .collect();
     let mut batch = WriteBatch::new();
+    take_app(&mut batch, store, identity, client_id, &app_id)?;
+    store.commit(batch).map_err(store_error)
+}
+
+/// Add to `batch` that `client_id` no longer has `app_id`.
+fn take_app(
+    batch: &mut WriteBatch,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    client_id: &str,
+    app_id: &[u8; 16],
+) -> Result<(), PubkyCoreError> {
+    let mut apps = enrolled_apps(store, identity, client_id)?;
+    apps.retain(|kept| kept != app_id);
     let key = client_id.as_bytes().to_vec();
     if apps.is_empty() {
         batch.delete(&apps_ns(identity), key)
     } else {
         batch.put(&apps_ns(identity), key, apps.concat())
     }
-    .and_then(|batch| batch.delete(&unsigned_ns(identity), unsigned_key(client_id, &app_id)))
+    .and_then(|batch| batch.delete(&unsigned_ns(identity), unsigned_key(client_id, app_id)))
     .map_err(|error| validation(format!("enrolled app: {error}")))?;
-    store.commit(batch).map_err(store_error)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4331,6 +4340,30 @@ mod tests {
             enrolled_apps(&store, "me", "to.bitkit.renewed").unwrap(),
             vec![[4u8; 16]]
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A call that is cut off must not leave an app under both its App ID and a client ID: the next
+    /// one could give it a second client ID.
+    #[test]
+    fn an_app_gets_its_client_id_in_one_write() {
+        let dir = std::env::temp_dir().join(format!("dispatch-named-test-{}", unix_now_nanos()));
+        let store = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let app_id = [7; 16];
+        std::thread::scope(|threads| {
+            let naming = threads.spawn(|| {
+                for _ in 0..100 {
+                    put_app(&store, "me", &unnamed_app(&app_id), app_id).unwrap();
+                    put_app(&store, "me", "shop.example", app_id).unwrap();
+                    assert!(unnamed_apps(&store, "me").unwrap().is_empty());
+                    forget_apps(&store, "me", "shop.example").unwrap();
+                }
+            });
+            while !naming.is_finished() {
+                assert!(scan_all(&store, &apps_ns("me")).unwrap().len() < 2);
+            }
+        });
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
