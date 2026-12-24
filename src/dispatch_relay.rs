@@ -12,6 +12,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::RETRY_AFTER;
 use reqwest::redirect::Policy;
 
+use crate::client::{ClientSettings, NETWORK_CLIENT};
 use crate::relay_tls::inbox_client_builder;
 use crate::PubkyCoreError;
 
@@ -49,7 +50,13 @@ impl RelayClient {
     /// Make one for each call: none then reuses a connection that was cut while the app was
     /// suspended.
     pub(super) fn new() -> Result<Self, PubkyCoreError> {
-        let client = inbox_client_builder()
+        Self::within(&NETWORK_CLIENT.settings())
+    }
+
+    /// [`RelayClient::new`], with the limits of `settings` for each request.
+    pub(super) fn within(settings: &ClientSettings) -> Result<Self, PubkyCoreError> {
+        let client = settings
+            .limit(inbox_client_builder())
             .https_only(!cfg!(test))
             .no_proxy()
             .redirect(Policy::none())

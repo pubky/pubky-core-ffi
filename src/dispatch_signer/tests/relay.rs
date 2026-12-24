@@ -81,3 +81,46 @@ async fn a_relay_cannot_send_an_approval_on_to_another_address() {
     assert!(asked.load(SeqCst) > 0);
     assert_eq!(requests.load(SeqCst), 0);
 }
+
+#[tokio::test]
+async fn a_relay_that_never_answers_is_given_up_after_the_limits_of_the_app() {
+    use std::time::Duration;
+
+    use crate::client::ClientSettings;
+
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
+    let mut request = EnrollmentRequest::parse(&link).unwrap();
+    request.relay = format!("http://{}/inbox/", silent.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let inbox = request.claim_channel().unwrap();
+    let limit = Some(Duration::from_millis(200));
+    for settings in [
+        ClientSettings {
+            request_timeout: limit,
+            ..Default::default()
+        },
+        ClientSettings {
+            read_timeout: limit,
+            ..Default::default()
+        },
+    ] {
+        let client = RelayClient::within(&settings).unwrap();
+        let ends = |sent| tokio::time::timeout(Duration::from_secs(5), sent);
+        let posted = ends(Box::pin(client.post(&inbox, b"sealed"))).await;
+        let error = posted.expect("it still waits for the post").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PubkyCoreError::Transport {
+                    kind: crate::TransportErrorKind::Timeout,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        let deleted = tokio::time::timeout(Duration::from_secs(5), client.delete(&inbox));
+        deleted.await.expect("it still waits for the deletion");
+    }
+}
