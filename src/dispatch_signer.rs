@@ -139,9 +139,10 @@ pub const REFUSED_LINK: &str = "link";
 pub const REFUSED_ORIGIN: &str = "origin";
 /// The signer refused the request itself, or the review changed since the user saw it.
 pub const REFUSED_REQUEST: &str = "request";
-/// The identity's account at the Dispatch isn't as it was when this device signed its first
-/// enrollment. Another install may have set the identity up, or the Dispatch's accounts were
-/// replaced. Approving again is refused the same way each time, until this device takes over
+/// Another install set the identity up: while this device's first enrollment was under way, or
+/// before that, when the Dispatch the app asks for doesn't have its account. It can be this app
+/// before a reinstall. Approving again is refused the same way each time, until
+/// [`dispatch_restore`] brought this device's own signer back, or else until this device takes over
 /// ([`dispatch_take_over_signing`]).
 pub const REFUSED_FIRST_ENROLLMENT_CHANGED: &str = "first-enrollment-changed";
 /// The identity already has an account at its Dispatch that this device's signer doesn't hold
