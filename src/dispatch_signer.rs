@@ -1683,7 +1683,8 @@ fn ends_approval(error: &SignerError, renews: bool) -> bool {
             | Refusal::CutOff
             | Refusal::IdentityTooLarge { .. }
             | Refusal::ScopeTaken { .. }
-            | Refusal::AppRequest { .. },
+            | Refusal::AppRequest { .. }
+            | Refusal::WrittenByLaterVersion,
         ) => true,
         SignerError::Refused(Refusal::Superseded { .. }) => renews,
         SignerError::NotNamed { .. } => true,
@@ -6948,6 +6949,29 @@ mod tests {
             self.signer = self.scripted.take_over(&self.store, &self.keypair).await;
         }
 
+        /// A newer version of the signer writes the backup in a later form, as while it takes over.
+        fn backed_up_by_a_newer_version(&self) {
+            use pubky_dispatch_core::records::{SignerBackup, SIGNER_BACKUP_PATH};
+
+            let key = pubky_dispatch_core::keys::IdentityKey::from_secret(self.keypair.secret());
+            let (identity, files) = (key.public(), &self.scripted.files);
+            let backup = files.file(identity, SIGNER_BACKUP_PATH).unwrap();
+            let backup: SignerBackup = serde_json::from_slice(&backup).unwrap();
+            let mut envelopes = backup.envelopes().to_vec();
+            // The version of the envelope.
+            envelopes[0][4] += 1;
+            let count = u32::try_from(envelopes.len()).unwrap().to_be_bytes();
+            let mut fields: Vec<&[u8]> = vec![&identity, &count];
+            fields.extend(envelopes.iter().map(Vec::as_slice));
+            let sig = key.sign(pubky_dispatch_core::labels::sig::SIGNER_BACKUP, &fields);
+            let backup = SignerBackup::from_parts(envelopes, sig);
+            files.put(
+                identity,
+                SIGNER_BACKUP_PATH,
+                serde_json::to_vec(&backup).unwrap(),
+            );
+        }
+
         async fn close(self) {
             self.signer.close().await.unwrap();
             drop(self.store);
@@ -7014,6 +7038,33 @@ mod tests {
             let doc = shop.scripted.dispatch.identity_doc().unwrap();
             assert!(doc.listed_cert(&left).is_none());
             assert!(doc.listed_cert(&back.app_id_bytes()).is_some());
+            assert_eq!(shop.enrolled(), ["shop.example"]);
+            shop.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn no_approval_is_kept_once_the_signer_needs_an_update_to_sign_it() {
+        for resumes in [true, false] {
+            let mut shop = ConnectedShop::new().await;
+            shop.backed_up_by_a_newer_version();
+            let other = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+            let (link, hash) =
+                app_link(&other, "other.example", &["paykit_pay", "paykit_contacts"]);
+            let link = link.replace("https://httprelay.pubky.app/inbox/", &shop.relay);
+            let refused = if resumes {
+                confirm(&shop.signer, &shop.store, &shop.identity, &link).unwrap();
+                shop.resume().await.map(drop)
+            } else {
+                shop.approve(&link).await
+            };
+            let error = refused.unwrap_err();
+            assert!(
+                error.contains("dispatch-refused/update-required: "),
+                "{error}"
+            );
+            let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
+            assert!(kept.is_none(), "resumes: {resumes}");
             assert_eq!(shop.enrolled(), ["shop.example"]);
             shop.close().await;
         }
