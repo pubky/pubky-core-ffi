@@ -2114,6 +2114,86 @@ async fn an_app_revoked_before_the_restore_that_brings_it_is_listed_and_can_be_r
 }
 
 #[tokio::test]
+async fn a_restore_frees_the_label_of_an_app_that_was_revoked_before() {
+    on_runtime(async {
+        // The user approves the next app of the label again, or a resume goes on with it.
+        for resumes in [false, true] {
+            restored_with_a_revoked_label(resumes).await;
+        }
+    })
+    .await;
+}
+
+async fn restored_with_a_revoked_label(resumes: bool) {
+    let mut enrolled = Enrolled::new(false).await;
+    let (relay, _) = loopback_relay().await;
+    let [shop, other, back] = [(); 3].map(|()| AppKeys::generate().unwrap());
+    let link = |keys: &AppKeys, client: &str, scopes: &[&str]| {
+        let (link, _) = app_link(keys, client, scopes);
+        link.replace("https://httprelay.pubky.app/inbox/", &relay)
+    };
+    let (first, identity) = (enrolled.store("first"), enrolled.identity());
+    let shops = link(&shop, "shop.example", &SHOP);
+    confirm_and_approve(&mut enrolled.first, &enrolled.keypair, &first, &shops)
+        .await
+        .unwrap();
+    join(&enrolled.scripted.dispatch, &shop, &enrolled.first);
+    // The user disconnects the shop, but the Dispatch can't be reached. The approval of
+    // another app then brings that to the backup.
+    put_revoking(&first, &identity, "shop.example", true).unwrap();
+    let unreachable = || Fault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    };
+    enrolled.scripted.dispatch.fail_next(unreachable());
+    let pieces = &mut Vec::new();
+    revoke_open(
+        &mut enrolled.first,
+        &first,
+        &identity,
+        "shop.example",
+        pieces,
+    )
+    .await
+    .unwrap_err();
+    let others = link(&other, "other.example", &["paykit_pay", "paykit_contacts"]);
+    confirm_and_approve(&mut enrolled.first, &enrolled.keypair, &first, &others)
+        .await
+        .unwrap();
+
+    let store = enrolled.store("after");
+    enrolled.restored(&store, "revoked before").await;
+    let mut signer = enrolled.open(&store).await.unwrap();
+    let apps = signer.apps().unwrap();
+    let shop = shop.app_id_bytes();
+    let standing = apps.iter().find(|app| app.app_id == shop).unwrap().standing;
+    assert!(matches!(standing, AppStanding::Revoking { .. }));
+    // The Dispatch still can't take it.
+    enrolled.scripted.dispatch.fail_next(unreachable());
+    let back = link(&back, "shop.example", &SHOP);
+    let keypair = &enrolled.keypair;
+    let waits = if resumes {
+        confirm(&signer, &store, &identity, &back).unwrap();
+        enrolled.resumed(&store, &mut signer).await.map(drop)
+    } else {
+        confirm_and_approve(&mut signer, keypair, &store, &back).await
+    };
+    let error = waits.unwrap_err().to_string();
+    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+    if !resumes {
+        confirm_and_approve(&mut signer, keypair, &store, &back)
+            .await
+            .unwrap();
+    }
+    let resumed = enrolled.resumed(&store, &mut signer).await;
+    assert_eq!(resumed.unwrap(), u32::from(resumes));
+    enrolled.assert_removed(&shop, "after the restore");
+    signer.close().await.unwrap();
+    assert!(enrolled.lists("after").contains(&"shop.example".to_owned()));
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn a_client_that_may_only_read_an_apps_record_is_not_taken_for_the_app() {
     let mut enrolled = Enrolled::new(false).await;
     let apps = enrolled.first.apps().unwrap();

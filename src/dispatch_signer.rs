@@ -1408,7 +1408,7 @@ async fn review(
     let Err(SignerError::Refused(Refusal::ScopeTaken { app_id, .. })) = &review else {
         return Ok(review);
     };
-    if let LabelHolder::Leaving(_) = label_holder(store, identity, app_id)? {
+    if let LabelHolder::Leaving(_) = label_holder(signer, store, identity, app_id)? {
         return Ok(review);
     }
     finish_removals(signer, store, identity, request, kept, pieces).await?;
@@ -1567,10 +1567,14 @@ enum LabelHolder {
     Connected(String),
     /// The client ID the user disconnected it by, though the Dispatch hasn't taken that yet.
     Leaving(String),
+    /// The same for an app that was disconnected on the install before a restore or take-over: only
+    /// the signer knows of it.
+    Revoked,
 }
 
 /// Who `app_id` is, which the signer named in [`Refusal::ScopeTaken`].
 fn label_holder(
+    signer: &Signer,
     store: &Arc<SqliteStore>,
     identity: &str,
     app_id: &[u8; 16],
@@ -1579,6 +1583,11 @@ fn label_holder(
     let mut clients = clients_of(store, identity, app_id)?;
     if let Some(at) = clients.iter().position(|id| revoking.contains(id)) {
         return Ok(LabelHolder::Leaving(clients.swap_remove(at)));
+    }
+    let apps = signer.apps().map_err(signer_error)?;
+    let holder = apps.iter().find(|app| app.app_id == *app_id);
+    if holder.is_some_and(|app| matches!(app.standing, AppStanding::Revoking { .. })) {
+        return Ok(LabelHolder::Revoked);
     }
     // The one the user knows it by, not one of a renewal that isn't signed.
     for client_id in &clients {
@@ -1603,9 +1612,9 @@ fn leaving_holder(
     else {
         return Ok(None);
     };
-    Ok(match label_holder(store, identity, &app_id)? {
+    Ok(match label_holder(signer, store, identity, &app_id)? {
         LabelHolder::Leaving(client_id) => Some(client_id),
-        LabelHolder::Connected(_) => None,
+        LabelHolder::Connected(_) | LabelHolder::Revoked => None,
     })
 }
 
@@ -1622,9 +1631,9 @@ fn drop_refused(
 ) -> Result<PubkyCoreError, PubkyCoreError> {
     let refusal = match &error {
         SignerError::Refused(Refusal::ScopeTaken { app_id, .. }) => {
-            match label_holder(store, identity, app_id)? {
+            match label_holder(signer, store, identity, app_id)? {
                 LabelHolder::Connected(client_id) => refused(REFUSED_LABEL_TAKEN, &client_id),
-                LabelHolder::Leaving(_) => {
+                LabelHolder::Leaving(_) | LabelHolder::Revoked => {
                     return Err(pending_error(validation(
                         "the Dispatch still serves the disconnected app that holds this label",
                     )));
