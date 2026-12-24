@@ -31,7 +31,7 @@ impl Enrolled {
     }
 
     /// The user approves a new app `client_id` there. Returns its App ID.
-    async fn approves(
+    pub(super) async fn approves(
         &self,
         store: &Arc<SqliteStore>,
         client_id: &str,

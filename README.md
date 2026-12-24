@@ -286,7 +286,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   apps, and that nothing was changed yet. `lost` has their client IDs. Once the user
   accepted that, call again with `survey` as `confirmed`; if the account or `lost`
   changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
-  that the user has to connect again. Apps are found by their active Homeserver grants: one
+  that the user has to connect again, also when another app of the same client ID stays
+  connected. Apps are found by their active Homeserver grants: one
   without a grant is revoked too, and neither list can name it. One that stays connected
   without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
   approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.

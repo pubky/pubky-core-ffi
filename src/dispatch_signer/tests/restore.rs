@@ -712,6 +712,39 @@ pub(super) async fn without_a_usable_backup(take_over: bool) {
 }
 
 #[tokio::test]
+async fn a_lost_app_is_named_although_another_one_of_its_client_stays_connected() {
+    on_runtime(async {
+        for take_over in [false, true] {
+            lost_beside_another(take_over).await;
+        }
+    })
+    .await;
+}
+
+async fn lost_beside_another(take_over: bool) {
+    let mut enrolled = Enrolled::new(take_over).await;
+    // The user has the app on two devices. The Dispatch shows the certificate of the second one.
+    let second = enrolled.connect("to.bitkit").await;
+    let certs = enrolled.first.certificates().unwrap();
+    let cert = certs.iter().find(|cert| cert.app_id() == second).unwrap();
+    let cert = serde_json::to_value(cert.signed()).unwrap();
+    enrolled.scripted.dispatch.show_listed_cert(second, cert);
+    let store = enrolled.store("after");
+    let survey = shown(enrolled.key_alone(&store, None).await.1, enrolled.app_id);
+    let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+    assert_eq!(signs.unwrap(), Signs::This);
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "lost").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
+    assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+
+    // Until the user connects it again.
+    assert_eq!(enrolled.restored(&store, "again").await, ["to.bitkit"]);
+    enrolled.approves(&store, "to.bitkit").await.1.unwrap();
+    assert!(enrolled.restored(&store, "connected").await.is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn the_key_alone_restores_at_once_when_the_dispatch_shows_every_certificate() {
     let enrolled = Enrolled::new(false).await;
     let cert = enrolled.first.certificates().unwrap().remove(0);
