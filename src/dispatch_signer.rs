@@ -5804,6 +5804,19 @@ mod tests {
                 .await
         }
 
+        /// Leave an install on `store` whose first enrollment didn't get to the Dispatch.
+        async fn begin_enrolling(&self, store: &Arc<SqliteStore>, keypair: &Keypair) {
+            let mut signer = self.create(store, keypair).await;
+            self.dispatch
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: "/v1/enroll".into(),
+                    after: 0,
+                });
+            signer.resume().await.unwrap_err();
+            assert_eq!(signer.status(), SignerStatus::Enrolling);
+            signer.close().await.unwrap();
+        }
+
         async fn create_over(
             &self,
             store: &Arc<SqliteStore>,

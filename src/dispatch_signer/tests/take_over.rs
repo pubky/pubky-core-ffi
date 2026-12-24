@@ -84,13 +84,7 @@ async fn a_first_enrollment_that_met_another_ones_account_ends_only_in_a_take_ov
     let dir = std::env::temp_dir().join(format!("dispatch-take-over-{}", unix_now_nanos()));
     let ring = open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap();
     // This install's own first enrollment doesn't arrive, and another one enrolls meanwhile.
-    let mut signer = scripted.create(&ring, &keypair).await;
-    scripted.dispatch.fail_next(Fault::Unreachable {
-        path: "/v1/enroll".into(),
-        after: 0,
-    });
-    signer.resume().await.unwrap_err();
-    signer.close().await.unwrap();
+    scripted.begin_enrolling(&ring, &keypair).await;
     let enrolled = Enrolled::on(scripted, keypair, true).await;
 
     // Restoring without the tap of the user changes nothing: before the next approval, which finds

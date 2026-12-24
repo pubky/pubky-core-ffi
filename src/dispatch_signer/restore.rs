@@ -326,8 +326,9 @@ pub(super) async fn restore(
         // Without an account there is no app of one, nor anything left to revoke.
         Ok((Signs::None, _)) => {
             put_apps(RESTORING_NS, store, identity, None)?;
-            if here.is_none() {
-                for client_id in revoking_apps(store, identity)? {
+            let waiting = revoking_apps(store, identity)?;
+            if !waiting.is_empty() && no_account(here, env, keypair).await {
+                for client_id in waiting {
                     let apps = enrolled_apps(store, identity, &client_id)?;
                     finish_unsigned_revocation(store, identity, &client_id, Some(&apps))?;
                 }
@@ -509,6 +510,18 @@ fn unconfirmed(
     let accepted = lost.is_empty() || confirmed == Some(survey.as_str());
     let lost = lost.to_vec();
     (!accepted).then_some(Signs::Losing { lost, survey })
+}
+
+/// Whether [`Signs::None`] means that the identity has no account at all. The signer in `here` that
+/// has yet to enroll it can be left alone before anything was looked up.
+async fn no_account(here: &Option<Signer>, env: &SignerEnv, keypair: &Keypair) -> bool {
+    match here {
+        None => true,
+        Some(signer) => {
+            matches!(has_signed(signer), Ok(false))
+                && matches!(set_up_elsewhere(signer, env, keypair).await, Ok(false))
+        }
+    }
 }
 
 /// Whether the Dispatch that `signer` has yet to enroll the identity at serves its account already.
