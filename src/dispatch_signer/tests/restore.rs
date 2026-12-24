@@ -802,10 +802,16 @@ async fn connected_before_the_restore_finished(resumes: bool) {
 
 #[tokio::test]
 async fn a_lost_app_is_named_until_an_approval_reached_the_one_that_replaces_it() {
-    on_runtime(replaced_without_a_grant()).await;
+    on_runtime(async {
+        for renews in [false, true] {
+            replaced_without_a_grant(renews).await;
+        }
+    })
+    .await;
 }
 
-async fn replaced_without_a_grant() {
+/// The replacement is a new app, or one with another client ID that asks for the lost one's.
+async fn replaced_without_a_grant(renews: bool) {
     let (mut enrolled, survey) = on_two_devices(false).await;
     let (store, identity) = (enrolled.store("after"), enrolled.identity());
     let (signer, _) = enrolled.key_alone(&store, Some(&survey)).await;
@@ -813,11 +819,24 @@ async fn replaced_without_a_grant() {
     assert_eq!(reconnect, ["to.bitkit"]);
 
     let keys = AppKeys::generate().unwrap();
-    let (relay, _) = answering_relay("500 Internal Server Error", |_| {}).await;
-    let (link, hash) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
-    let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+    let link = |client: &str, relay: &str| {
+        let (link, hash) = app_link(&keys, client, &["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", relay);
+        (link, hash)
+    };
+    let keypair = &enrolled.keypair;
     let mut signer = enrolled.open(&store).await.unwrap();
-    let approved = confirm_and_approve(&mut signer, &enrolled.keypair, &store, &link).await;
+    if renews {
+        let (link, _) = link("other.example", &loopback_relay().await.0);
+        let approved = confirm_and_approve(&mut signer, keypair, &store, &link).await;
+        approved.unwrap();
+        join(&enrolled.scripted.dispatch, &keys, &signer);
+        let granted = grant_of("other.example", &keys.app_id_bytes());
+        enrolled.grants.push(granted);
+    }
+    let (relay, _) = answering_relay("500 Internal Server Error", |_| {}).await;
+    let (link, hash) = link("to.bitkit", &relay);
+    let approved = confirm_and_approve(&mut signer, keypair, &store, &link).await;
     let error = approved.unwrap_err().to_string();
     assert!(error.contains("dispatch-pending/retry: "), "{error}");
     signer.close().await.unwrap();
@@ -831,6 +850,37 @@ async fn replaced_without_a_grant() {
     let granted = grant_of("to.bitkit", &keys.app_id_bytes());
     enrolled.grants.push(granted);
     assert!(enrolled.restored(&store, "connected").await.is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_lost_app_is_named_again_when_nobody_took_the_grant_that_was_sent() {
+    on_runtime(replaced_by_an_app_that_never_came()).await;
+}
+
+async fn replaced_by_an_app_that_never_came() {
+    let (mut enrolled, survey) = on_two_devices(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let (signer, _) = enrolled.key_alone(&store, Some(&survey)).await;
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "lost").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
+
+    let (next, approved) = enrolled.approves(&store, "to.bitkit").await;
+    approved.unwrap();
+    // The app may still take it.
+    assert!(enrolled.restored(&store, "sent").await.is_empty());
+    let kept = kept_for_app(&store, &identity, "to.bitkit", &[]).unwrap();
+    let [(hash, _, mut sent)] = <[_; 1]>::try_from(kept).ok().unwrap();
+    sent.saved_at -= PENDING_TTL_SECS;
+    put_pending(&store, &identity, &hash, &sent).unwrap();
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    assert_eq!(enrolled.restored(&store, "expired").await, ["to.bitkit"]);
+
+    // The app had it all the same, and used it only now.
+    enrolled.grants.push(grant_of("to.bitkit", &next));
+    assert!(enrolled.restored(&store, "used").await.is_empty());
     enrolled.end().await;
 }
 

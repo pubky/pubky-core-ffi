@@ -687,23 +687,32 @@ pub(super) fn note_restored(
     keep_lost(store, identity, signer)?;
     let stayed = apps_in(STAYED_NS, store, identity)?.unwrap_or_default();
     let mut unconnected = Vec::new();
+    let mut unanswered = Vec::new();
     for app_id in apps_in(LOST_NS, store, identity)?.unwrap_or_default() {
         // Without a grant the user removed the app since.
         let Some(client_id) = owner(grants, &app_id) else {
             continue;
         };
         let mut known = enrolled_apps(store, identity, client_id)?;
-        known.retain(|other| !stayed.chunks(2).any(|pair| pair == [app_id, *other]));
-        // An approval may never have reached its app. The Homeserver lists a grant once the app used
-        // it, and until then the kept approval says that it was sent.
+        known.retain(|other| {
+            listed.contains(other) && !stayed.chunks(2).any(|pair| pair == [app_id, *other])
+        });
+        // An approval under this client ID may never have reached its app. The Homeserver lists its
+        // grant once the app used it: only that says that the client is connected again.
+        if known.iter().any(|app_id| {
+            let mut grants = grants.iter().filter(|grant| grant.client_id == client_id);
+            grants.any(|grant| grants_record(grant, app_id))
+        }) {
+            continue;
+        }
+        unconnected.push(app_id);
+        // Until then the kept approval says that the grant was sent, and the app may still take it.
         let kept = kept_for_app(store, identity, client_id, &[])?;
-        let sent = |app_id: &[u8; 16]| {
-            let mut own = kept.iter().filter(|(_, own, _)| own == app_id);
-            own.any(|(.., kept)| kept.grant == GrantDelivery::Sent)
-        };
-        known.retain(|other| owner(grants, other).is_some() || sent(other));
-        if !known.iter().any(|app_id| listed.contains(app_id)) {
-            unconnected.push(app_id);
+        let is_sent = kept.iter().any(|(_, app_id, kept)| {
+            known.contains(app_id) && kept.grant == GrantDelivery::Sent && kept.stands(unix_now())
+        });
+        if !is_sent {
+            unanswered.push(app_id);
         }
     }
     let stayed = stayed.chunks(2);
@@ -712,7 +721,7 @@ pub(super) fn note_restored(
     put_apps(LOST_NS, store, identity, Some(&unconnected))?;
     put_apps(STAYED_NS, store, identity, Some(&stayed))?;
     put_apps(RESTORING_NS, store, identity, None)?;
-    Ok(owners(grants, &unconnected))
+    Ok(owners(grants, &unanswered))
 }
 
 /// Name the apps that the recovery revoked also after its own note is gone, and note which others
@@ -769,16 +778,18 @@ fn first_granted<'a>(
     app_id: &[u8; 16],
     issued: std::ops::RangeInclusive<u64>,
 ) -> Option<&'a str> {
-    let named = format!("{}:rw", app_record_path(app_id));
     grants
         .iter()
-        .filter(|grant| issued.contains(&grant.issued_at))
-        .filter(|grant| {
-            let mut capabilities = grant.capabilities.split(',');
-            capabilities.any(|capability| capability == named)
-        })
+        .filter(|grant| issued.contains(&grant.issued_at) && grants_record(grant, app_id))
         .min_by_key(|grant| grant.issued_at)
         .map(|grant| grant.client_id.as_str())
+}
+
+/// Whether `grant` lets its client write the app's record.
+fn grants_record(grant: &GrantInfo, app_id: &[u8; 16]) -> bool {
+    let named = format!("{}:rw", app_record_path(app_id));
+    let mut capabilities = grant.capabilities.split(',');
+    capabilities.any(|capability| capability == named)
 }
 
 /// The clients of these apps, each once. Only active grants are known: an app without one has no

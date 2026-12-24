@@ -493,7 +493,8 @@ pub fn dispatch_resume(
 ///   `other` when another install signs for the identity and nothing was done; or `none` when the
 ///   identity has no Dispatch account, or one that only the next approval sets up;
 /// - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
-///   until the user connects them again;
+///   until the user connects them again. A new approval counts for the hour after it was sent, and
+///   then once the Homeserver lists its grant, which it does when the app used it;
 /// - with `confirm`, `lost`: the client IDs of the apps that would be revoked, and `survey`: pass it
 ///   as `confirmed` once the user accepted that. It is good for exactly what was shown: if the
 ///   account or `lost` changed since, the answer is `confirm` again, with what would be lost now.
