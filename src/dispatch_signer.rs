@@ -2444,7 +2444,8 @@ fn transport_error(error: SdkError) -> TransportError {
 /// Keep the original row for conditional removal after revocation.
 type KeptApp = ([u8; 32], [u8; 16], Pending);
 
-/// The kept approvals for the app `client_id`, and under any client ID those for `app_ids`.
+/// The kept approvals for the app `client_id`, also by its [`unnamed_app`], and under any client ID
+/// those for `app_ids`.
 fn kept_for_app(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -2457,8 +2458,8 @@ fn kept_for_app(
             let kept = kept?;
             let request = EnrollmentRequest::read(&kept.url).ok()?;
             let app_id = request.app_request.body().app_id;
-            (request.auth.client_id == client_id || app_ids.contains(&app_id))
-                .then_some((hash, app_id, kept))
+            let is_its = request.auth.client_id == client_id || unnamed_app(&app_id) == client_id;
+            (is_its || app_ids.contains(&app_id)).then_some((hash, app_id, kept))
         })
         .collect())
 }

@@ -170,3 +170,28 @@ async fn a_new_app_of_a_connected_client_stands_beside_the_one_before_which_can_
     assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
     enrolled.end().await;
 }
+
+#[tokio::test]
+async fn a_new_app_of_a_connected_client_can_be_revoked_alone_before_it_is_signed() {
+    let (enrolled, ring, _) = connected().await;
+    let identity = enrolled.identity();
+    let (keys, (relay, _)) = (AppKeys::generate().unwrap(), loopback_relay().await);
+    let (link, hash) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+    let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+    let signer = enrolled.open(&ring).await.unwrap();
+    confirm(&signer, &ring, &identity, &link).unwrap();
+    signer.close().await.unwrap();
+
+    let second = unnamed_app(&keys.app_id_bytes());
+    let known = enrolled.says_enrolled("ring", &second);
+    let revoked = enrolled.revokes(&ring, &second).await.unwrap();
+    let resumed = enrolled.starts(&ring, enrolled.scripted.env(&ring)).await;
+    assert_eq!((known, revoked, resumed), (true, true, Ok(0)));
+    let kept = kept_approval(&ring, &identity, &hash).unwrap();
+    assert!(kept.is_none());
+    assert!(!enrolled.says_enrolled("ring", &second));
+    assert!(!enrolled.is_published(&keys.app_id_bytes()));
+    assert!(enrolled.is_published(&enrolled.app_id));
+    assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
+    enrolled.end().await;
+}
