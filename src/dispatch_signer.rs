@@ -1144,7 +1144,7 @@ async fn approve_open(
         Some(approved) => approved,
         None => {
             // The user is here and confirmed this request: a fresh review is what they saw.
-            let review = match signer.review(&request.signed, &request.auth) {
+            let review = match review(signer, store, identity, request, &earlier, pieces).await? {
                 Ok(review) => review,
                 Err(error) => {
                     let refusal = drop_refused(signer, store, identity, request, &earlier, error)?;
@@ -1368,15 +1368,51 @@ async fn held_claim(
     if !signer.holds_claim(hash).map_err(signer_error)? {
         return Ok(None);
     }
-    if let Err(error) = signer.complete_removals().await {
-        let Some(code) = stopped_for_user(signer, &error) else {
-            return Err(signer_error(error));
-        };
-        kept.retire_claim(store, identity, request, pieces)?;
-        forget_unsigned(signer, store, identity, request)?;
-        return Err(refused(code, &format!("signer: {error}")));
-    }
+    finish_removals(signer, store, identity, request, kept, pieces).await?;
     signer.approved(hash).map_err(signer_error)
+}
+
+/// Remove the apps that left or were revoked, which reads the Dispatch again. `kept` ends when the
+/// signer stops for the user.
+async fn finish_removals(
+    signer: &mut Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+    kept: &Pending,
+    pieces: &mut Abandoned,
+) -> Result<(), PubkyCoreError> {
+    let Err(error) = signer.complete_removals().await else {
+        return Ok(());
+    };
+    let Some(code) = stopped_for_user(signer, &error) else {
+        return Err(signer_error(error));
+    };
+    kept.retire_claim(store, identity, request, pieces)?;
+    forget_unsigned(signer, store, identity, request)?;
+    Err(refused(code, &format!("signer: {error}")))
+}
+
+/// The signer's review of `request`. An app that left by itself, as when the user unlinked the pubky
+/// in it, holds its label until the signer removed it: that is done first when an app holds the
+/// label that isn't being disconnected here.
+async fn review(
+    signer: &mut Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+    kept: &Pending,
+    pieces: &mut Abandoned,
+) -> Result<Result<AppReview, SignerError>, PubkyCoreError> {
+    let review = signer.review(&request.signed, &request.auth);
+    let Err(SignerError::Refused(Refusal::ScopeTaken { app_id, .. })) = &review else {
+        return Ok(review);
+    };
+    if let LabelHolder::Leaving(_) = label_holder(store, identity, app_id)? {
+        return Ok(review);
+    }
+    finish_removals(signer, store, identity, request, kept, pieces).await?;
+    Ok(signer.review(&request.signed, &request.auth))
 }
 
 /// Sign and deliver one kept approval whose grant hasn't gone out. `Ok(false)` when it was
@@ -1406,7 +1442,7 @@ async fn resume_one(
             )));
         }
         None => {
-            let review = match signer.review(&request.signed, &request.auth) {
+            let review = match review(signer, store, identity, request, &kept, pieces).await? {
                 Ok(review) => review,
                 Err(error) => {
                     // A newer renewal went through since: whatever refuses this one is no news.
@@ -6937,6 +6973,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_app_that_left_holds_no_label_against_the_next_one() {
+        // The user approves the next one, or a resume goes on with it.
+        for resumes in [false, true] {
+            let mut shop = ConnectedShop::new().await;
+            let [fake, back] = [(); 2].map(|()| pubky_dispatch_core::keys::AppKeys::generate());
+            let fake = shop.link_of(&fake.unwrap(), "fake.example");
+            let error = shop.approve(&fake).await.unwrap_err();
+            assert!(
+                error.contains("dispatch-refused/label-taken: shop.example"),
+                "{error}"
+            );
+            // The user unlinks the pubky in the shop and links it again, which makes new keys.
+            let (back, dispatch) = (back.unwrap(), &shop.scripted.dispatch);
+            let left = shop.keys.app_id_bytes();
+            dispatch.leave(left).unwrap();
+            let link = shop.link_of(&back, "shop.example");
+            if resumes {
+                confirm(&shop.signer, &shop.store, &shop.identity, &link).unwrap();
+            } else {
+                // The Dispatch can't be asked whether the app is still there.
+                dispatch.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: "/apps".into(),
+                    after: 0,
+                });
+                let error = shop.approve(&link).await.unwrap_err();
+                assert!(error.contains("dispatch-pending/retry: "), "{error}");
+                shop.approve(&link).await.unwrap();
+            }
+            assert_eq!(shop.resume().await, Ok(u32::from(resumes)));
+            let doc = shop.scripted.dispatch.identity_doc().unwrap();
+            assert!(doc.listed_cert(&left).is_none());
+            assert!(doc.listed_cert(&back.app_id_bytes()).is_some());
+            assert_eq!(shop.enrolled(), ["shop.example"]);
+            shop.close().await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_taken_label_names_the_client_id_its_app_is_connected_with() {
         let mut shop = ConnectedShop::new().await;
         let renewal = shop.link("a.example");
@@ -7156,17 +7230,22 @@ mod tests {
         let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
         let taken = shop.link_of(&keys, "other.example");
         confirm(&shop.signer, &shop.store, &shop.identity, &taken).unwrap();
-        // The signer's own work after it can't reach the Dispatch.
-        let unreachable = pubky_dispatch_client::testing::Fault::Unreachable {
+        let unreachable = |after| pubky_dispatch_client::testing::Fault::Unreachable {
             path: "/apps".into(),
-            after: 0,
+            after,
         };
-        shop.scripted.dispatch.fail_next(unreachable);
+        // The Dispatch can't be asked whether the app that holds the label left.
+        shop.scripted.dispatch.fail_next(unreachable(0));
+        let error = shop.resume().await.unwrap_err();
+        assert!(error.contains("dispatch-pending/retry: "), "{error}");
+        // The signer's own work after that can't reach it.
+        shop.scripted.dispatch.fail_next(unreachable(1));
         let error = shop.resume().await.unwrap_err();
         assert!(
             error.contains("dispatch-refused/label-taken: shop.example"),
             "{error}"
         );
+        assert_eq!(shop.scripted.dispatch.unreached_bodies().len(), 2);
         shop.close().await;
     }
 
