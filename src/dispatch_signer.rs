@@ -8065,11 +8065,7 @@ mod tests {
         let scripted = Scripted::new(&keypair);
         let mut signer = scripted.create(&here, &keypair).await;
         let (relay, _) = loopback_relay().await;
-        // Nothing listens there any more.
-        let closed = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}/inbox/", listener.local_addr().unwrap())
-        };
+        let (failing, _) = answering_relay("500 Internal Server Error", |_| {}).await;
         let link = |client: &str, relay: &str| {
             let (link, hash) = client_link(client, &["paykit_pay", "paykit_contacts"]);
             let link = link.replace("https://httprelay.pubky.app/inbox/", relay);
@@ -8080,7 +8076,7 @@ mod tests {
             .await
             .unwrap();
         // Signed, and stopped on the way to the relay.
-        let (interrupted, hash) = link("to.bitkit", &closed);
+        let (interrupted, hash) = link("to.bitkit", &failing);
         confirm_and_approve(&mut signer, &keypair, &here, &interrupted)
             .await
             .unwrap_err();
