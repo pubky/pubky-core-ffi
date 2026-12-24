@@ -150,3 +150,23 @@ async fn an_older_identity_json_takes_no_app_off_the_list() {
     assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
     enrolled.end().await;
 }
+
+/// The user unlinked the pubky while the app was offline, or has the app on two phones: nothing in the
+/// request tells which.
+#[tokio::test]
+async fn a_new_app_of_a_connected_client_stands_beside_the_one_before_which_can_be_revoked_alone() {
+    let (enrolled, ring, _) = connected().await;
+    let identity = enrolled.identity();
+    let (second, approved) = enrolled.approves(&ring, "to.bitkit").await;
+    approved.unwrap();
+    assert!(enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&second));
+    assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
+
+    let first = unnamed_app(&enrolled.app_id);
+    assert!(enrolled.revokes(&ring, &first).await.unwrap());
+    assert!(!enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&second));
+    let known = enrolled_apps(&ring, &identity, "to.bitkit").unwrap();
+    assert_eq!(known, [second]);
+    assert_eq!(enrolled.lists("ring"), ["shop.example", "to.bitkit"]);
+    enrolled.end().await;
+}

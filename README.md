@@ -291,6 +291,9 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   `dispatch_revoke_app` takes that entry in place of a client ID, also after that. When the
   app gets a grant meanwhile, `dispatch_revoke_app` with its client ID finds it as well. An app
   whose own client ID starts with `dispatch-app:` is refused with `link`.
+- An approval never replaces another app of the same client ID: the user can have the app on two
+  phones. `dispatch_revoke_app` with the client ID revokes both, and with `dispatch-app:<App ID>`,
+  the `app_id` of the review, that one alone.
 - A host that learned the client ID of such an entry from the app itself, for example because
   it runs on the same device, saves it with `dispatch_name_app`. One revocation then covers every
   app of that client ID. `false` means that nothing changed: this device doesn't know the App ID or
