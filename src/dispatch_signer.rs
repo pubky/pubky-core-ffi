@@ -1377,6 +1377,8 @@ async fn approve_open(
     let resumed = match (resumed, signer.status()) {
         // Another install took over earlier: the signer has nothing to resume then.
         (Ok(()), SignerStatus::ManagedBy { install }) => Err(SignerError::NotNamed { install }),
+        // Nor when the Dispatch refused its start of a lost account.
+        (Ok(()), SignerStatus::RecoveryRefused { .. }) => Err(Refusal::Recovering.into()),
         (resumed, _) => resumed,
     };
     if let Err(error) = resumed {

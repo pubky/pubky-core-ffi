@@ -1306,6 +1306,34 @@ async fn an_approval_ends_with_a_start_that_was_refused() {
 }
 
 #[tokio::test]
+async fn an_approval_ends_when_the_dispatch_refused_the_start_for_good() {
+    on_runtime(async {
+        let (enrolled, ring) = Enrolled::on_ring().await;
+        let lost = enrolled.lose(Lost::ForGood);
+        enrolled.scripted.dispatch.fail_next(Fault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        });
+        let env = enrolled.scripted.env(&ring);
+        enrolled.tap_fails(&ring, env, "refused").await;
+        let earlier = enrolled.keeps(&ring).await;
+        for _ in 0..2 {
+            let (_, approved) = enrolled.approves(&ring, "late.example").await;
+            let error = approved.unwrap_err().to_string();
+            assert!(error.contains(ACCOUNT_LOST), "{error}");
+            let kept = pending(&ring, &enrolled.identity()).unwrap();
+            let kept: Vec<_> = kept.into_iter().map(|(hash, _)| hash).collect();
+            assert_eq!(kept, [earlier]);
+        }
+        enrolled.tap_signs(&ring, lost + 2, "again").await;
+        enrolled.approves(&ring, "late.example").await.1.unwrap();
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_revocation_says_that_another_device_started_the_account() {
     on_runtime(async {
         let (enrolled, ring) = Enrolled::overtaken().await;
