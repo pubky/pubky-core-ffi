@@ -447,15 +447,14 @@ pub fn dispatch_approve_request(
                     return Err(error);
                 }
             };
-        // An approval doesn't need the restore finished: what fails here, the next resume does.
         let grants = async || active_grants(&home).await;
         let env = signer_env(&store, &home)?;
-        let _ = finish_restored(&store, &env, &keypair, &mut signer, grants).await;
-        let outcome = approve_open(
+        let outcome = approve_after_restore(
             &mut signer,
+            &env,
             &keypair,
             &store,
-            &identity,
+            grants,
             &request,
             &dispatch_origin,
             pieces,
@@ -1263,6 +1262,36 @@ fn first_to_enroll(
     Ok(kept_approval(store, identity, &request.hash)?
         .filter(|kept| kept.is_live(unix_now()))
         .map(|kept| (request, kept)))
+}
+
+/// Finish an interrupted restore or take-over, and then the approval of `request`
+/// ([`approve_open`]).
+#[allow(clippy::too_many_arguments)]
+async fn approve_after_restore(
+    signer: &mut Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+    store: &Arc<SqliteStore>,
+    grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
+    request: &EnrollmentRequest,
+    shown: &str,
+    pieces: &mut Abandoned,
+) -> Result<(), PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    // An approval doesn't need the restore finished: what fails here, the next resume does.
+    let restored = finish_restored(store, env, keypair, signer, grants).await;
+    // But everything waits for the start of a lost account, and one that was refused for the user.
+    // An answer that the app has, or may have, stays.
+    if is_starting(signer) && restored.as_ref().is_err_and(is_refusal) {
+        let kept = kept_approval(store, identity, &request.hash).map_err(pending_error)?;
+        if let Some(kept) = kept.filter(|kept| kept.grant == GrantDelivery::Unsent) {
+            kept.retire_claim(store, identity, request, pieces)
+                .map_err(pending_error)?;
+            forget_unsigned(signer, store, identity, request)?;
+            return restored;
+        }
+    }
+    approve_open(signer, keypair, store, identity, request, shown, pieces).await
 }
 
 async fn approve_open(

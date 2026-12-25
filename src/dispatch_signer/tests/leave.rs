@@ -40,9 +40,33 @@ impl Enrolled {
         let (link, _) = app_link(&keys, client_id, &["paykit_pay", "paykit_contacts"]);
         let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
         let mut signer = self.open(store).await.unwrap();
-        let approved = confirm_and_approve(&mut signer, &self.keypair, store, &link).await;
+        let approved = self.confirms(store, &mut signer, &link).await;
         let closed = close_signer(signer, store, &self.identity(), approved).await;
         (keys.app_id_bytes(), closed)
+    }
+
+    /// What [`dispatch_approve_request`] does with the signer it opened, once the user confirmed
+    /// the review of `link`.
+    async fn confirms(
+        &self,
+        store: &Arc<SqliteStore>,
+        signer: &mut Signer,
+        link: &str,
+    ) -> Result<(), PubkyCoreError> {
+        let shown = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+        let (env, grants) = (self.scripted.env(store), async || Ok(self.grants.clone()));
+        let request = confirm(signer, store, &self.identity(), link)?;
+        approve_after_restore(
+            signer,
+            &env,
+            &self.keypair,
+            store,
+            grants,
+            &request,
+            shown,
+            &mut Vec::new(),
+        )
+        .await
     }
 
     fn is_published(&self, app_id: &[u8; 16]) -> bool {

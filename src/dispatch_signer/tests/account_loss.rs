@@ -140,6 +140,19 @@ impl Enrolled {
         named
     }
 
+    /// [`Enrolled::on_ring`], where the start of the lost account never arrived. Another device
+    /// started it since.
+    async fn overtaken() -> (Self, Arc<SqliteStore>) {
+        let (enrolled, ring) = Self::on_ring().await;
+        let lost = enrolled.lose(Lost::ForGood);
+        enrolled.scripted.dispatch.fail_next(unsent("/v1/enroll"));
+        let env = enrolled.scripted.env(&ring);
+        enrolled.tap_fails(&ring, env, "never arrived").await;
+        let new = enrolled.store("new");
+        enrolled.tap_signs(&new, lost + 1, "faster").await;
+        (enrolled, ring)
+    }
+
     /// What the next run of the install on `store` answers.
     async fn runs(&self, store: &Arc<SqliteStore>) -> Result<u32, String> {
         let mut signer = self.open(store).await.unwrap();
@@ -850,6 +863,28 @@ async fn a_start_waits_once_the_operator_may_bring_the_account_back() {
             assert_eq!(enrolled.runs(&ring).await, Ok(0), "{label}");
             enrolled.end().await;
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_approval_ends_with_a_start_that_was_refused() {
+    on_runtime(async {
+        let (enrolled, ring) = Enrolled::overtaken().await;
+        let earlier = enrolled.keeps(&ring).await;
+        for (is_lost, code) in [(false, "/other-signer: "), (true, ACCOUNT_LOST)] {
+            if is_lost {
+                enrolled.lose(Lost::ForGood);
+            }
+            let (_, approved) = enrolled.approves(&ring, "late.example").await;
+            let error = approved.unwrap_err().to_string();
+            assert!(error.contains(code), "{error}");
+            // The next run names the others that end.
+            let kept = pending(&ring, &enrolled.identity()).unwrap();
+            let kept: Vec<_> = kept.into_iter().map(|(hash, _)| hash).collect();
+            assert_eq!(kept, [earlier], "{code}");
+        }
+        enrolled.end().await;
     })
     .await;
 }
