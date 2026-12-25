@@ -26,7 +26,7 @@ enum Back {
     /// Another Dispatch, where the account was created at another time.
     Dispatch(Before),
     /// The same account at that version.
-    Version(IdentityDoc),
+    Version(Box<IdentityDoc>),
 }
 
 const ACCOUNT_LOST: &str = "dispatch-refused/account-lost: ";
@@ -110,7 +110,7 @@ impl Enrolled {
                 let replaced = dispatch.identity_doc().unwrap();
                 dispatch.set_back_to(&doc);
                 self.scripted.clock.advance_ms(1_000);
-                Back::Version(replaced)
+                Back::Version(Box::new(replaced))
             }
         }
     }
@@ -1645,7 +1645,7 @@ async fn a_restored_start_writes_nothing_once_the_account_is_back() {
                     let ring = enrolled.store("ring");
                     assert!(enrolled.restored(&ring, &label).await.is_empty());
                     let before = match in_place {
-                        true => enrolled.brings(Back::Version(earlier)),
+                        true => enrolled.brings(Back::Version(Box::new(earlier))),
                         false => Back::Dispatch(enrolled.starts_empty()),
                     };
                     enrolled.tap_signs(&ring, 2, &label).await;
