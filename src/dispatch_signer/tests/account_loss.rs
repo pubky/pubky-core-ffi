@@ -1033,6 +1033,9 @@ async fn what_was_kept_at_the_loss_ends_or_goes_on_after_the_start() {
         let ended = resumed_approvals(&ring, &identity, open, tried);
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].outcome, DispatchApprovalOutcome::Dropped);
+        // It found out itself that the account is lost.
+        let error = ended[0].error.as_ref().unwrap();
+        assert!(error.contains(ACCOUNT_LOST), "{error}");
         assert!(kept_approval(&ring, &identity, &hash).unwrap().is_none());
         let refused = confirm_and_approve(&mut signer, keypair, &ring, &link).await;
         let refused = refused.unwrap_err().to_string();

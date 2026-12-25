@@ -263,8 +263,9 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   - `pending`: a later call goes on with it.
   - `unconfirmed`: the app may have its grant, as below. Every call within its hour says so.
   - `dropped`: it ended, and only this call says so. The user signs in from the app again,
-    whatever the reason was. `error` says why. It is `null` when the hour was over, or when
-    the signer stopped for all of them, which `due` says.
+    whatever the reason was. `error` says why, and it is `null` when the hour was over. When
+    the signer stopped for all of them, `due` says why, and `error` is `null` or has the same
+    code, such as `account-lost`: what that asks of the user comes first.
 
   `due` says why the other work isn't done: a revocation, a restore or the signer's own. It is
   `null` once that is done. `error` and `due` start with the codes of this list, such as

@@ -270,7 +270,8 @@ pub struct DispatchResumedApproval {
     pub outcome: DispatchApprovalOutcome,
     /// Why it was dropped or still waits, where that is known: the details of an error, with the
     /// same codes. `None` for one that was dropped because its hour was over, or together with the
-    /// others because the signer stopped, which [`DispatchResumed::due`] says.
+    /// others because the signer stopped, which [`DispatchResumed::due`] says. The one that found
+    /// that out can have the same code.
     pub error: Option<String>,
 }
 
