@@ -14,7 +14,9 @@ use super::restore::{
     close_any, grant_of, no_backup, offline, on_runtime, restore, shown, Enrolled, Failed, Read,
 };
 use super::*;
-use crate::dispatch_signer::restore::{note_restored, unfinished, Replaces, Signs};
+use crate::dispatch_signer::restore::{
+    note_restored, put_apps, unfinished, Replaces, Signs, RESTORING_NS,
+};
 
 /// A Dispatch and the way to it.
 type Before = (Arc<ScriptedDispatch>, Arc<MockTransport>);
@@ -1138,17 +1140,30 @@ async fn no_start_locks_the_devices_out_of_the_account_that_the_operator_brought
 #[tokio::test]
 async fn a_start_stops_in_every_call_once_the_account_is_back() {
     on_runtime(async {
-        for call in ["take over", "set up again", "run", "approve", "revoke"] {
+        // Also without the note of the call that started it.
+        for (call, noted) in [
+            ("take over", true),
+            ("set up again", true),
+            ("run", true),
+            ("run", false),
+            ("approve", true),
+            ("approve", false),
+            ("revoke", true),
+            ("revoke", false),
+        ] {
             let (mut enrolled, ring) = Enrolled::on_ring().await;
             let generation = enrolled.generation().unwrap();
             let named = enrolled.named().await;
             // The signer goes on with it by writing the backup.
             let before = enrolled.is_cut_off(&ring, Sent::Backup, false, call).await;
             enrolled.is_back(before);
+            if !noted {
+                put_apps(RESTORING_NS, &ring, &enrolled.identity(), None).unwrap();
+            }
             let stands = enrolled.stands();
             // Also when the Dispatch can't be asked just before.
             for asked in [false, true] {
-                let label = format!("{call}, asked: {asked}");
+                let label = format!("{call}, noted: {noted}, asked: {asked}");
                 if !asked {
                     enrolled.scripted.dispatch.fail_next(unsent("/"));
                 }
@@ -1235,6 +1250,111 @@ async fn a_start_at_a_dispatch_that_went_back_goes_on_after_a_cut_off() {
 }
 
 #[tokio::test]
+async fn a_start_at_a_dispatch_that_went_back_stops_once_another_device_signed() {
+    on_runtime(async {
+        // The first device to sign has a start under way, or one that never signed.
+        for (sent, signed) in [
+            (Sent::Enrollment, true),
+            (Sent::Backup, true),
+            (Sent::Enrollment, false),
+            (Sent::Version, false),
+        ] {
+            let label = format!("{sent:?}, signed: {signed}");
+            let enrolled = Enrolled::new(true).await;
+            let dispatch = &enrolled.scripted.dispatch;
+            let earlier = dispatch.identity_doc().unwrap();
+            let (ring, new) = (enrolled.store("ring"), enrolled.store("new"));
+            assert!(enrolled.restored(&ring, &label).await.is_empty());
+            let newest = dispatch.identity_doc().unwrap();
+            dispatch.set_back_to(&earlier);
+            enrolled.scripted.clock.advance_ms(1_000);
+            let (store, other) = if signed { (ring, new) } else { (new, ring) };
+            enrolled.fails_to_send(&store, sent, false, &label).await;
+            dispatch.set_back_to(&newest);
+
+            // The other one takes over, and its backup doesn't arrive, or it connects an app.
+            if signed {
+                let is_unsent = |path: &str| (path == SIGNER_BACKUP_PATH).then_some(Failed::Unsent);
+                let env = enrolled.env(&other, |_| None, is_unsent);
+                close_any(enrolled.tap(&other, env).await.0).await;
+            } else {
+                enrolled.approves(&other, "late.example").await.1.unwrap();
+            }
+            let served = dispatch.identity_doc().unwrap();
+            assert!(served.version() > newest.version(), "{label}");
+            let stands = enrolled.stands();
+            let error = enrolled.runs(&store).await.unwrap_err();
+            let code = if signed { RESTORE } else { "/other-signer: " };
+            assert!(error.contains(code), "{label}: {error}");
+            assert!(enrolled.stands() == stands, "{label}");
+            if signed {
+                assert!(!enrolled.gets_past(&store, &label).await, "{label}");
+                assert_eq!(enrolled.runs(&other).await, Ok(0), "{label}");
+            }
+            enrolled
+                .tap_signs(&store, newest.generation(), &label)
+                .await;
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_take_over_ends_a_start_only_while_the_backup_names_the_device_that_signed() {
+    on_runtime(async {
+        for (sent, gone) in [
+            (Sent::Enrollment, true),
+            (Sent::Enrollment, false),
+            (Sent::Backup, true),
+            (Sent::Backup, false),
+        ] {
+            // The backup is gone after so many reads, or it is the one from before again.
+            for reads in 0.. {
+                let label = format!("{sent:?}, gone: {gone}, after {reads} reads");
+                let (mut enrolled, ring) = Enrolled::on_ring().await;
+                let generation = enrolled.generation().unwrap();
+                let earlier = (!gone).then(|| enrolled.stands()[1].clone().unwrap());
+                let before = enrolled.is_cut_off(&ring, sent, false, &label).await;
+                enrolled.is_back(before);
+                let new = enrolled.store("new");
+                let is_unsent = |path: &str| (path == IDENTITY_PATH).then_some(Failed::Unsent);
+                let env = enrolled.env(&new, |_| None, is_unsent);
+                close_any(enrolled.tap(&new, env).await.0).await;
+
+                let stands = enrolled.stands();
+                let left = Arc::new(AtomicUsize::new(reads));
+                let counts = left.clone();
+                let read = move |path: &str| -> Option<Read> {
+                    let counts = (path == SIGNER_BACKUP_PATH).then_some(&counts)?;
+                    let left = counts.load(Ordering::Relaxed);
+                    counts.store(left.saturating_sub(1), Ordering::Relaxed);
+                    (left == 0).then(|| Ok(earlier.clone()))
+                };
+                let env = enrolled.env(&ring, read, |_| None);
+                let (here, signs) = enrolled.tap(&ring, env).await;
+                close_any(here).await;
+                let signs = signs.map_err(|error| error.to_string());
+                if signs != Ok(Signs::This) {
+                    assert!(enrolled.stands() == stands, "{label}: {signs:?}");
+                }
+                assert_eq!(
+                    enrolled.generation(),
+                    Some(generation),
+                    "{label}: {signs:?}"
+                );
+                enrolled.tap_signs(&ring, generation, &label).await;
+                enrolled.end().await;
+                if left.load(Ordering::Relaxed) > 0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_start_stops_until_the_backup_names_the_device_that_took_over_since() {
     on_runtime(async {
         let unsent: [&[&str]; 3] = [
@@ -1290,6 +1410,60 @@ impl Transport for CutOff {
             _ => self.real.send(request),
         }
     }
+}
+
+/// The way to a Dispatch in whose place its operator has another one after `left` requests.
+struct Replaced {
+    first: Arc<dyn Transport>,
+    then: Arc<dyn Transport>,
+    left: AtomicUsize,
+}
+
+impl Transport for Replaced {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let left = self.left.load(Ordering::Relaxed);
+        self.left.store(left.saturating_sub(1), Ordering::Relaxed);
+        match left {
+            0 => self.then.send(request),
+            _ => self.first.send(request),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_start_is_not_made_again_for_an_account_that_comes_back_during_it() {
+    on_runtime(async {
+        for requests in 0.. {
+            let label = format!("after {requests} requests");
+            let (mut enrolled, ring) = Enrolled::on_ring().await;
+            let new = enrolled.store("new");
+            let sent = Sent::Enrollment;
+            let before = enrolled.is_cut_off(&new, sent, false, &label).await;
+            let first = enrolled.is_back(before).1;
+            let mut env = enrolled.scripted.env(&new);
+            env.transport = Arc::new(Replaced {
+                first,
+                then: env.transport.clone(),
+                left: AtomicUsize::new(requests),
+            });
+            let stands = enrolled.stands();
+            let (here, signs) = enrolled.tap(&new, env).await;
+            close_any(here).await;
+            // It arrived before that.
+            if enrolled.stands() != stands {
+                enrolled.end().await;
+                break;
+            }
+            let error = signs.unwrap_err().to_string();
+            assert!(!error.contains(ACCOUNT_LOST), "{label}: {error}");
+            let error = enrolled.runs(&new).await.unwrap_err();
+            assert!(error.contains(RESTORE), "{label}: {error}");
+            assert!(enrolled.stands() == stands, "{label}");
+            assert_eq!(enrolled.runs(&ring).await, Ok(0), "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

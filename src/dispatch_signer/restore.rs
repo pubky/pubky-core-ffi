@@ -169,7 +169,9 @@ pub(super) async fn finish_restored(
     grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
 ) -> Result<(), PubkyCoreError> {
     let identity = &keypair.public_key().z32();
-    if !restoring(store, identity, signer)? {
+    // A start of a lost account goes on only here, also without a note: the backup of an install
+    // that had one under way brings it too.
+    if !is_starting(signer) && !restoring(store, identity, signer)? {
         return Ok(());
     }
     let resumed = go_on(signer, env, store, keypair, true).await?;
@@ -536,11 +538,12 @@ async fn past_a_loss(
     let Ok(account) = account(here.as_ref(), env, keypair).await else {
         return Err(error);
     };
-    let is_replaced = match (&account, here.as_ref()) {
+    let (is_replaced, is_back) = match (&account, here.as_ref()) {
         (Some(account), Some(signer)) if begun.starts => {
-            account.is_replaced(signer).map_err(signer_error)?
+            let is_replaced = account.is_replaced(signer).map_err(signer_error)?;
+            (is_replaced, account.is_back(signer).map_err(signer_error)?)
         }
-        _ => false,
+        _ => (false, false),
     };
     let is_lost = account.as_ref().and_then(|account| account.lost.as_ref());
     // Every app is cut off until a lost account starts again, and one that nobody has the
@@ -564,13 +567,17 @@ async fn past_a_loss(
         }
         // Another install signs since this one's start, and its apps are connected.
         (None, _, Some(_)) if !matches!(replaces, Replaces::Any) => return Ok(Signs::Other),
-        // Only the backup has the signer give its start up. Without it a later one goes on.
+        // Only the backup has the signer give its start up. Without it a later one goes on, unless
+        // the Dispatch has the account from before the start.
+        (None, _, Some(_)) if is_back && !is_replaced => {
+            let why = "the Dispatch has the account from before its start back";
+            return Err(refused(REFUSED_RESTORE, why));
+        }
         (None, _, Some(origin)) if !is_replaced => (origin, 0),
         (None, _, start) if by_user => {
             let goes_on = match (start, here.as_mut()) {
-                (Some(origin), Some(signer)) => {
-                    let given_up = give_up_start(signer, &origin).await;
-                    given_up.map_err(restore_error)?;
+                (Some(_), Some(signer)) => {
+                    give_up_start(signer).await.map_err(restore_error)?;
                     begun.starts = false;
                     true
                 }
@@ -590,22 +597,23 @@ async fn past_a_loss(
     let stops = |survey: &KeyRecoverySurvey, lost: &[[u8; 16]]| {
         // Another one may have started it since.
         if !may_replace(replaces, own, survey.signer) {
-            return Some(Signs::Other);
+            return Ok(Some(Signs::Other));
         }
         let started = survey.generation > lost_at;
         let losing = started.then(|| unconfirmed(survey, lost, grants, confirmed));
-        losing.flatten()
+        let losing = losing.flatten();
+        if let (None, Some(account)) = (&losing, &account) {
+            account.note_start(store, &keypair.public_key().z32())?;
+        }
+        Ok(losing)
     };
-    if let Some(account) = &account {
-        account.note_start(store, &keypair.public_key().z32())?;
-    }
     start_again(here, env, store, keypair, &origin, stops, begun).await
 }
 
 /// Start the account again at its Dispatch `origin`, one generation on (Dispatch spec 12.6). Once
 /// the signer's records have the start, [`Signer::resume`] finishes it, in whichever call.
 ///
-/// Nothing is written when `stops` has an answer for the account as it is now and the apps that
+/// Nothing is started when `stops` has an answer for the account as it is now and the apps that
 /// nobody has the certificate of.
 async fn start_again(
     here: &mut Option<Signer>,
@@ -613,7 +621,7 @@ async fn start_again(
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
     origin: &str,
-    stops: impl FnOnce(&KeyRecoverySurvey, &[[u8; 16]]) -> Option<Signs>,
+    stops: impl FnOnce(&KeyRecoverySurvey, &[[u8; 16]]) -> Result<Option<Signs>, PubkyCoreError>,
     begun: &mut Begun,
 ) -> Result<Signs, PubkyCoreError> {
     let identity = &keypair.public_key().z32();
@@ -621,7 +629,7 @@ async fn start_again(
     let survey = Signer::survey_provider_loss_with_key(env.clone(), keyring(keypair)?, origin);
     let survey = survey.await.map_err(restore_error)?;
     let lost = lost_in(&survey);
-    if let Some(signs) = stops(&survey, &lost) {
+    if let Some(signs) = stops(&survey, &lost)? {
         return Ok(signs);
     }
     put_apps(RESTORING_NS, store, identity, Some(&lost))?;
