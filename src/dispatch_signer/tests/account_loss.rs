@@ -439,19 +439,24 @@ async fn an_account_that_is_lost_once_more_during_its_start_starts_again() {
             (answer_lost("/v1/enroll"), false),
             (unsent("/identity"), true),
             (unsent("/identity"), false),
+            (answer_lost("/identity"), true),
+            (answer_lost("/identity"), false),
         ] {
             let label = format!("{fault:?}, known: {known}");
             let (enrolled, ring) = Enrolled::on_ring().await;
             let lost = enrolled.lose(Lost::ForGood);
             let dispatch = &enrolled.scripted.dispatch;
+            let arrived = matches!(&fault, Fault::LoseAnswer { path } if path == "/identity");
             dispatch.fail_next(fault);
             let env = enrolled.scripted.env(&ring);
             let error = enrolled.tap_fails(&ring, env, &label).await;
             assert!(error.contains(RETRY), "{label}: {error}");
 
             dispatch.lose_account();
-            if !known {
-                dispatch.lose_mark();
+            match known {
+                true if arrived => dispatch.retire(lost + 1),
+                true => {}
+                false => dispatch.lose_mark(),
             }
             enrolled.scripted.clock.advance_ms(1_000);
             let sent = enrolled.enrollments();
