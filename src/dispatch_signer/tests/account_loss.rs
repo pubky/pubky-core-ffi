@@ -474,6 +474,31 @@ async fn a_tap_goes_on_past_an_alarm_that_is_over() {
 }
 
 #[tokio::test]
+async fn a_tap_that_was_cut_off_while_it_cleared_an_alarm_goes_on() {
+    on_runtime(async {
+        // Which of the tap's three reads of the Dispatch's copy fails.
+        for after in 0..3 {
+            let (enrolled, ring) = Enrolled::on_ring().await;
+            let dispatch = &enrolled.scripted.dispatch;
+            let newest = dispatch.identity_doc().unwrap();
+            dispatch.lose_identity();
+            enrolled.runs(&ring).await.unwrap_err();
+            dispatch.set_back_to(&newest);
+            dispatch.fail_next(Fault::Unreachable {
+                path: "/apps".into(),
+                after,
+            });
+            let (here, first) = enrolled.tap(&ring, enrolled.scripted.env(&ring)).await;
+            close_any(here).await;
+            let label = format!("{after}: {first:?}");
+            enrolled.tap_signs(&ring, newest.generation(), &label).await;
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_first_set_up_that_was_not_finished_is_no_loss() {
     let keypair = Keypair::random();
     let scripted = Scripted::new(&keypair);

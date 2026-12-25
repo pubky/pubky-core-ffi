@@ -566,7 +566,8 @@ async fn start_again(
 }
 
 /// Clear the alarms that the signer in `here` holds about copies of `identity.json`, which stop it.
-/// Returns whether there were any. One that the Dispatch's copy raises again is the error.
+/// Returns whether there were any, also when an earlier call cleared them and was cut off before it
+/// read the Dispatch's copy again. One that this copy raises again is the error.
 async fn clear_alarms(here: &mut Option<Signer>) -> Result<bool, PubkyCoreError> {
     let Some(signer) = here else {
         return Ok(false);
@@ -578,6 +579,10 @@ async fn clear_alarms(here: &mut Option<Signer>) -> Result<bool, PubkyCoreError>
             Alert::Rollback { .. } | Alert::Equivocation { .. }
         )
     });
+    if alarms.is_empty() && signer.status() == SignerStatus::Alarm {
+        signer.run_due().await.map_err(restore_error)?;
+        return Ok(true);
+    }
     for told in &alarms {
         signer.clear_alert(told).await.map_err(restore_error)?;
     }
