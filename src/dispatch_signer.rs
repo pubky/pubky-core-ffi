@@ -534,7 +534,8 @@ async fn resume_all(
             for client_id in revoking_apps(store, identity)? {
                 finish_unsigned_revocation(store, identity, &client_id, None)?;
             }
-            let Some((request, kept)) = first_to_enroll(store, identity, None, pieces)? else {
+            let Some((request, kept)) = first_to_enroll(store, identity, None, tried, pieces)?
+            else {
                 return Ok(());
             };
             match open_or_create(store, keypair, &home, &request, &kept, pieces).await {
@@ -1213,11 +1214,12 @@ fn has_signed(signer: &Signer) -> Result<bool, SignerError> {
 
 /// The kept approval a first enrollment goes on for: within its hour, of an app the user didn't
 /// revoke, at the Dispatch its review showed, which is the one `signer` was created for. Those
-/// that no longer can are dropped.
+/// that no longer can are dropped, and the reason is added to `tried`.
 fn first_to_enroll(
     store: &Arc<SqliteStore>,
     identity: &str,
     signer: Option<&Signer>,
+    tried: &mut Vec<Tried>,
     pieces: &mut Abandoned,
 ) -> Result<Option<(EnrollmentRequest, Pending)>, PubkyCoreError> {
     let mut first = None;
@@ -1229,14 +1231,24 @@ fn first_to_enroll(
         {
             continue;
         }
-        let live = kept.as_ref().and_then(|kept| {
-            let request = EnrollmentRequest::parse(&kept.url).ok()?;
-            request.check_signer(identity).ok()?;
-            (request.hash == hash && kept.is_live(unix_now())).then_some(request)
-        });
-        let Some(request) = live else {
-            retire_pending(store, identity, &hash, kept.as_ref(), pieces)?;
-            continue;
+        let read = kept
+            .as_ref()
+            .map(|kept| EnrollmentRequest::parse(&kept.url));
+        let request = match read {
+            Some(Ok(request))
+                if request.hash == hash
+                    && request.check_signer(identity).is_ok()
+                    && kept.as_ref().is_some_and(|kept| kept.is_live(unix_now())) =>
+            {
+                request
+            }
+            unread => {
+                let retired = retire_pending(store, identity, &hash, kept.as_ref(), pieces)?;
+                if let (true, Some(Err(error))) = (retired, unread) {
+                    tried.push((hash, Err(error)));
+                }
+                continue;
+            }
         };
         // An approval of an app the user is revoking or revoked starts nothing.
         match stop_revoked(store, identity, &request) {
@@ -1255,7 +1267,10 @@ fn first_to_enroll(
             None => kept.origin_shown.is_some(),
         }) {
             // One that the user confirmed since goes on by itself.
-            retire_pending(store, identity, &hash, kept.as_ref(), pieces)?;
+            if retire_pending(store, identity, &hash, kept.as_ref(), pieces)? {
+                let error = signer.map_or_else(holds_no_more, |_| enrolled_elsewhere());
+                tried.push((hash, Err(error)));
+            }
         } else if first.is_none() {
             first = Some(request);
         }
@@ -1468,7 +1483,8 @@ async fn resume_open(
     }
     let resumed = if enrolls_first(signer) {
         // The user confirmed it with an approval: once none is left, the next one goes on with it.
-        let Some((request, kept)) = first_to_enroll(store, identity, Some(signer), pieces)? else {
+        let Some((request, kept)) = first_to_enroll(store, identity, Some(signer), tried, pieces)?
+        else {
             // Unless an ended restore left it without records, which the next start finds out.
             signer.first_enrollment_origin().map_err(signer_error)?;
             return Ok(());
@@ -8906,7 +8922,7 @@ mod tests {
         std::thread::scope(|scope| {
             let lock = kept_lock();
             let first = scope.spawn(|| {
-                first_to_enroll(&store, &identity, None, &mut Vec::new())
+                first_to_enroll(&store, &identity, None, &mut Vec::new(), &mut Vec::new())
                     .map(|first| first.is_some())
             });
             // It read the first confirmation, and waits to drop it.
@@ -9444,28 +9460,34 @@ mod tests {
     }
 
     #[test]
-    fn resume_drops_an_approval_kept_without_the_dispatch_its_review_showed() {
+    fn resume_says_why_an_approval_can_not_set_the_identity_up() {
         let (link, _) = bitkit_link(&["paykit_pay", "paykit_contacts"]);
-        let request = EnrollmentRequest::parse(&link).unwrap();
         let keypair = Keypair::random();
         let identity = keypair.public_key().z32();
-        let dir = std::env::temp_dir().join(format!("dispatch-unshown-test-{}", unix_now_nanos()));
-        let path = dir.to_str().unwrap().to_owned();
         let key = "cd".repeat(32);
-        save_pending(
-            &open_store(&path, &key).unwrap(),
-            &identity,
-            &request.hash,
-            &Pending::confirmed(&link),
-        )
-        .unwrap();
-        let resumed = resumed(hex::encode(keypair.secret_key()), &path, &key);
-        assert_eq!(resumed, only_dropped(&request));
-        let store = open_store(&path, &key).unwrap();
-        assert!(pending(&store, &identity).unwrap().is_empty());
-        assert!(load_origin(&store, &identity).unwrap().is_none());
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
+        // Its review showed no Dispatch, or its relay isn't allowed any more.
+        let relay = link.replace("https://httprelay", "http://httprelay");
+        for (link, code) in [(&link, "request"), (&relay, "link")] {
+            let request = EnrollmentRequest::read(link).unwrap();
+            let dir = std::env::temp_dir().join(format!("dispatch-why-{}", unix_now_nanos()));
+            let path = dir.to_str().unwrap().to_owned();
+            let store = open_store(&path, &key).unwrap();
+            save_pending(&store, &identity, &request.hash, &Pending::confirmed(link)).unwrap();
+            drop(store);
+            let mut resumed = resumed(hex::encode(keypair.secret_key()), &path, &key);
+            let error = resumed["approvals"][0]["error"].take();
+            let error = error.as_str().unwrap_or_default();
+            assert!(
+                error.starts_with(&format!("dispatch-refused/{code}: ")),
+                "{error}"
+            );
+            assert_eq!(resumed, only_dropped(&request));
+            let store = open_store(&path, &key).unwrap();
+            assert!(pending(&store, &identity).unwrap().is_empty());
+            assert!(load_origin(&store, &identity).unwrap().is_none());
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
