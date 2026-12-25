@@ -255,3 +255,23 @@ async fn revoked_at_the_app_limit() {
         enrolled.end().await;
     }
 }
+
+#[tokio::test]
+async fn an_approval_at_the_app_limit_ends_when_the_account_is_lost() {
+    on_runtime(async {
+        let (enrolled, ring) = at_the_app_limit().await;
+        put_revoking(&ring, &enrolled.identity(), "to.bitkit", true).unwrap();
+        let dispatch = &enrolled.scripted.dispatch;
+        let generation = dispatch.identity_doc().unwrap().generation();
+        dispatch.lose_account();
+        dispatch.retire(generation);
+        let (_, refused) = enrolled.approves(&ring, "next.example").await;
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/account-lost: "), "{error}");
+        assert!(pending(&ring, &enrolled.identity()).unwrap().is_empty());
+        // The revocation waits for the start.
+        assert!(revoking(&ring, &enrolled.identity(), "to.bitkit").unwrap());
+        enrolled.end().await;
+    })
+    .await;
+}

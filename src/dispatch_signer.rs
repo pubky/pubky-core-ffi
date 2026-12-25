@@ -1080,7 +1080,12 @@ async fn revoke_open(
     if resumed.is_ok() {
         note_signed(signer, store, identity).map_err(pending_error)?;
     }
-    revoke_kept(signer, store, identity, client_id, resumed.is_ok(), pieces).await
+    let revoked = revoke_kept(signer, store, identity, client_id, resumed.is_ok(), pieces).await;
+    revoked.map_err(|error| match is_refused_as(&error, REFUSED_ACCOUNT_LOST) {
+        // The revocation stays kept, and goes through once the account started again.
+        true => pending_error(validation("the account is lost")),
+        false => error,
+    })
 }
 
 /// Revoke every App ID `client_id` was enrolled with, under the signer's lock, then forget the
@@ -1115,10 +1120,6 @@ async fn revoke_kept(
                 failure.get_or_insert(pending_error(validation(
                     "the revocation finishes once the signer's newest version is published",
                 )));
-            }
-            // The revocation stays kept, and goes through once the account started again.
-            Err(error) if refusal_code(&error) == Some(REFUSED_ACCOUNT_LOST) => {
-                failure.get_or_insert(pending_error(validation(format!("signer: {error}"))));
             }
             Err(error) => {
                 failure.get_or_insert(signer_error(error));
