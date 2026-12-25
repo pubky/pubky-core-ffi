@@ -87,11 +87,16 @@ pub(super) async fn loss(
     let backup = backup.and_then(|backup| backup.open(&key()).ok());
     let backup = backup.map(|records| records.identity_doc().clone());
     let own = here.map(Signer::identity_doc).transpose()?.flatten();
-    let is_published = published.is_some();
-    // Only this one says that the Dispatch took its version. The backup is written before that, and
-    // a restore makes the backup's version this install's own.
-    let delivered = published.as_ref().map(place);
-    let copies: Vec<IdentityDoc> = [published, own, backup].into_iter().flatten().collect();
+    // The Dispatch took the version that is published, and the signer's newest one if this install
+    // signed it. The backup is written before that, and a restore makes the backup's version, of
+    // another install, the signer's newest.
+    let signed_here = own.as_ref().filter(|doc| {
+        let signer = doc.body().signer;
+        here.is_some_and(|here| here.install_id() == signer)
+    });
+    let delivered = published.iter().chain(signed_here).map(place).max();
+    // Of two at the same place, the published one counts.
+    let copies: Vec<IdentityDoc> = [backup, own, published].into_iter().flatten().collect();
     let Some(newest) = copies.iter().max_by_key(|doc| place(doc)) else {
         return Ok(None);
     };
@@ -133,7 +138,7 @@ pub(super) async fn loss(
         | Err(ClientError::Dispatch {
             code: ErrorCode::Staged,
             ..
-        }) => is_published || newest.version() > 1,
+        }) => delivered.is_some() || newest.version() > 1,
         Err(ClientError::Dispatch {
             code: ErrorCode::RecoveryRequired,
             current,

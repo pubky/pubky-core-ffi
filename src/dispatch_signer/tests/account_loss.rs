@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch, DISPATCH_ORIGIN};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_signer::KeyRecoveryConfirmed;
@@ -1083,6 +1084,83 @@ async fn an_account_that_went_back_to_an_earlier_version_starts_again() {
             assert_eq!(enrolled.runs(&store).await, Ok(0), "{label}");
             enrolled.end().await;
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_account_that_went_back_starts_again_without_the_published_version() {
+    on_runtime(async {
+        // The Homeserver has an older `identity.json`, or none.
+        for older in [true, false] {
+            let label = format!("older: {older}");
+            let enrolled = Enrolled::new(true).await;
+            let dispatch = &enrolled.scripted.dispatch;
+            let earlier = dispatch.identity_doc().unwrap();
+            let ring = enrolled.store("ring");
+            assert!(enrolled.restored(&ring, &label).await.is_empty());
+            // Two versions back: the signer can't just deliver its newest one again.
+            enrolled.approves(&ring, "late.example").await.1.unwrap();
+            let (identity, files) = (dispatch.identity(), &enrolled.scripted.files);
+            match older {
+                true => files.publish(&earlier).unwrap(),
+                false => files.remove(identity, IDENTITY_PATH),
+            }
+            dispatch.set_back_to(&earlier);
+            enrolled.scripted.clock.advance_ms(1_000);
+            for _ in 0..2 {
+                let error = enrolled.runs(&ring).await.unwrap_err();
+                assert!(error.contains(ACCOUNT_LOST), "{label}: {error}");
+            }
+            let generation = earlier.generation() + 1;
+            enrolled.tap_signs(&ring, generation, &label).await;
+            assert_eq!(enrolled.runs(&ring).await, Ok(0), "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_alarm_about_a_version_that_the_dispatch_never_took_is_no_loss() {
+    on_runtime(async {
+        let (enrolled, ring) = Enrolled::on_ring().await;
+        // The backup has the version, and the Dispatch doesn't.
+        let dispatch = &enrolled.scripted.dispatch;
+        dispatch.fail_next(unsent("/identity"));
+        let (_, approved) = enrolled.approves(&ring, "late.example").await;
+        approved.unwrap_err();
+        let (generation, sent) = (enrolled.generation().unwrap(), enrolled.enrollments());
+
+        // It refuses the version from the next install, whose signer reads that as going back.
+        let new = enrolled.store("new");
+        let refused = Fault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::TooLarge,
+            current: serde_json::Value::Null,
+        };
+        dispatch.fail_next(refused.clone());
+        let env = enrolled.scripted.env(&new);
+        enrolled.tap_fails(&new, env, "refused").await;
+        enrolled.runs(&new).await.unwrap_err();
+        let signer = enrolled.open(&new).await.unwrap();
+        let went_back = |alert: &Alert| {
+            matches!(
+                alert,
+                Alert::Rollback {
+                    source: Source::Dispatch,
+                    ..
+                }
+            )
+        };
+        assert!(signer.alerts().iter().any(went_back));
+        signer.close().await.unwrap();
+        dispatch.fail_next(refused);
+        let env = enrolled.scripted.env(&new);
+        enrolled.tap_fails(&new, env, "refused again").await;
+        enrolled.tap_signs(&new, generation, "taken").await;
+        assert_eq!(enrolled.enrollments(), sent);
+        enrolled.end().await;
     })
     .await;
 }
