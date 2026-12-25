@@ -11,7 +11,9 @@ use pubky_dispatch_signer::{
     RestoreConfirmed,
 };
 
-use super::account_loss::{account, start_over, start_refused, starts_over, Loss};
+use super::account_loss::{
+    account, give_up_start, go_on_with_start, is_starting, may_come_back, start_refused, Loss,
+};
 use super::*;
 
 /// The App IDs that recoveries with the key alone revoked, 16 bytes each, by identity, until their
@@ -290,8 +292,7 @@ fn end_unfinished(
 /// Finish the signer's own work and, when that is `restoring`, what an uninterrupted recovery with
 /// the key alone ends with: the lost apps go from the Dispatch, and only then the signer can write
 /// its backup. A recovery that no longer fits the account hasn't signed anything: it is ended, and
-/// the signer stands where it did before. A start of a lost account goes on with the account that
-/// came back meanwhile.
+/// the signer stands where it did before.
 async fn go_on(
     signer: &mut Signer,
     env: &SignerEnv,
@@ -301,8 +302,12 @@ async fn go_on(
 ) -> Result<Result<(), SignerError>, PubkyCoreError> {
     let identity = &keypair.public_key().z32();
     let recovering = signer.pending_key_recovery().is_some();
-    let mut resumed = signer.resume().await;
-    if resumed.as_ref().is_err_and(outdated) {
+    let mut resumed = match is_starting(signer) {
+        // On the heap, as it is rarely needed.
+        true => Box::pin(go_on_with_start(signer, env, store, keypair)).await?,
+        false => signer.resume().await,
+    };
+    if resumed.as_ref().is_err_and(outdated) && !is_starting(signer) {
         // Unless the signer ended it itself.
         if signer.pending_key_recovery().is_some() {
             let confirmed = UserConfirmed::shown_and_confirmed();
@@ -314,12 +319,6 @@ async fn go_on(
             end_unfinished(store, identity, &[])?;
         }
         resumed = signer.resume().await;
-    }
-    if let (Err(error), SignerStatus::Recovering { origin }) = (&resumed, signer.status()) {
-        // On the heap, as it is rarely needed.
-        if Box::pin(starts_over(signer, env, keypair, error)).await {
-            resumed = Box::pin(start_over(signer, &origin)).await;
-        }
     }
     if resumed.is_ok() && restoring && signer.status() == SignerStatus::Signing {
         resumed = signer.complete_removals().await.map(|_| ());
@@ -529,19 +528,17 @@ async fn past_a_loss(
     };
     let mut codes = [REFUSED_OTHER_SIGNER, REFUSED_ACCOUNT_LOST].into_iter();
     begun.starts = start.is_some();
-    let refused_start = start.is_some() && codes.any(|code| is_refused_as(&error, code));
-    let account = match start.is_some() && !refused_start {
-        // The start under way goes on by itself.
-        true => Ok(None),
-        false => account(here.as_ref(), env, keypair).await,
-    };
+    // Unless it was refused, the start under way goes on by itself, or waits.
+    if begun.starts && !codes.any(|code| is_refused_as(&error, code)) {
+        return Err(error);
+    }
     // Without an answer nothing says that it is lost.
-    let Ok(account) = account else {
+    let Ok(account) = account(here.as_ref(), env, keypair).await else {
         return Err(error);
     };
-    let is_back = match (&account, here.as_ref()) {
-        (Some(account), Some(signer)) if refused_start => {
-            account.is_back(signer).map_err(signer_error)?
+    let is_replaced = match (&account, here.as_ref()) {
+        (Some(account), Some(signer)) if begun.starts => {
+            account.is_replaced(signer).map_err(signer_error)?
         }
         _ => false,
     };
@@ -549,26 +546,15 @@ async fn past_a_loss(
     // Every app is cut off until a lost account starts again, and one that nobody has the
     // certificate of doesn't come back without the start either: nobody is asked about it.
     let (origin, lost_at) = match (is_lost, &account, start) {
-        (Some(Loss::ForNow), ..) => {
-            let waits = "the operator of the Dispatch may still bring the account back";
-            return Err(pending_error(validation(waits)));
-        }
+        (Some(Loss::ForNow), ..) => return Err(may_come_back()),
         (Some(Loss::ForGood), Some(account), _) if !may_replace(replaces, own, account.signer) => {
             return Ok(Signs::Other);
         }
         // Another start would leave a backup of a version that the Dispatch refuses, and then no
         // install could sign any more, not even once the operator has the later account back.
-        (Some(Loss::ForGood), Some(account), _) if account.is_before_start() => {
+        (_, Some(account), _) if account.is_before_start() => {
             let why = "the Dispatch has the account from before it started again";
             return Err(refused(REFUSED_RESTORE, why));
-        }
-        // What is back from before the start is an earlier version, which is lost all the same.
-        (Some(Loss::ForGood), Some(account), _) if is_back => {
-            if let Some(signer) = here {
-                let started = start_over(signer, &account.origin).await;
-                started.map_err(restore_error)?;
-            }
-            return Ok(Signs::This);
         }
         (Some(Loss::ForGood), Some(account), _) if by_user => {
             (account.origin.clone(), account.generation)
@@ -576,22 +562,21 @@ async fn past_a_loss(
         (Some(Loss::ForGood), ..) => {
             return Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again"));
         }
-        (None, ..) if is_back => {
-            return take_back(
-                here, env, store, keypair, replaces, grants, confirmed, begun,
-            )
-            .await;
-        }
-        // Another install started the account before, and its apps are connected. The signer has no
-        // way back from its own start: only a later one goes on, in place of that install.
-        (None, _, Some(origin)) if refused_start => {
-            if !matches!(replaces, Replaces::Any) {
-                return Ok(Signs::Other);
-            }
-            (origin, 0)
-        }
-        (None, ..) if by_user => {
-            if !clear_alarms(here).await? {
+        // Another install signs since this one's start, and its apps are connected.
+        (None, _, Some(_)) if !matches!(replaces, Replaces::Any) => return Ok(Signs::Other),
+        // Only the backup has the signer give its start up. Without it a later one goes on.
+        (None, _, Some(origin)) if !is_replaced => (origin, 0),
+        (None, _, start) if by_user => {
+            let goes_on = match (start, here.as_mut()) {
+                (Some(origin), Some(signer)) => {
+                    let given_up = give_up_start(signer, &origin).await;
+                    given_up.map_err(restore_error)?;
+                    begun.starts = false;
+                    true
+                }
+                _ => clear_alarms(here).await?,
+            };
+            if !goes_on {
                 return Err(error);
             }
             close_here(here).await?;
@@ -611,55 +596,10 @@ async fn past_a_loss(
         let losing = started.then(|| unconfirmed(survey, lost, grants, confirmed));
         losing.flatten()
     };
+    if let Some(account) = &account {
+        account.note_start(store, &keypair.public_key().z32())?;
+    }
     start_again(here, env, store, keypair, &origin, stops, begun).await
-}
-
-/// Sign for the account that the operator of the Dispatch brought back, while the signer in `here`
-/// had a start of it under way and another install signs for it.
-///
-/// The start goes on with that account ([`start_over`]). When another install signed for it since,
-/// the signer gives the start up instead, and this install takes over as from any other one.
-#[allow(clippy::too_many_arguments)]
-async fn take_back(
-    here: &mut Option<Signer>,
-    env: &SignerEnv,
-    store: &Arc<SqliteStore>,
-    keypair: &Keypair,
-    replaces: &Replaces,
-    grants: &[GrantInfo],
-    confirmed: Option<&str>,
-    begun: &mut Begun,
-) -> Result<Signs, PubkyCoreError> {
-    let identity = &keypair.public_key().z32();
-    let survey = Signer::survey_key_recovery_new(without_records(env), keyring(keypair)?).await;
-    let survey = survey.map_err(restore_error)?;
-    let own = here.as_ref().map(Signer::install_id);
-    if !may_replace(replaces, own, survey.signer) {
-        return Ok(Signs::Other);
-    }
-    // The apps are connected again, also those that the start left out.
-    let left_out = apps_in(RESTORING_NS, store, identity)?.unwrap_or_default();
-    let mut lost = lost_in(&survey);
-    let listed = survey.apps.iter().map(|(app_id, _)| *app_id);
-    lost.extend(listed.filter(|app_id| left_out.contains(app_id)));
-    lost.sort_unstable();
-    lost.dedup();
-    if let Some(losing) = unconfirmed(&survey, &lost, grants, confirmed) {
-        return Ok(losing);
-    }
-    put_apps(RESTORING_NS, store, identity, Some(&lost))?;
-    begun.goes_on = true;
-    if let Some(signer) = here {
-        match start_over(signer, &survey.origin).await {
-            Err(SignerError::NotNamed { .. }) => {}
-            started => return started.map(|()| Signs::This).map_err(restore_error),
-        }
-    }
-    close_here(here).await?;
-    make_signer(
-        here, env, store, keypair, replaces, grants, confirmed, begun,
-    )
-    .await
 }
 
 /// Start the account again at its Dispatch `origin`, one generation on (Dispatch spec 12.6). Once
@@ -851,14 +791,6 @@ async fn no_account(
     }
 }
 
-/// `env` with an empty store, for a survey beside the open signer.
-fn without_records(env: &SignerEnv) -> SignerEnv {
-    SignerEnv {
-        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
-        ..env.clone()
-    }
-}
-
 /// Whether the Dispatch that `signer` has yet to enroll the identity at serves its account already.
 /// Going on with `signer` would send that enrollment, so a survey without its records asks.
 async fn set_up_elsewhere(
@@ -866,7 +798,11 @@ async fn set_up_elsewhere(
     env: &SignerEnv,
     keypair: &Keypair,
 ) -> Result<bool, PubkyCoreError> {
-    match Signer::survey_key_recovery_new(without_records(env), keyring(keypair)?).await {
+    let env = SignerEnv {
+        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
+        ..env.clone()
+    };
+    match Signer::survey_key_recovery_new(env, keyring(keypair)?).await {
         Ok(account) => {
             let origin = signer.first_enrollment_origin().map_err(signer_error)?;
             match origin == Some(account.origin.as_str()) {

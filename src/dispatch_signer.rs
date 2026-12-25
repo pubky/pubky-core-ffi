@@ -163,7 +163,9 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// `identity.json` that can't be read before the first enrollment. Another install may have written
 /// that file: the user goes on there, or removes the file if no other install signs. An alarm, about
 /// a copy of `identity.json` that contradicts the records, is cleared by the user's
-/// [`dispatch_take_over_signing`], or [`dispatch_restore`] with `start_again`.
+/// [`dispatch_take_over_signing`], or [`dispatch_restore`] with `start_again`. Also when
+/// the operator of the Dispatch has an account back that this device was starting again: another
+/// install takes over or signs a new version first.
 ///
 /// From [`dispatch_restore`] and [`dispatch_take_over_signing`] also: the records are in the middle
 /// of another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
@@ -576,10 +578,12 @@ async fn resume_signer(
     // First, so that a kept revocation finds every app of its client.
     let restored = finish_restored(store, env, keypair, signer, grants).await;
     let resumed = match &restored {
-        // Everything else waits for the start of the account, and that one for the user.
-        Err(error) if is_starting(signer) && is_refusal(error) => {
-            drop_unsent(signer, store, identity, pieces)
-        }
+        // Everything else waits for the start of the account.
+        Err(error) if is_starting(signer) => match is_refusal(error) {
+            // And that one for the user.
+            true => drop_unsent(signer, store, identity, pieces),
+            false => Ok(()),
+        },
         _ => resume_open(signer, keypair, store, identity, tried, pieces).await,
     };
     resumed.and(restored)
@@ -739,8 +743,10 @@ pub fn dispatch_restore(
 /// `dispatch-pending/retry`. There is no `confirm` for it: every app is cut off until then, and
 /// `reconnect` names those that stay so. It is made once: after an interruption this call or
 /// [`dispatch_resume`] finishes it. Only one that can't end any more is replaced by another, as
-/// when the Dispatch lost the account once more, or another device started it first. Its apps are
-/// connected again then, so the answer is `confirm` before one is cut off.
+/// when the Dispatch lost the account once more. When another device started it first, its apps are
+/// connected again, so the answer is `confirm` before one is cut off. Once the operator of the
+/// Dispatch has the account from before back, the start can't end either: nothing is written, and
+/// the answer is [`REFUSED_RESTORE`] until another install took over or signed a new version.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_take_over_signing(
     secret_key: String,
@@ -1118,12 +1124,12 @@ async fn revoke_open(
     // Finish what an earlier call left, or revoke refuses with a flow in progress. The cutoff
     // at the Dispatch is tried even when that fails (a Homeserver that doesn't take the newest
     // version must not keep an app enrolled); if it fails too, the revocation stays kept for
-    // `dispatch_resume`.
-    let resumed = signer.resume().await;
-    if resumed.is_ok() {
+    // `dispatch_resume`. A start of a lost account that is still under way can't go on now.
+    let resumed = !is_starting(signer) && signer.resume().await.is_ok();
+    if resumed {
         note_signed(signer, store, identity).map_err(pending_error)?;
     }
-    let revoked = revoke_kept(signer, store, identity, client_id, resumed.is_ok(), pieces).await;
+    let revoked = revoke_kept(signer, store, identity, client_id, resumed, pieces).await;
     revoked.map_err(|error| match is_refused_as(&error, REFUSED_ACCOUNT_LOST) {
         // The revocation stays kept, and goes through once the account started again.
         true => pending_error(validation("the account is lost")),
@@ -1303,12 +1309,14 @@ async fn approve_after_restore(
     let restored = finish_restored(store, env, keypair, signer, grants).await;
     // But everything waits for the start of a lost account, and one that was refused for the user.
     // An answer that the app has, or may have, stays.
-    if is_starting(signer) && restored.as_ref().is_err_and(is_refusal) {
+    if let (true, Err(error)) = (is_starting(signer), &restored) {
         let kept = kept_approval(store, identity, &request.hash).map_err(pending_error)?;
         if let Some(kept) = kept.filter(|kept| kept.grant == GrantDelivery::Unsent) {
-            kept.retire_claim(store, identity, request, pieces)
-                .map_err(pending_error)?;
-            forget_unsigned(signer, store, identity, request)?;
+            if is_refusal(error) {
+                kept.retire_claim(store, identity, request, pieces)
+                    .map_err(pending_error)?;
+                forget_unsigned(signer, store, identity, request)?;
+            }
             return restored;
         }
     }
