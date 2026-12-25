@@ -251,7 +251,8 @@ pub struct DispatchResumed {
     /// The approvals it found unfinished, only the newest one of each app.
     pub approvals: Vec<DispatchResumedApproval>,
     /// Why the other work isn't done: a revocation, a restore or the signer's own. The details of
-    /// an error, with the same codes; `None` once it is done.
+    /// an error, with the same codes; `None` once it is done. [`PENDING_RETRY`] also when more of
+    /// the signer's own is due than one call does.
     pub due: Option<String>,
 }
 
@@ -1527,10 +1528,15 @@ async fn resume_open(
         }
     }
     // This also finds out when another install took over earlier, and removes the apps that left.
-    if let Err(error) = signer.run_due().await {
-        return end_resume(signer, store, identity, error, failure, pieces);
-    }
+    let ran = match signer.run_due().await {
+        Ok(ran) => ran,
+        Err(error) => return end_resume(signer, store, identity, error, failure, pieces),
+    };
     forget_gone(signer, store, identity)?;
+    if ran.more_due() {
+        let left = "more of the signer's own work is due than one run does";
+        failure.get_or_insert_with(|| pending_error(validation(left)));
+    }
     failure.map_or(Ok(()), Err)
 }
 

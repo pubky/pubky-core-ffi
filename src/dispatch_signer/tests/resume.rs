@@ -1,6 +1,7 @@
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::keys::AppKeys;
 
-use super::restore::on_runtime;
+use super::restore::{on_runtime, Enrolled};
 use super::*;
 use DispatchApprovalOutcome::{Completed, Dropped, Pending as Waits, Unconfirmed};
 
@@ -170,6 +171,35 @@ async fn a_resume_says_why_what_the_user_confirmed_holds_no_more() {
         let ended = ended.map(|(client, code)| named(client, Dropped, code));
         assert_eq!(resumed(&mut shop).await, (ended.into(), String::new()));
         shop.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_resume_says_when_more_is_due_than_one_run_does() {
+    on_runtime(async {
+        let mut enrolled = Enrolled::new(true).await;
+        for client in ["two", "three", "four", "five"] {
+            enrolled.connect(&format!("{client}.example")).await;
+        }
+        let (store, identity) = (enrolled.store("first"), enrolled.identity());
+        // Every certificate is past half its lifetime of a year, and the signer renews four in a run.
+        let day = 24 * 60 * 60 * 1000;
+        enrolled.scripted.clock.advance_ms(200 * day);
+        let mut due = Vec::new();
+        for _ in 0..3 {
+            let (signer, keypair) = (&mut enrolled.first, &enrolled.keypair);
+            let (tried, pieces) = (&mut Vec::new(), &mut Vec::new());
+            let resumed = resume_open(signer, keypair, &store, &identity, tried, pieces).await;
+            due.push(resumed.err().map(error_details).unwrap_or_default());
+        }
+        assert!(due[0].starts_with("dispatch-pending/retry: "), "{due:?}");
+        assert_eq!(due[1..], ["", ""]);
+        let certificates = enrolled.first.certificates().unwrap();
+        let renewed = certificates.iter().map(|cert| cert.issued_at());
+        let now = enrolled.scripted.clock.now_ms();
+        assert_eq!(renewed.filter(|at| now - at < day).count(), 5);
+        enrolled.end().await;
     })
     .await;
 }

@@ -271,7 +271,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   `dispatch-refused/label-taken: `. The call itself fails only when the signer can't be opened,
   and then nothing changed.
 - `due` can have the code `retry` or `clock` also when no approval is kept, as when a server
-  can't be reached. Nothing is lost: call it again later.
+  can't be reached, or when more of the signer's own work is due than one call does, such as the
+  renewal of more than four certificates. Nothing is lost: call it again later.
 - If the signer stops while sending the grant or loses the relay's reply,
   repeating the approval returns `dispatch-pending/unconfirmed`. Check the
   requesting app before starting a new sign-in. `dispatch_resume` sends this
