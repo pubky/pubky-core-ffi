@@ -161,7 +161,9 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// This device can't sign for the identity, and trying again later doesn't help by itself: the
 /// signer's records are damaged or hold an alarm, or the Homeserver holds a signer backup or an
 /// `identity.json` that can't be read before the first enrollment. Another install may have written
-/// that file: the user goes on there, or removes the file if no other install signs.
+/// that file: the user goes on there, or removes the file if no other install signs. An alarm, about
+/// a copy of `identity.json` that contradicts the records, is cleared by the user's
+/// [`dispatch_take_over_signing`].
 ///
 /// From [`dispatch_restore`] and [`dispatch_take_over_signing`] also: the records are in the middle
 /// of another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed

@@ -321,11 +321,14 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   device doesn't know the App ID or already has a client ID for it, or the app or that client ID is
   being revoked.
 - The code `restore` means that this device can't sign for the pubky, and that trying again
-  later doesn't help by itself. The signer's records can be damaged: go on with an empty
-  folder and a new key, as after `store`. They can hold an alarm. Before the first
-  enrollment, the Homeserver can hold a signer backup or an `identity.json` that can't be
-  read: another install may have written it, so the user goes on there, or removes the file if
-  no other install signs for the pubky.
+  later doesn't help by itself. The signer's records can hold an alarm, because the Dispatch or
+  the Homeserver had an `identity.json` that contradicts them. Offer the user the take-over then:
+  `dispatch_take_over_signing` clears the alarm, which acknowledges it, and checks again. It
+  answers `restore` once more only while the Dispatch's copy still contradicts them. The records
+  can also be damaged: when the take-over doesn't help, go on with an empty folder and a new key,
+  as after `store`. Before the first enrollment, the Homeserver can hold a signer backup or an
+  `identity.json` that can't be read: another install may have written it, so the user goes on
+  there, or removes the file if no other install signs for the pubky.
 - The code `update-required` means that a newer version of the signer wrote this device's
   records, the signer's backup or `identity.json`. Keep `store_dir` and `store_key`, and
   tell the user to update the app: the updated one makes the same call. A revocation can
