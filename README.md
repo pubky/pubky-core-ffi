@@ -201,11 +201,12 @@ in seconds and refreshes the whole companion before another grant attempt.
 An ambiguous grant result stays unconfirmed.
 
 An approval that cannot fit, or a companion POST rejected as too large
-(413), stops automatic delivery. When an unsent approval is abandoned,
-expires or is revoked, the signer tries to delete the piece channels for
-its saved body across all attempts. It leaves the original channel alone
-because the relay has no conditional delete. It also leaves all messages
-alone if a grant may have gone out. Leftover messages expire.
+(413), ends with `dispatch-refused/request`: the app has to ask again.
+When an unsent approval is abandoned, expires or is revoked, the signer
+tries to delete the piece channels for its saved body across all
+attempts. It leaves the original channel alone because the relay has no
+conditional delete. It also leaves all messages alone if a grant may
+have gone out. Leftover messages expire.
 
 Resume tries queued revocations first and retires expired approvals
 locally. It finishes the live work and releases the signer before waiting

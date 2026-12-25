@@ -55,6 +55,7 @@ async fn named_by_their_outcome() {
     let mut shop = ConnectedShop::new().await;
     let relay = shop.relay.clone();
     let (busy, _) = answering_relay("500 Internal Server Error", |_| {}).await;
+    let (small, _) = answering_relay("413 Content Too Large", |_| {}).await;
     let link = |keys: &AppKeys, client: &str, relay: &str| {
         let (link, _) = app_link(keys, client, &["paykit_pay", "paykit_contacts"]);
         link.replace("https://httprelay.pubky.app/inbox/", relay)
@@ -64,6 +65,7 @@ async fn named_by_their_outcome() {
     confirmed(&shop, &late, PENDING_TTL_SECS, Unsent);
     confirmed(&shop, &link(&new(), "next.example", &relay), 0, Unsent);
     confirmed(&shop, &link(&new(), "waits.example", &busy), 0, Unsent);
+    confirmed(&shop, &link(&new(), "large.example", &small), 0, Unsent);
     confirmed(&shop, &link(&new(), "lost.example", &relay), 0, MayBeSent);
     let taken = shop.link_of(&new(), "other.example");
     confirmed(&shop, &taken, 0, Unsent);
@@ -81,6 +83,7 @@ async fn named_by_their_outcome() {
     let waits = named("waits.example", Waits, "dispatch-pending/retry");
     let first = vec![
         named("again.example", Completed, ""),
+        named("large.example", Dropped, "dispatch-refused/request"),
         named("late.example", Dropped, ""),
         lost.clone(),
         named("next.example", Completed, ""),

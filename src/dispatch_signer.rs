@@ -371,8 +371,8 @@ pub fn dispatch_review_request(
 /// [`dispatch_review_request`] gave it: approval refuses a review of another request or for
 /// another identity, a renewal of a certificate other than the one it showed, or a Dispatch other than the one it showed. The confirmed
 /// request is kept for [`dispatch_resume`] after a transient failure. A
-/// companion that cannot fit or is rejected with HTTP 413 stops delivery
-/// without undoing the published app approval.
+/// companion that cannot fit or is rejected with HTTP 413 stops delivery with
+/// [`REFUSED_REQUEST`], without undoing the published app approval.
 #[uniffi::export]
 pub fn dispatch_approve_request(
     auth_url: String,
@@ -2909,7 +2909,7 @@ impl Pending {
         if let Err(error) = check_capacity(claim.len().saturating_add(SEAL_OVERHEAD)) {
             self.retire_claim(store, identity, request, pieces)
                 .map_err(pending_error)?;
-            return Err(error);
+            return Err(too_large(error));
         }
         let Some(sealed) = self
             .prepare_claim(store, identity, request, claim, caps)
@@ -2926,7 +2926,7 @@ impl Pending {
                 // An earlier attempt may have reached every piece.
                 self.retire_claim(store, identity, request, pieces)
                     .map_err(pending_error)?;
-                Err(error)
+                Err(too_large(error))
             }
             Err(
                 error @ PubkyCoreError::Server {
@@ -3921,6 +3921,14 @@ fn signer_error(error: SignerError) -> PubkyCoreError {
     PubkyCoreError::State {
         details: format!("dispatch-pending/{code}: signer: {error}"),
     }
+}
+
+/// The relay of the request can't take its approval: the app asks again.
+fn too_large(error: PubkyCoreError) -> PubkyCoreError {
+    refused(
+        REFUSED_REQUEST,
+        &format!("the approval is too large: {error}"),
+    )
 }
 
 /// The signer refused the request itself: the app asks again, unless the code says otherwise.
@@ -5466,10 +5474,8 @@ mod tests {
                 .post_claim(&open(), "me", &request, &claim, "caps", &mut pieces)
                 .await;
             discard_pieces(std::mem::take(&mut pieces)).await;
-            assert!(matches!(
-                rejected,
-                Err(PubkyCoreError::Server { status: 413, .. })
-            ));
+            let refused = |error: &PubkyCoreError| is_refused_as(error, REFUSED_REQUEST);
+            assert!(rejected.is_err_and(|error| refused(&error)));
             assert!(saved().is_none());
             for size in [98 * 2048 + 1, 1024 * 1024 + 1] {
                 let mut kept = Pending::confirmed(&link);
@@ -5484,10 +5490,7 @@ mod tests {
                         &mut pieces,
                     )
                     .await;
-                assert!(
-                    matches!(too_large, Err(PubkyCoreError::State { details } | PubkyCoreError::Validation { details })
-                    if !details.contains("dispatch-pending"))
-                );
+                assert!(too_large.is_err_and(|error| refused(&error)));
                 assert!(saved().is_none());
             }
         };
