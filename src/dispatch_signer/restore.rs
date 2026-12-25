@@ -170,7 +170,9 @@ pub(super) async fn finish_restored(
     grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
 ) -> Result<(), PubkyCoreError> {
     let identity = &keypair.public_key().z32();
-    if !restoring(store, identity, signer)? {
+    // A start of a lost account goes on only here, also without a note: a restore that is done can
+    // have brought one that the signer still sends.
+    if !is_starting(signer) && !restoring(store, identity, signer)? {
         return Ok(());
     }
     let resumed = go_on(signer, env, store, keypair, true).await?;

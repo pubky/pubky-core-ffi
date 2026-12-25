@@ -81,8 +81,8 @@ impl Account {
     }
 
     /// Whether the start that `signer` has under way was made for the account that the Dispatch has
-    /// now, and nothing was signed there since. One that a backup brought had arrived, as the
-    /// signer restores no other: the Dispatch has that account until it goes back.
+    /// now, and nothing was signed there since. One that a backup brought had arrived, as the survey
+    /// before each restore stops at any other: the Dispatch has that account until it goes back.
     fn is_started(
         &self,
         signer: &Signer,

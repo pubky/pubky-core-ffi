@@ -14,10 +14,20 @@ use super::restore::{
     close_any, grant_of, no_backup, offline, on_runtime, restore, shown, Enrolled, Failed, Read,
 };
 use super::*;
-use crate::dispatch_signer::restore::{note_restored, unfinished, Replaces, Signs};
+use crate::dispatch_signer::restore::{
+    note_restored, put_apps, unfinished, Replaces, Signs, RESTORING_NS,
+};
 
 /// A Dispatch and the way to it.
 type Before = (Arc<ScriptedDispatch>, Arc<MockTransport>);
+
+/// What the operator of the Dispatch brings back.
+enum Back {
+    /// Another Dispatch, where the account was created at another time.
+    Dispatch(Before),
+    /// The same account at that version.
+    Version(IdentityDoc),
+}
 
 const ACCOUNT_LOST: &str = "dispatch-refused/account-lost: ";
 const RESTORE: &str = "dispatch-refused/restore: ";
@@ -89,6 +99,20 @@ impl Enrolled {
             std::mem::replace(&mut self.scripted.dispatch, dispatch),
             std::mem::replace(&mut self.scripted.transport, transport),
         )
+    }
+
+    /// The operator brings `back` what was there before. Returns what it replaces.
+    fn brings(&mut self, back: Back) -> Back {
+        match back {
+            Back::Dispatch(before) => Back::Dispatch(self.is_back(before)),
+            Back::Version(doc) => {
+                let dispatch = &self.scripted.dispatch;
+                let replaced = dispatch.identity_doc().unwrap();
+                dispatch.set_back_to(&doc);
+                self.scripted.clock.advance_ms(1_000);
+                Back::Version(replaced)
+            }
+        }
     }
 
     /// The operator starts the Dispatch empty, and the start there is cut off as in
@@ -318,16 +342,16 @@ impl Enrolled {
         starts
     }
 
-    /// The Dispatch `before` is back, and the user makes `call` on "new", which has a start under
-    /// way from the later one. It answers `code`, and neither it nor another device writes
-    /// anything. All goes on once the operator has the later Dispatch back.
-    async fn stops(&mut self, call: &str, code: &str, before: Before, label: &str) {
-        let after = self.is_back(before);
+    /// What was there `before` is back, and the user makes `call` on "new", which has a start under
+    /// way from the later one. It answers `restore`, and neither it nor another device writes
+    /// anything. All goes on once the operator has the later one back.
+    async fn stops(&mut self, call: &str, before: Back, label: &str) {
+        let after = self.brings(before);
         let stands = self.stands();
         let named = self.scripted.dispatch.identity_doc().unwrap().body().signer;
         let [new, ring, newer] = ["new", "ring", "newer"].map(|name| self.store(name));
         // A revocation goes through once this device signs again.
-        let code = if call == "revoke" { RETRY } else { code };
+        let code = if call == "revoke" { RETRY } else { RESTORE };
         for _ in 0..2 {
             let error = self.calls(call, &new, named).await.unwrap_err();
             assert!(error.contains(code), "{label}: {error}");
@@ -339,7 +363,7 @@ impl Enrolled {
         }
         assert!(self.stands() == stands, "{label}");
 
-        self.is_back(after);
+        self.brings(after);
         let (here, signs) = self.tap(&new, self.scripted.env(&new)).await;
         assert_eq!(signs.map_err(|e| e.to_string()), Ok(Signs::This), "{label}");
         self.signs(&new, here.unwrap(), label).await;
@@ -1228,17 +1252,30 @@ async fn no_start_locks_the_devices_out_of_the_account_that_the_operator_brought
 #[tokio::test]
 async fn a_start_stops_in_every_call_once_the_account_is_back() {
     on_runtime(async {
-        for call in ["take over", "set up again", "run", "approve", "revoke"] {
+        // Also without the note of the call that started it.
+        for (call, noted) in [
+            ("take over", true),
+            ("set up again", true),
+            ("run", true),
+            ("run", false),
+            ("approve", true),
+            ("approve", false),
+            ("revoke", true),
+            ("revoke", false),
+        ] {
             let (mut enrolled, ring) = Enrolled::on_ring().await;
             let generation = enrolled.generation().unwrap();
             let named = enrolled.named().await;
             // The signer goes on with it by writing the backup.
             let before = enrolled.is_cut_off(&ring, Sent::Backup, false, call).await;
             enrolled.is_back(before);
+            if !noted {
+                put_apps(RESTORING_NS, &ring, &enrolled.identity(), None).unwrap();
+            }
             let stands = enrolled.stands();
             // Also when the Dispatch can't be asked just before.
             for asked in [false, true] {
-                let label = format!("{call}, asked: {asked}");
+                let label = format!("{call}, noted: {noted}, asked: {asked}");
                 if !asked {
                     enrolled.scripted.dispatch.fail_next(unsent("/"));
                 }
@@ -1549,7 +1586,7 @@ async fn a_restore_of_a_finished_start_goes_on_after_the_dispatch_was_away() {
         for call in CALLS {
             // The app may be closed once the signer has the restore, before that is noted. The
             // device may have started the account itself before.
-            for (closed, started) in [(false, false), (true, false), (true, true)] {
+            for (closed, started) in [(false, false), (false, true), (true, false), (true, true)] {
                 // The Dispatch is away after so many requests of the restore.
                 let mut cut_off = 0;
                 for requests in 0.. {
@@ -1571,15 +1608,7 @@ async fn a_restore_of_a_finished_start_goes_on_after_the_dispatch_was_away() {
                     if is_cut_off {
                         cut_off += 1;
                         assert_eq!(enrolled.named().await, named, "{label}");
-                        let called = enrolled.calls(call, &new, named).await;
-                        // Without the note the revocation waits for the next run.
-                        if call == "revoke" && !closed {
-                            let error = called.unwrap_err();
-                            assert!(error.contains(RETRY), "{label}: {error}");
-                            assert_eq!(enrolled.runs(&new).await, Ok(0), "{label}");
-                        } else {
-                            assert_eq!(called, Ok(()), "{label}");
-                        }
+                        assert_eq!(enrolled.calls(call, &new, named).await, Ok(()), "{label}");
                         assert_ne!(enrolled.named().await, named, "{label}");
                         assert_eq!(enrolled.runs(&new).await, Ok(0), "{label}");
                         if call == "revoke" {
@@ -1604,22 +1633,27 @@ async fn a_restore_of_a_finished_start_goes_on_after_the_dispatch_was_away() {
 async fn a_restored_start_writes_nothing_once_the_account_is_back() {
     on_runtime(async {
         for call in CALLS {
-            for closed in [false, true] {
+            // Whether the start was made for the same account, at a Dispatch that went back.
+            for (in_place, closed) in [(true, false), (true, true), (false, false), (false, true)] {
                 // The Dispatch is away after so many requests, until the restore has the start.
                 for requests in 0.. {
-                    let label = format!("{call}, closed: {closed}, after {requests} requests");
-                    let (mut enrolled, ring) = Enrolled::on_ring().await;
-                    let lost = enrolled.generation().unwrap();
-                    let before = enrolled.starts_empty();
-                    enrolled.tap_signs(&ring, lost + 1, &label).await;
+                    let label = format!(
+                        "{call}, in place: {in_place}, closed: {closed}, after {requests} requests"
+                    );
+                    let mut enrolled = Enrolled::new(true).await;
+                    let earlier = enrolled.scripted.dispatch.identity_doc().unwrap();
+                    let ring = enrolled.store("ring");
+                    assert!(enrolled.restored(&ring, &label).await.is_empty());
+                    let before = match in_place {
+                        true => enrolled.brings(Back::Version(earlier)),
+                        false => Back::Dispatch(enrolled.starts_empty()),
+                    };
+                    enrolled.tap_signs(&ring, 2, &label).await;
                     let new = enrolled.store("new");
                     let signs = enrolled.taps_until(&new, requests, closed).await;
                     let starts = enrolled.has_start(&new).await;
                     if starts {
-                        // As on "ring", whose start arrived too.
-                        let waits = !closed && ["run", "approve"].contains(&call);
-                        let code = if waits { RETRY } else { RESTORE };
-                        enrolled.stops(call, code, before, &label).await;
+                        enrolled.stops(call, before, &label).await;
                     }
                     enrolled.end().await;
                     if starts {
@@ -1649,7 +1683,7 @@ async fn a_start_in_a_backup_that_never_arrived_writes_nothing_once_the_account_
                 let signs = enrolled.taps_until(&new, requests, false).await;
                 if enrolled.has_start(&new).await {
                     cut_off += 1;
-                    enrolled.stops(call, RESTORE, before, &label).await;
+                    enrolled.stops(call, Back::Dispatch(before), &label).await;
                 }
                 enrolled.end().await;
                 if signs.is_ok() {
