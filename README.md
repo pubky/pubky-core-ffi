@@ -366,11 +366,15 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   that is served goes on or is taken over, and nothing starts again in an outage, nor while the
   operator of the Dispatch may still bring the account back. Those answer
   `dispatch-pending/retry`. A start that was interrupted is finished by the same call or by
-  `dispatch_resume`, never made a second time. When it can't be finished, `dispatch_resume`
+  `dispatch_resume`, never made a second time, and it goes on with the account from before if
+  the operator has that one back by then. When it can't be finished, `dispatch_resume`
   answers with a code again. After `account-lost`, because the Dispatch lost the account once
   more, the same call makes another start. After `other-signer`, because another device started
-  it first, only the take-over does. The apps are connected again then, so it answers `confirm`
-  before it cuts one off. Another device that signed before learns it with `other-signer`.
+  it first or signs for the account that is back, only the take-over does. The apps are
+  connected again then, so it answers `confirm` before it cuts one off. Another device that
+  signed before learns it with `other-signer`. A Dispatch that went back to before a finished
+  start takes no version from anyone. `dispatch_take_over_signing` answers `restore` then and
+  writes nothing, so that the devices go on once the operator has the later account back.
 - When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled
