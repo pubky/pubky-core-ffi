@@ -10,8 +10,8 @@ use pubky_dispatch_core::records::{IdentityDoc, SignerBackup, IDENTITY_PATH, SIG
 
 use super::*;
 
-/// The creation of the account that this install's last start was made for, by identity. Nothing
-/// when the Dispatch served no version of it then.
+/// The creation of the account that this install's last start was made for, by identity. Empty when
+/// the Dispatch served no version of it then. There is none for a start that a backup brought.
 const STARTED_NS: &str = "pubky-core-ffi/dispatch-started";
 
 /// The identity's account, as its Dispatch and the signed copies of `identity.json` have it.
@@ -81,7 +81,8 @@ impl Account {
     }
 
     /// Whether the start that `signer` has under way was made for the account that the Dispatch has
-    /// now, and nothing was signed there since.
+    /// now, and nothing was signed there since. One that a backup brought had arrived, as the
+    /// signer restores no other: the Dispatch has that account until it goes back.
     fn is_started(
         &self,
         signer: &Signer,
@@ -89,10 +90,22 @@ impl Account {
         identity: &str,
     ) -> Result<bool, PubkyCoreError> {
         let started = store.get(STARTED_NS, identity.as_bytes());
+        let Some(started) = started.map_err(store_error)? else {
+            return Ok(!self.is_before_start());
+        };
         let created = self.created.map(|created| created.to_be_bytes().to_vec());
-        let is_same = created.is_some() && started.map_err(store_error)? == created;
+        let is_same = created.is_some_and(|created| created == started);
         Ok(is_same && !self.is_ahead(signer).map_err(signer_error)?)
     }
+}
+
+/// Before this install restores the account: no start that its records have then is its own.
+pub(super) fn forget_start(store: &Arc<SqliteStore>, identity: &str) -> Result<(), PubkyCoreError> {
+    let mut batch = WriteBatch::new();
+    batch
+        .delete(STARTED_NS, identity.as_bytes().to_vec())
+        .map_err(|error| validation(format!("start: {error}")))?;
+    store.commit(batch).map_err(store_error)
 }
 
 /// Whether `error` is the Dispatch's word that it lost the account for good.

@@ -23,6 +23,9 @@ const ACCOUNT_LOST: &str = "dispatch-refused/account-lost: ";
 const RESTORE: &str = "dispatch-refused/restore: ";
 const RETRY: &str = "dispatch-pending/retry: ";
 
+/// The calls that go on with a start of the account.
+const CALLS: [&str; 5] = ["run", "approve", "take over", "set up again", "revoke"];
+
 /// What a start sends that doesn't arrive.
 #[derive(Clone, Copy, Debug)]
 enum Sent {
@@ -282,6 +285,93 @@ impl Enrolled {
         let new = enrolled.store("new");
         enrolled.tap_signs(&new, lost + 1, "faster").await;
         (enrolled, ring)
+    }
+
+    /// The user has the install on `store` manage the pubky, whose Dispatch is away after so many
+    /// `requests`. The app is `closed` before it notes that the call ended.
+    async fn taps_until(
+        &self,
+        store: &Arc<SqliteStore>,
+        requests: usize,
+        closed: bool,
+    ) -> Result<Signs, String> {
+        let mut env = self.scripted.env(store);
+        env.transport = Arc::new(CutOff {
+            real: env.transport.clone(),
+            left: AtomicUsize::new(requests),
+        });
+        let (here, signs) = self.tap(store, env).await;
+        if let (Ok(Signs::This), Some(signer), false) = (&signs, &here, closed) {
+            note_restored(store, &self.identity(), signer, &self.grants).unwrap();
+        }
+        close_any(here).await;
+        signs.map_err(|error| error.to_string())
+    }
+
+    /// Whether the install on `store` has a start under way.
+    async fn has_start(&self, store: &Arc<SqliteStore>) -> bool {
+        let Ok(signer) = self.open(store).await else {
+            return false;
+        };
+        let starts = is_starting(&signer);
+        signer.close().await.unwrap();
+        starts
+    }
+
+    /// The Dispatch `before` is back, and the user makes `call` on "new", which has a start under
+    /// way from the later one. It answers `code`, and neither it nor another device writes
+    /// anything. All goes on once the operator has the later Dispatch back.
+    async fn stops(&mut self, call: &str, code: &str, before: Before, label: &str) {
+        let after = self.is_back(before);
+        let stands = self.stands();
+        let named = self.scripted.dispatch.identity_doc().unwrap().body().signer;
+        let [new, ring, newer] = ["new", "ring", "newer"].map(|name| self.store(name));
+        // A revocation goes through once this device signs again.
+        let code = if call == "revoke" { RETRY } else { code };
+        for _ in 0..2 {
+            let error = self.calls(call, &new, named).await.unwrap_err();
+            assert!(error.contains(code), "{label}: {error}");
+            assert!(self.stands() == stands, "{label}: {error}");
+        }
+        for store in [&new, &ring, &newer] {
+            let error = self.tap_fails(store, self.scripted.env(store), label).await;
+            assert!(error.contains(RESTORE), "{label}: {error}");
+        }
+        assert!(self.stands() == stands, "{label}");
+
+        self.is_back(after);
+        let (here, signs) = self.tap(&new, self.scripted.env(&new)).await;
+        assert_eq!(signs.map_err(|e| e.to_string()), Ok(Signs::This), "{label}");
+        self.signs(&new, here.unwrap(), label).await;
+    }
+
+    /// One of [`CALLS`] on `store`. `remembered` is the ID that this install had before.
+    async fn calls(
+        &self,
+        call: &str,
+        store: &Arc<SqliteStore>,
+        remembered: [u8; 16],
+    ) -> Result<(), String> {
+        let env = self.scripted.env(store);
+        let (here, signs) = match call {
+            "take over" => self.tap(store, env).await,
+            "set up again" => {
+                let (here, signs) = self.sets_up_again(store, env, Some(remembered)).await;
+                (here, signs.map_err(validation))
+            }
+            "run" => return self.runs(store).await.map(|_| ()),
+            "approve" => {
+                let (_, approved) = self.approves(store, "late.example").await;
+                return approved.map_err(|error| error.to_string());
+            }
+            _ => {
+                let revoked = self.revokes(store, "to.bitkit").await;
+                return revoked.map(|_| ()).map_err(|error| error.to_string());
+            }
+        };
+        close_any(here).await;
+        assert!(signs.is_err() || matches!(signs, Ok(Signs::This)), "{call}");
+        signs.map(|_| ()).map_err(|error| error.to_string())
     }
 
     /// What the next run of the install on `store` answers.
@@ -1456,44 +1546,134 @@ async fn a_start_is_not_made_again_for_an_account_that_comes_back_during_it() {
 #[tokio::test]
 async fn a_restore_of_a_finished_start_goes_on_after_the_dispatch_was_away() {
     on_runtime(async {
-        for call in ["run", "approve"] {
-            // The Dispatch is away after so many requests of the restore.
+        for call in CALLS {
+            // The app may be closed once the signer has the restore, before that is noted. The
+            // device may have started the account itself before.
+            for (closed, started) in [(false, false), (true, false), (true, true)] {
+                // The Dispatch is away after so many requests of the restore.
+                let mut cut_off = 0;
+                for requests in 0.. {
+                    let label = format!(
+                        "{call}, closed: {closed}, started: {started}, after {requests} requests"
+                    );
+                    let (enrolled, ring) = Enrolled::on_ring().await;
+                    let new = enrolled.store("new");
+                    if started {
+                        let lost = enrolled.lose(Lost::ForGood);
+                        enrolled.tap_signs(&new, lost + 1, &label).await;
+                        enrolled.tap_signs(&ring, lost + 1, &label).await;
+                    }
+                    let lost = enrolled.lose(Lost::ForGood);
+                    let named = enrolled.tap_signs(&ring, lost + 1, &label).await;
+                    let signs = enrolled.taps_until(&new, requests, closed).await;
+                    // The backup is the first version of the start, which is sent once more.
+                    let is_cut_off = enrolled.has_start(&new).await;
+                    if is_cut_off {
+                        cut_off += 1;
+                        assert_eq!(enrolled.named().await, named, "{label}");
+                        let called = enrolled.calls(call, &new, named).await;
+                        // Without the note the revocation waits for the next run.
+                        if call == "revoke" && !closed {
+                            let error = called.unwrap_err();
+                            assert!(error.contains(RETRY), "{label}: {error}");
+                            assert_eq!(enrolled.runs(&new).await, Ok(0), "{label}");
+                        } else {
+                            assert_eq!(called, Ok(()), "{label}");
+                        }
+                        assert_ne!(enrolled.named().await, named, "{label}");
+                        assert_eq!(enrolled.runs(&new).await, Ok(0), "{label}");
+                        if call == "revoke" {
+                            enrolled.assert_removed(&enrolled.app_id, &label);
+                        } else {
+                            enrolled.tap_signs(&new, lost + 1, &label).await;
+                        }
+                    }
+                    enrolled.end().await;
+                    if signs.is_ok() && !is_cut_off {
+                        break;
+                    }
+                }
+                assert!(cut_off > 0, "{call}, closed: {closed}, started: {started}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restored_start_writes_nothing_once_the_account_is_back() {
+    on_runtime(async {
+        for call in CALLS {
+            for closed in [false, true] {
+                // The Dispatch is away after so many requests, until the restore has the start.
+                for requests in 0.. {
+                    let label = format!("{call}, closed: {closed}, after {requests} requests");
+                    let (mut enrolled, ring) = Enrolled::on_ring().await;
+                    let lost = enrolled.generation().unwrap();
+                    let before = enrolled.starts_empty();
+                    enrolled.tap_signs(&ring, lost + 1, &label).await;
+                    let new = enrolled.store("new");
+                    let signs = enrolled.taps_until(&new, requests, closed).await;
+                    let starts = enrolled.has_start(&new).await;
+                    if starts {
+                        // As on "ring", whose start arrived too.
+                        let waits = !closed && ["run", "approve"].contains(&call);
+                        let code = if waits { RETRY } else { RESTORE };
+                        enrolled.stops(call, code, before, &label).await;
+                    }
+                    enrolled.end().await;
+                    if starts {
+                        break;
+                    }
+                    assert!(signs.is_err(), "{label}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_in_a_backup_that_never_arrived_writes_nothing_once_the_account_is_back() {
+    on_runtime(async {
+        for call in CALLS {
             let mut cut_off = 0;
+            // The other device doesn't restore that backup, but starts the account itself, which is
+            // cut off after so many requests.
             for requests in 0.. {
                 let label = format!("{call}, after {requests} requests");
-                let (enrolled, ring) = Enrolled::on_ring().await;
-                let lost = enrolled.lose(Lost::ForGood);
-                let named = enrolled.tap_signs(&ring, lost + 1, &label).await;
+                let (mut enrolled, ring) = Enrolled::on_ring().await;
+                let sent = Sent::Version;
+                let before = enrolled.is_cut_off(&ring, sent, false, &label).await;
                 let new = enrolled.store("new");
-                let mut env = enrolled.scripted.env(&new);
-                env.transport = Arc::new(CutOff {
-                    real: env.transport.clone(),
-                    left: AtomicUsize::new(requests),
-                });
-                let (here, signs) = enrolled.tap(&new, env).await;
-                let is_cut_off = here.as_ref().is_some_and(is_starting);
-                if let (Ok(Signs::This), Some(signer)) = (&signs, &here) {
-                    let (identity, grants) = (enrolled.identity(), &enrolled.grants);
-                    note_restored(&new, &identity, signer, grants).unwrap();
-                }
-                close_any(here).await;
-                // The backup is the first version of the start, which the signer sends once more.
-                if is_cut_off {
+                let signs = enrolled.taps_until(&new, requests, false).await;
+                if enrolled.has_start(&new).await {
                     cut_off += 1;
-                    assert_eq!(enrolled.named().await, named, "{label}");
-                    match call {
-                        "run" => assert_eq!(enrolled.runs(&new).await, Ok(0), "{label}"),
-                        _ => enrolled.approves(&new, "late.example").await.1.unwrap(),
-                    }
-                    assert_ne!(enrolled.named().await, named, "{label}");
-                    enrolled.tap_signs(&new, lost + 1, &label).await;
+                    enrolled.stops(call, RESTORE, before, &label).await;
                 }
                 enrolled.end().await;
-                if signs.is_ok() && !is_cut_off {
+                if signs.is_ok() {
                     break;
                 }
             }
             assert!(cut_off > 0, "{call}");
+        }
+        // Nor does it once the account is back.
+        for requests in 0..8 {
+            let label = format!("back before the restore, after {requests} requests");
+            let (mut enrolled, ring) = Enrolled::on_ring().await;
+            let sent = Sent::Version;
+            let before = enrolled.is_cut_off(&ring, sent, false, &label).await;
+            enrolled.is_back(before);
+            let stands = enrolled.stands();
+            let new = enrolled.store("new");
+            let error = enrolled.taps_until(&new, requests, false).await;
+            let error = error.unwrap_err();
+            let code = if requests < 2 { RETRY } else { RESTORE };
+            assert!(error.contains(code), "{label}: {error}");
+            assert!(!enrolled.has_start(&new).await, "{label}");
+            assert!(enrolled.stands() == stands, "{label}");
+            enrolled.end().await;
         }
     })
     .await;

@@ -12,7 +12,8 @@ use pubky_dispatch_signer::{
 };
 
 use super::account_loss::{
-    account, give_up_start, go_on_with_start, is_starting, may_come_back, start_refused, Loss,
+    account, forget_start, give_up_start, go_on_with_start, is_starting, may_come_back,
+    start_refused, Loss,
 };
 use super::*;
 
@@ -474,6 +475,7 @@ async fn make_signer(
         } else {
             (UserConfirmed::shown_and_confirmed().into(), Vec::new())
         };
+        forget_start(store, identity)?;
         put_apps(RESTORING_NS, store, identity, Some(&lost))?;
         begun.goes_on = true;
         backup.seen().restoring = true;
