@@ -11,6 +11,7 @@ use pubky_dispatch_signer::{
     RestoreConfirmed,
 };
 
+use super::account_loss::{loss, Loss};
 use super::*;
 
 /// The App IDs that recoveries with the key alone revoked, 16 bytes each, by identity, until their
@@ -194,7 +195,13 @@ pub(super) fn restoring(
     identity: &str,
     signer: &Signer,
 ) -> Result<bool, PubkyCoreError> {
-    let begun = signer.status() == SignerStatus::Signing || signer.pending_key_recovery().is_some();
+    let begun = matches!(
+        signer.status(),
+        SignerStatus::Signing
+            | SignerStatus::Recovering { .. }
+            | SignerStatus::RecoveryRefused { .. }
+    );
+    let begun = begun || signer.pending_key_recovery().is_some();
     Ok(begun && unfinished(store, identity)?)
 }
 
@@ -317,10 +324,20 @@ pub(super) async fn restore(
     let made = async {
         let grants = grants().await?;
         let begun = &mut begun;
-        let signs = make_signer(
+        let made = make_signer(
             here, env, store, keypair, replaces, &grants, confirmed, begun,
         )
-        .await?;
+        .await;
+        let signs = match made {
+            Err(error) => {
+                let past = past_a_loss(
+                    here, env, store, keypair, replaces, &grants, confirmed, begun, error,
+                );
+                // On the heap, as it is rarely needed and would add to the stack of every restore.
+                Box::pin(past).await?
+            }
+            Ok(signs) => signs,
+        };
         if signs == Signs::None {
             end_without_account(here, env, store, keypair).await?;
         }
@@ -383,9 +400,7 @@ async fn make_signer(
     }
     // The recovery it ended was all that this store held.
     if matches!(resumed, Err(SignerError::Refused(Refusal::NotSetUp))) {
-        if let Some(signer) = here.take() {
-            signer.close().await.map_err(restore_error)?;
-        }
+        close_here(here).await?;
     }
     let signing = match here {
         None => false,
@@ -400,7 +415,8 @@ async fn make_signer(
             SignerStatus::ManagedBy { .. }
             | SignerStatus::FirstAccountPresent
             | SignerStatus::FirstEnrollmentHeld
-            | SignerStatus::RecordsBehind { .. } => {
+            | SignerStatus::RecordsBehind { .. }
+            | SignerStatus::RecoveryRefused { .. } => {
                 // The interrupted recovery comes before a new one: it knows which apps it revokes.
                 if signer.pending_key_recovery().is_some() {
                     resumed.map_err(restore_error)?;
@@ -411,18 +427,11 @@ async fn make_signer(
         },
     };
     let own = here.as_ref().map(Signer::install_id);
-    let may_replace = |survey: &KeyRecoverySurvey| {
-        let named = match replaces {
-            Replaces::Remembered(id) => *id == Some(hex::encode(survey.signer)),
-            Replaces::Any => true,
-        };
-        named || own == Some(survey.signer)
-    };
     let (mut stale, mut changed, mut key_alone) = (false, false, false);
     loop {
         let survey = match survey(here, env, keypair).await? {
             Ok(survey) if signing && own == Some(survey.signer) => return Ok(Signs::This),
-            Ok(survey) if may_replace(&survey) => survey,
+            Ok(survey) if may_replace(replaces, own, survey.signer) => survey,
             Ok(_) => return Ok(Signs::Other),
             Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::NoCopy))) => {
                 return Ok(Signs::None);
@@ -460,6 +469,136 @@ async fn make_signer(
             Err(error) => return Err(restore_error(error)),
         }
     }
+}
+
+/// What [`restore`] does after [`make_signer`] failed with `error`. When the Dispatch lost the
+/// account for good, the user's own action starts it again, and nothing else does. Such an action
+/// also goes on past an alarm about a copy of `identity.json` that contradicted the signer's: it is
+/// raised again if that still does.
+#[allow(clippy::too_many_arguments)]
+async fn past_a_loss(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    replaces: &Replaces,
+    grants: &[GrantInfo],
+    confirmed: Option<&str>,
+    begun: &mut Begun,
+    error: PubkyCoreError,
+) -> Result<Signs, PubkyCoreError> {
+    // Records of this install that can't be read stay as they are.
+    if here.is_none() {
+        let records = Signer::open(env.clone(), keyring(keypair)?).await;
+        if !matches!(records, Err(SignerError::Refused(Refusal::NotSetUp))) {
+            return Err(error);
+        }
+    }
+    let by_user = matches!(replaces, Replaces::Any);
+    let origin = match here.as_ref().map(Signer::status) {
+        // Another install started the account again, and the signer has no way back from its own
+        // start: only a later one goes on.
+        Some(SignerStatus::Recovering { origin })
+            if by_user && is_refused_as(&error, REFUSED_OTHER_SIGNER) =>
+        {
+            origin
+        }
+        _ => match loss(here.as_ref(), env, keypair).await {
+            Ok(Some(Loss::ForNow)) => {
+                let waits = "the operator of the Dispatch may still bring the account back";
+                return Err(pending_error(validation(waits)));
+            }
+            Ok(Some(Loss::ForGood { origin, .. })) if by_user => origin,
+            Ok(Some(Loss::ForGood { signer, .. })) => {
+                let own = here.as_ref().map(Signer::install_id);
+                return match may_replace(replaces, own, signer) {
+                    true => Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again")),
+                    false => Ok(Signs::Other),
+                };
+            }
+            Ok(None) if by_user => {
+                if !clear_alarms(here).await? {
+                    return Err(error);
+                }
+                close_here(here).await?;
+                return make_signer(
+                    here, env, store, keypair, replaces, grants, confirmed, begun,
+                )
+                .await;
+            }
+            // Without an answer nothing says that it is lost.
+            Ok(None) | Err(_) => return Err(error),
+        },
+    };
+    start_again(here, env, store, keypair, &origin, begun).await
+}
+
+/// Start the account again at its Dispatch `origin`, one generation on (Dispatch spec 12.6). Once
+/// the signer's records have the start, [`Signer::resume`] finishes it, in whichever call.
+///
+/// It doesn't ask about the apps that nobody has the certificate of, as [`make_signer`] does: every
+/// app is cut off until the start, and these don't come back without it either.
+async fn start_again(
+    here: &mut Option<Signer>,
+    env: &SignerEnv,
+    store: &Arc<SqliteStore>,
+    keypair: &Keypair,
+    origin: &str,
+    begun: &mut Begun,
+) -> Result<Signs, PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    close_here(here).await?;
+    let survey = Signer::survey_provider_loss_with_key(env.clone(), keyring(keypair)?, origin);
+    let survey = survey.await.map_err(restore_error)?;
+    put_apps(RESTORING_NS, store, identity, Some(&lost_in(&survey)))?;
+    begun.goes_on = true;
+    let accepted = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
+    let started =
+        Signer::declare_provider_loss_with_key(env.clone(), keyring(keypair)?, accepted).await;
+    *here = Some(started.map_err(restore_error)?);
+    // An alarm about the Homeserver's copy kept the new version from it.
+    if clear_alarms(here).await? {
+        if let Some(signer) = here {
+            signer.resume().await.map_err(restore_error)?;
+        }
+    }
+    Ok(Signs::This)
+}
+
+/// Clear the alarms that the signer in `here` holds about copies of `identity.json`, which stop it.
+/// Returns whether there were any. One that the Dispatch's copy raises again is the error.
+async fn clear_alarms(here: &mut Option<Signer>) -> Result<bool, PubkyCoreError> {
+    let Some(signer) = here else {
+        return Ok(false);
+    };
+    let mut alarms = signer.alert_occurrences();
+    alarms.retain(|told| {
+        matches!(
+            told.alert,
+            Alert::Rollback { .. } | Alert::Equivocation { .. }
+        )
+    });
+    for told in &alarms {
+        signer.clear_alert(told).await.map_err(restore_error)?;
+    }
+    Ok(!alarms.is_empty())
+}
+
+/// The next call opens the records itself.
+async fn close_here(here: &mut Option<Signer>) -> Result<(), PubkyCoreError> {
+    match here.take() {
+        Some(signer) => signer.close().await.map_err(restore_error),
+        None => Ok(()),
+    }
+}
+
+/// Whether this install, `own` by its records, may take the place of the install `named`.
+fn may_replace(replaces: &Replaces, own: Option<[u8; 16]>, named: [u8; 16]) -> bool {
+    let allowed = match replaces {
+        Replaces::Remembered(id) => *id == Some(hex::encode(named)),
+        Replaces::Any => true,
+    };
+    allowed || own == Some(named)
 }
 
 /// Whether the backup is of no use because the account went on without it. The Dispatch that a stale

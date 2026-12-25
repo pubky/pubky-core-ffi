@@ -1,0 +1,497 @@
+//! Starting an account again that its Dispatch lost for good.
+
+use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::keys::IdentityKey;
+use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
+
+use super::restore::{close_any, offline, on_runtime, restore, Enrolled, Failed};
+use super::*;
+use crate::dispatch_signer::restore::{note_restored, unfinished, Replaces, Signs};
+
+const ACCOUNT_LOST: &str = "dispatch-refused/account-lost: ";
+const RETRY: &str = "dispatch-pending/retry: ";
+
+/// What the Dispatch says of the account after it lost it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+    /// Its operator may still bring it back.
+    ForNow,
+    ForGood,
+    /// It holds nothing of it, and doesn't know that it had one.
+    Unknown,
+}
+
+impl Enrolled {
+    /// [`Enrolled::new`], with the install on the store returned signing since.
+    async fn on_ring() -> (Self, Arc<SqliteStore>) {
+        let enrolled = Self::new(true).await;
+        let ring = enrolled.store("ring");
+        assert!(enrolled.restored(&ring, "on ring").await.is_empty());
+        (enrolled, ring)
+    }
+
+    fn generation(&self) -> Option<u64> {
+        let served = self.scripted.dispatch.identity_doc();
+        served.map(|doc| doc.generation())
+    }
+
+    /// Returns the generation that is lost.
+    fn lose(&self, lost: Lost) -> u64 {
+        let dispatch = &self.scripted.dispatch;
+        let generation = self.generation().unwrap();
+        dispatch.lose_account();
+        match lost {
+            Lost::ForNow => {}
+            Lost::ForGood => dispatch.retire(generation),
+            Lost::Unknown => dispatch.lose_mark(),
+        }
+        self.scripted.clock.advance_ms(1_000);
+        generation
+    }
+
+    /// The different enrollments sent so far.
+    fn enrollments(&self) -> usize {
+        let sent = self.scripted.transport.requests();
+        let sent = sent.iter().filter(|r| r.path_and_query.contains("/enroll"));
+        let bodies: std::collections::HashSet<_> = sent.map(|r| r.body.clone()).collect();
+        bodies.len()
+    }
+
+    /// The user has the install on `store` manage the pubky, through `env`.
+    async fn tap(
+        &self,
+        store: &Arc<SqliteStore>,
+        env: SignerEnv,
+    ) -> (Option<Signer>, Result<Signs, PubkyCoreError>) {
+        let (mut here, any) = (None, Replaces::Any);
+        let (keypair, grants) = (&self.keypair, &self.grants);
+        let signs = restore(&mut here, &env, store, keypair, &any, grants, None).await;
+        (here, signs)
+    }
+
+    /// The tap that can't go through now. Returns its error.
+    async fn tap_fails(&self, store: &Arc<SqliteStore>, env: SignerEnv, label: &str) -> String {
+        let (here, signs) = self.tap(store, env).await;
+        close_any(here).await;
+        match signs {
+            Err(error) => error.to_string(),
+            Ok(signs) => panic!("{label}: {signs:?}"),
+        }
+    }
+
+    /// The tap goes through: the install on `store` signs for the account at `generation`, and the
+    /// app is still connected.
+    async fn tap_signs(&self, store: &Arc<SqliteStore>, generation: u64, label: &str) -> [u8; 16] {
+        let (here, signs) = self.tap(store, self.scripted.env(store)).await;
+        assert_eq!(signs.map_err(|e| e.to_string()), Ok(Signs::This), "{label}");
+        self.assert_started(store, here.unwrap(), generation, label)
+            .await
+    }
+
+    async fn assert_started(
+        &self,
+        store: &Arc<SqliteStore>,
+        signer: Signer,
+        generation: u64,
+        label: &str,
+    ) -> [u8; 16] {
+        let named = signer.install_id();
+        assert!(self.signs(store, signer, label).await.is_empty(), "{label}");
+        assert_eq!(self.generation(), Some(generation), "{label}");
+        let served = self.scripted.dispatch.identity_doc().unwrap();
+        assert!(served.listed_cert(&self.app_id).is_some(), "{label}");
+        let files = &self.scripted.files;
+        let published = files.file(self.keypair.public_key().to_bytes(), IDENTITY_PATH);
+        let published: SignedDoc = serde_json::from_slice(&published.unwrap()).unwrap();
+        assert_eq!(&published, served.signed(), "{label}");
+        self.assert_connected(store, label);
+        assert!(!unfinished(store, &self.identity()).unwrap(), "{label}");
+        named
+    }
+
+    /// What the next run of the install on `store` answers.
+    async fn runs(&self, store: &Arc<SqliteStore>) -> Result<u32, String> {
+        let mut signer = self.open(store).await.unwrap();
+        let resumed = self.resumed(store, &mut signer).await;
+        signer.close().await.unwrap();
+        resumed.map_err(|error| error.to_string())
+    }
+
+    /// Another body stands at the newest version on the Homeserver, which stops the install on
+    /// `store` once it is to sign something.
+    async fn contradict(&self, store: &Arc<SqliteStore>) {
+        let served = self.scripted.dispatch.identity_doc().unwrap();
+        let mut body = served.body().clone();
+        body.record_max_age = Some(86_400);
+        let other = IdentityDoc::sign(&IdentityKey::from_secret(self.keypair.secret()), body);
+        let other = serde_json::to_vec(other.unwrap().signed()).unwrap();
+        let identity = self.keypair.public_key().to_bytes();
+        self.scripted.files.put(identity, IDENTITY_PATH, other);
+        self.approves(store, "late.example").await.1.unwrap_err();
+        let error = self.runs(store).await.unwrap_err();
+        assert!(error.contains("dispatch-refused/restore: "), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_account_has_a_code_of_its_own() {
+    on_runtime(async {
+        for (lost, code) in [
+            (Lost::ForNow, RETRY),
+            (Lost::ForGood, ACCOUNT_LOST),
+            (Lost::Unknown, ACCOUNT_LOST),
+        ] {
+            let (enrolled, ring) = Enrolled::on_ring().await;
+            let named = enrolled.named().await;
+            enrolled.lose(lost);
+            let sent = enrolled.enrollments();
+            for _ in 0..2 {
+                let error = enrolled.runs(&ring).await.unwrap_err();
+                assert!(error.contains(code), "{lost:?}, a run: {error}");
+            }
+            // Neither does a restore start it again, which nobody asked for that.
+            let after = enrolled.store("after");
+            let env = enrolled.scripted.env(&after);
+            let restored = async |remembered: [u8; 16]| {
+                let (mut here, keypair) = (None, &enrolled.keypair);
+                let replaces = Replaces::Remembered(Some(hex::encode(remembered)));
+                let signs = restore(&mut here, &env, &after, keypair, &replaces, &[], None).await;
+                close_any(here).await;
+                signs.map_err(|error| error.to_string())
+            };
+            let error = restored(named).await.unwrap_err();
+            assert!(error.contains(code), "{lost:?}, a restore: {error}");
+            if lost != Lost::ForNow {
+                // An install that didn't sign has nothing to do with it.
+                assert_eq!(restored([7; 16]).await, Ok(Signs::Other), "{lost:?}");
+            }
+            assert_eq!(enrolled.enrollments(), sent, "{lost:?}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tap_starts_a_lost_account_again_and_a_healthy_one_goes_on() {
+    on_runtime(async {
+        for lost in [Lost::ForGood, Lost::Unknown] {
+            let label = format!("{lost:?}");
+            let (enrolled, ring) = Enrolled::on_ring().await;
+            let named = enrolled.named().await;
+            let first = enrolled.generation().unwrap();
+            assert_eq!(enrolled.tap_signs(&ring, first, "healthy").await, named);
+
+            enrolled.lose(lost);
+            enrolled.runs(&ring).await.unwrap_err();
+            let again = enrolled.tap_signs(&ring, first + 1, &label).await;
+            assert_eq!(again, named, "{label}");
+            assert_eq!(enrolled.runs(&ring).await, Ok(0), "{label}");
+            let sent = enrolled.enrollments();
+            enrolled.tap_signs(&ring, first + 1, &label).await;
+            assert_eq!(enrolled.enrollments(), sent, "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+/// The way to the Dispatch, where something else answers or nothing does.
+struct Elsewhere(Option<u16>);
+
+impl Transport for Elsewhere {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        assert!(!request.path_and_query.contains("/enroll"));
+        let answer = self.0.ok_or_else(offline).map(|status| Response {
+            status,
+            headers: Vec::new(),
+            body: br#"{"code":"not_found","message":"","current":{"hosted":false}}"#.to_vec(),
+        });
+        Box::pin(std::future::ready(answer))
+    }
+}
+
+#[tokio::test]
+async fn an_account_starts_again_only_when_its_dispatch_says_that_it_is_lost() {
+    on_runtime(async {
+        let (enrolled, ring) = Enrolled::on_ring().await;
+        let lost = enrolled.lose(Lost::ForNow);
+        let sent = enrolled.enrollments();
+        let new = enrolled.store("new");
+        for store in [&ring, &new] {
+            let env = enrolled.scripted.env(store);
+            let error = enrolled.tap_fails(store, env, "may come back").await;
+            assert!(error.contains(RETRY), "{error}");
+        }
+        enrolled.scripted.dispatch.retire(lost);
+        for answer in [None, Some(404), Some(503)] {
+            for store in [&ring, &new] {
+                let env = SignerEnv {
+                    transport: Arc::new(Elsewhere(answer)),
+                    ..enrolled.scripted.env(store)
+                };
+                let label = format!("{answer:?}");
+                let error = enrolled.tap_fails(store, env, &label).await;
+                assert!(!error.contains(ACCOUNT_LOST), "{label}: {error}");
+                assert!(answer.is_some() || error.contains(RETRY), "{error}");
+            }
+        }
+        assert_eq!(enrolled.enrollments(), sent);
+        enrolled.tap_signs(&new, lost + 1, "lost").await;
+
+        // The new one is lost only once the Dispatch says so of it.
+        assert_eq!(enrolled.lose(Lost::ForNow), lost + 1);
+        let sent = enrolled.enrollments();
+        let env = enrolled.scripted.env(&new);
+        let error = enrolled.tap_fails(&new, env, "again").await;
+        assert!(error.contains(RETRY), "{error}");
+        assert_eq!(enrolled.enrollments(), sent);
+        enrolled.scripted.dispatch.retire(lost + 1);
+        enrolled.tap_signs(&new, lost + 2, "lost again").await;
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_that_was_interrupted_is_finished_and_never_made_twice() {
+    on_runtime(async {
+        let unsent = |path: &str| Fault::Unreachable {
+            path: path.into(),
+            after: 0,
+        };
+        let answer_lost = |path: &str| Fault::LoseAnswer { path: path.into() };
+        let faults = [
+            Some(unsent("/v1/enroll")),
+            Some(answer_lost("/v1/enroll")),
+            Some(unsent("/identity")),
+            Some(answer_lost("/identity")),
+            // The Homeserver doesn't take the version.
+            None,
+        ];
+        for fault in faults {
+            // On the install that signed or a new one, and finished by its next run or the tap.
+            for (signed, run) in [(true, true), (true, false), (false, true), (false, false)] {
+                let label = format!("{fault:?}, signed: {signed}, run: {run}");
+                let (enrolled, ring) = Enrolled::on_ring().await;
+                let store = if signed { ring } else { enrolled.store("new") };
+                let lost = enrolled.lose(Lost::ForGood);
+                let sent = enrolled.enrollments();
+                let env = match fault.clone() {
+                    Some(fault) => {
+                        enrolled.scripted.dispatch.fail_next(fault);
+                        enrolled.scripted.env(&store)
+                    }
+                    None => enrolled.env(
+                        &store,
+                        |_| None,
+                        |path| (path == IDENTITY_PATH).then_some(Failed::Unsent),
+                    ),
+                };
+                let error = enrolled.tap_fails(&store, env, &label).await;
+                assert!(error.contains(RETRY), "{label}: {error}");
+                if run {
+                    assert_eq!(enrolled.runs(&store).await, Ok(0), "{label}");
+                }
+                enrolled.tap_signs(&store, lost + 1, &label).await;
+                assert_eq!(enrolled.enrollments(), sent + 1, "{label}");
+                enrolled.end().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_account_started_again_on_one_device_is_taken_over_on_the_other() {
+    on_runtime(async {
+        // How far the other device's own start got before.
+        for before in [None, Some(true), Some(false)] {
+            let label = format!("{before:?}");
+            let (enrolled, ring) = Enrolled::on_ring().await;
+            let lost = enrolled.lose(Lost::ForGood);
+            if let Some(arrived) = before {
+                let path = "/v1/enroll".into();
+                enrolled.scripted.dispatch.fail_next(match arrived {
+                    true => Fault::LoseAnswer { path },
+                    false => Fault::Unreachable { path, after: 0 },
+                });
+                let env = enrolled.scripted.env(&ring);
+                enrolled.tap_fails(&ring, env, &label).await;
+            }
+            let new = enrolled.store("new");
+            let named = enrolled.tap_signs(&new, lost + 1, &label).await;
+
+            for _ in 0..2 {
+                let error = enrolled.runs(&ring).await.unwrap_err();
+                assert!(error.contains("/other-signer: "), "{label}: {error}");
+                assert_eq!(enrolled.named().await, named, "{label}");
+            }
+            // The signer has no way back from a start that never arrived: only a later one goes on.
+            let later = u64::from(before == Some(false));
+            let sent = enrolled.enrollments() + usize::from(before == Some(false));
+            let taken_over = enrolled.tap_signs(&ring, lost + 1 + later, &label).await;
+            assert_ne!(taken_over, named, "{label}");
+            assert_eq!(enrolled.enrollments(), sent, "{label}");
+            let error = enrolled.runs(&new).await.unwrap_err();
+            assert!(error.contains("/other-signer: "), "{label}: {error}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_app_that_nobody_has_the_certificate_of_is_named_after_the_start() {
+    on_runtime(async {
+        let enrolled = Enrolled::new(true).await;
+        let lost = enrolled.lose(Lost::ForGood);
+        let new = enrolled.store("new");
+        // Nobody is asked: the app is cut off until the start, and doesn't come back without it.
+        let (here, signs) = enrolled.key_alone(&new, None).await;
+        assert_eq!(signs.unwrap(), Signs::This);
+        assert_eq!(enrolled.generation(), Some(lost + 1));
+        let here = here.unwrap();
+        let reconnect = note_restored(&new, &enrolled.identity(), &here, &enrolled.grants);
+        assert_eq!(reconnect.unwrap(), ["to.bitkit"]);
+        here.close().await.unwrap();
+        let served = enrolled.scripted.dispatch.identity_doc().unwrap();
+        assert!(served.listed_cert(&enrolled.app_id).is_none());
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_was_kept_at_the_loss_ends_or_goes_on_after_the_start() {
+    on_runtime(async {
+        let (enrolled, ring) = Enrolled::on_ring().await;
+        let identity = enrolled.identity();
+        let (relay, _) = loopback_relay().await;
+        let (link, hash) = client_link("next.example", &["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+        let mut signer = enrolled.open(&ring).await.unwrap();
+        confirm(&signer, &ring, &identity, &link).unwrap();
+        let lost = enrolled.lose(Lost::ForGood);
+
+        // The user signs in from that app again, after the start.
+        let open = open_approvals(&ring, &identity).unwrap();
+        let (mut tried, pieces) = (Vec::new(), &mut Vec::new());
+        let keypair = &enrolled.keypair;
+        let due = resume_open(&mut signer, keypair, &ring, &identity, &mut tried, pieces).await;
+        let due = due.unwrap_err().to_string();
+        assert!(due.contains(ACCOUNT_LOST), "{due}");
+        let ended = resumed_approvals(&ring, &identity, open, tried);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].outcome, DispatchApprovalOutcome::Dropped);
+        assert!(kept_approval(&ring, &identity, &hash).unwrap().is_none());
+        let refused = confirm_and_approve(&mut signer, keypair, &ring, &link).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(ACCOUNT_LOST), "{refused}");
+        signer.close().await.unwrap();
+
+        // A revocation stays, and its app's grants can go at once.
+        let revoked = enrolled.revokes(&ring, "to.bitkit").await;
+        let error = revoked.unwrap_err().to_string();
+        assert!(error.contains(RETRY), "{error}");
+        assert!(revoking(&ring, &identity, "to.bitkit").unwrap());
+
+        let (here, signs) = enrolled.tap(&ring, enrolled.scripted.env(&ring)).await;
+        assert_eq!(signs.unwrap(), Signs::This);
+        assert_eq!(enrolled.generation(), Some(lost + 1));
+        let mut signer = here.unwrap();
+        note_restored(&ring, &identity, &signer, &enrolled.grants).unwrap();
+        enrolled.resumed(&ring, &mut signer).await.unwrap();
+        assert!(!revoking(&ring, &identity, "to.bitkit").unwrap());
+        let served = enrolled.scripted.dispatch.identity_doc().unwrap();
+        assert!(served.listed_cert(&enrolled.app_id).is_none());
+        confirm_and_approve(&mut signer, keypair, &ring, &link)
+            .await
+            .unwrap();
+        signer.close().await.unwrap();
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_account_that_went_back_to_an_earlier_version_starts_again() {
+    on_runtime(async {
+        for signed in [true, false] {
+            let label = format!("signed: {signed}");
+            let enrolled = Enrolled::new(true).await;
+            let earlier = enrolled.scripted.dispatch.identity_doc().unwrap();
+            let ring = enrolled.store("ring");
+            assert!(enrolled.restored(&ring, &label).await.is_empty());
+            enrolled.scripted.dispatch.set_back_to(&earlier);
+            enrolled.scripted.clock.advance_ms(1_000);
+            for _ in 0..2 {
+                let error = enrolled.runs(&ring).await.unwrap_err();
+                assert!(error.contains(ACCOUNT_LOST), "{label}: {error}");
+            }
+            let store = if signed { ring } else { enrolled.store("new") };
+            let generation = earlier.generation() + 1;
+            enrolled.tap_signs(&store, generation, &label).await;
+            assert_eq!(enrolled.runs(&store).await, Ok(0), "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tap_goes_on_past_an_alarm_that_is_over() {
+    on_runtime(async {
+        let enrolled = Enrolled::new(true).await;
+        let dispatch = &enrolled.scripted.dispatch;
+        let earlier = dispatch.identity_doc().unwrap();
+        let ring = enrolled.store("ring");
+        assert!(enrolled.restored(&ring, "before").await.is_empty());
+        let newest = dispatch.identity_doc().unwrap();
+        let (generation, sent) = (newest.generation(), enrolled.enrollments());
+
+        // The operator of the Dispatch corrects it.
+        dispatch.set_back_to(&earlier);
+        let error = enrolled.runs(&ring).await.unwrap_err();
+        assert!(error.contains(ACCOUNT_LOST), "{error}");
+        dispatch.set_back_to(&newest);
+        enrolled.tap_signs(&ring, generation, "corrected").await;
+        assert_eq!(enrolled.runs(&ring).await, Ok(0));
+
+        enrolled.contradict(&ring).await;
+        enrolled.tap_signs(&ring, generation, "published").await;
+        assert_eq!(enrolled.runs(&ring).await, Ok(0));
+        assert_eq!(enrolled.enrollments(), sent);
+
+        // Nor does it keep a new start from the Homeserver.
+        enrolled.contradict(&ring).await;
+        let lost = enrolled.lose(Lost::ForGood);
+        enrolled.tap_signs(&ring, lost + 1, "lost").await;
+        assert_eq!(enrolled.runs(&ring).await, Ok(0));
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_first_set_up_that_was_not_finished_is_no_loss() {
+    let keypair = Keypair::random();
+    let scripted = Scripted::new(&keypair);
+    let dir = std::env::temp_dir().join(format!("dispatch-loss-{}", unix_now_nanos()));
+    let store = |name| open_store(dir.join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap();
+    let mut signer = scripted.create(&store("first"), &keypair).await;
+    scripted.lose_next_version();
+    signer.resume().await.unwrap_err();
+    signer.close().await.unwrap();
+    let new = store("new");
+    let env = scripted.env(&new);
+    let (mut here, any) = (None, Replaces::Any);
+    let signs = restore(&mut here, &env, &new, &keypair, &any, &[], None).await;
+    let error = signs.unwrap_err().to_string();
+    assert!(error.contains("dispatch-refused/restore: "), "{error}");
+    assert!(here.is_none());
+    let sent = scripted.transport.requests();
+    let enrolls = sent.iter().filter(|r| r.path_and_query.contains("/enroll"));
+    assert_eq!(enrolls.count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

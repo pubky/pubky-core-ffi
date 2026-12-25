@@ -94,6 +94,10 @@ async fn an_approval_under_way_stays_when_another_app_left() {
 
 #[tokio::test]
 async fn a_revocation_that_waits_still_ends_every_app_of_its_client() {
+    on_runtime(waiting_revocation()).await;
+}
+
+async fn waiting_revocation() {
     // The other app of the client left before the revocation, or while it waits.
     for left_before in [true, false] {
         let (enrolled, ring, _) = connected().await;

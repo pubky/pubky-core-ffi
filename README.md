@@ -242,8 +242,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
 - A refusal's error details start with `dispatch-refused/<code>: `, where
   `<code>` is one of `no-dispatch`, `other-pubky`, `outside-paths`,
   `signature`, `link`, `origin`, `request`, `first-enrollment-changed`,
-  `first-account-present`, `other-signer`, `label-taken`, `restore`, `store` or
-  `update-required`. Show the user why; no approval is kept.
+  `first-account-present`, `other-signer`, `label-taken`, `account-lost`, `restore`,
+  `store` or `update-required`. Show the user why; no approval is kept.
 - `store` can come from every call: the store in `store_dir` was made with another key or
   is damaged, and stays so. Go on with an empty folder and a new key, and call
   `dispatch_restore`. An error without a code can clear up, as when the folder can't be
@@ -342,6 +342,18 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   user asks for it: the other one stops, and learns it with `other-signer`. Two
   installs that take over by themselves would take the pubky from each other again and
   again.
+- The code `account-lost` means that the pubky's Dispatch lost its account for good, or went back
+  to an earlier version of it. `dispatch_resume` has it in `due`. `dispatch_restore` answers it
+  when this install was the signer, and `other` when another one was. Offer the user the
+  take-over then: `dispatch_take_over_signing` starts the account again at the same Dispatch,
+  also on the device that signed before. The connected apps stay connected. Only one whose
+  certificate can't be found doesn't, and `reconnect` names it. There is no `confirm` for that,
+  because without the start every app stays cut off. It asks the Dispatch itself, so the host
+  makes the same call whatever happened: an account that is served is taken over, and nothing
+  starts again in an outage, nor while the operator of the Dispatch may still bring the account
+  back. Those answer `dispatch-pending/retry`. A start that was interrupted is finished by the
+  same call or by `dispatch_resume`, never made a second time. Another device that signed before
+  learns it with `other-signer`.
 - When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled
@@ -370,7 +382,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
 - `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
   user revokes it on the device or in the app that manages the pubky. The
   revocation stays kept here, as after `restore`. `dispatch_resume` has the same
-  refusal in `due` until this device signs for the pubky again, then finishes it.
+  refusal in `due` until this device signs for the pubky again, then finishes it. While the
+  account is lost, `dispatch_revoke_app` answers `dispatch-pending/retry`: go on with the grants.
 
 ## Building the SDK
 

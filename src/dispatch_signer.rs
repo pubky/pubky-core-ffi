@@ -62,9 +62,9 @@ pub(super) use pubky_dispatch_core::records::{
 use pubky_dispatch_core::scopes::{MAX_SCOPES, MAX_SCOPE_PART};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AddOutcome, AppReview, AppStanding, ApprovalConsent, ApprovedRequest, Homeserver,
+    AddOutcome, Alert, AppReview, AppStanding, ApprovalConsent, ApprovedRequest, Homeserver,
     IdentityKeyring, IdentitySecret, Protocols, RecordsFault, Refusal, SecretVault, Signer,
-    SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
+    SignerEnv, SignerError, SignerStatus, Source, UserConfirmed, VaultError,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreError, StoreKey};
 use url::Url;
@@ -78,6 +78,8 @@ use crate::{
     get_pubky_client, keypair::get_keypair_from_secret_key, PubkyCoreError, TOKIO_RUNTIME,
 };
 
+mod account_loss;
+use account_loss::{binding_conflict, is_starting, lost_for_good};
 mod restore;
 use restore::{
     active_grants, apps_of, finish_restored, keep_lost, restore_signer, restoring, unfinished,
@@ -166,6 +168,11 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
 /// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
+/// The identity's Dispatch lost its account for good, or went back to an earlier version of it.
+/// Until the user has this device or another one start it again ([`dispatch_take_over_signing`]),
+/// nothing can be signed for the identity. The same call answers `dispatch-pending/retry` in an
+/// outage, and while the operator of the Dispatch may still bring the account back.
+pub const REFUSED_ACCOUNT_LOST: &str = "account-lost";
 /// The store in `store_dir` can't be read with `store_key`: it was made with another key, or it is
 /// damaged. It stays so. With an empty folder and a new key, [`dispatch_restore`] sets the signer up
 /// again.
@@ -646,8 +653,9 @@ fn outcome_of(
 ///
 /// Returns JSON:
 /// - `state`: `signing`; `confirm` when going on would revoke apps and nothing was done yet;
-///   `other` when another install signs for the identity and nothing was done; or `none` when the
-///   identity has no Dispatch account, or one that only the next approval sets up;
+///   `other` when another install signs for the identity, also for an account that is lost, and
+///   nothing was done; or `none` when the identity has no Dispatch account, or one that only the
+///   next approval sets up;
 /// - `reconnect`: the client IDs of the apps that a restore with the identity key alone revoked,
 ///   until the user connects them again. A new approval counts for the hour after it was sent, and
 ///   then once the Homeserver lists its grant, which it does when the app used it;
@@ -658,6 +666,9 @@ fn outcome_of(
 /// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
 /// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
 /// stays connected without a grant is in [`dispatch_enrolled_apps`] by its App ID.
+///
+/// An account that this install signed for and its Dispatch lost is refused with
+/// [`REFUSED_ACCOUNT_LOST`]: only [`dispatch_take_over_signing`] starts it again.
 ///
 /// After an error or an interruption, call it again: it finishes what it started. So does the next
 /// [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;
@@ -681,9 +692,18 @@ pub fn dispatch_restore(
 /// stops signing, and the apps the user connected stay connected, unless the answer is `confirm`.
 /// Call it only as the user's own action, which confirms it.
 ///
-/// Also the way on after `other-signer`, `first-account-present` and `first-enrollment-changed`.
-/// It goes on, answers and is called again like [`dispatch_restore`], except that `state` is never
-/// `other`.
+/// Also the way on after `other-signer`, `first-account-present`, `first-enrollment-changed` and
+/// `account-lost`. It goes on, answers and is called again like [`dispatch_restore`], except that
+/// `state` is never `other`.
+///
+/// Where the Dispatch lost the account for good, this starts the account again there, also when
+/// this install signed for it before (Dispatch spec 12.6). It asks the Dispatch itself, so the
+/// caller needs no [`REFUSED_ACCOUNT_LOST`] from before. In an outage, and while the operator of
+/// the Dispatch may still bring the account back, nothing changes and the answer is
+/// `dispatch-pending/retry`. A start never answers `confirm`: every app is cut off until then, and
+/// `reconnect` names those that stay so. It is made once: after an interruption this call or
+/// [`dispatch_resume`] finishes it. Only one that can't end any more is replaced by another, as
+/// when another device started the account at the same time.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_take_over_signing(
     secret_key: String,
@@ -860,6 +880,9 @@ pub fn dispatch_name_app(
 /// whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
 /// refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
 /// then the app stays enrolled, and the user revokes it where the identity is managed.
+///
+/// While the account is lost ([`REFUSED_ACCOUNT_LOST`]), the revocation is kept and answers
+/// `dispatch-pending/retry`: it goes through once the account started again.
 ///
 /// Revoke the app's Homeserver grants only after a result or a `dispatch-pending` error. After any
 /// other error nothing may be kept, and an unfinished restore needs the grants to know the app.
@@ -1093,6 +1116,10 @@ async fn revoke_kept(
                     "the revocation finishes once the signer's newest version is published",
                 )));
             }
+            // The revocation stays kept, and goes through once the account started again.
+            Err(error) if refusal_code(&error) == Some(REFUSED_ACCOUNT_LOST) => {
+                failure.get_or_insert(pending_error(validation(format!("signer: {error}"))));
+            }
             Err(error) => {
                 failure.get_or_insert(signer_error(error));
             }
@@ -1120,6 +1147,12 @@ fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str
         (SignerError::NotNamed { .. }, _) => Some(REFUSED_OTHER_SIGNER),
         (_, SignerStatus::FirstAccountPresent) => Some(REFUSED_FIRST_ACCOUNT_PRESENT),
         (_, SignerStatus::FirstEnrollmentHeld) => Some(REFUSED_FIRST_ENROLLMENT_CHANGED),
+        // The Dispatch refused this install's start of a lost account: it takes another one.
+        (_, SignerStatus::RecoveryRefused { .. }) => Some(REFUSED_ACCOUNT_LOST),
+        // Another install started the account again before this one's start arrived.
+        (SignerError::Dispatch(error), _) if is_starting(signer) && binding_conflict(error) => {
+            Some(REFUSED_OTHER_SIGNER)
+        }
         _ => refusal_code(error),
     }
 }
@@ -3835,6 +3868,11 @@ fn is_refusal(error: &PubkyCoreError) -> bool {
     matches!(error, PubkyCoreError::Validation { details } if details.starts_with(REFUSED_PREFIX))
 }
 
+fn is_refused_as(error: &PubkyCoreError, code: &str) -> bool {
+    matches!(error, PubkyCoreError::Validation { details }
+        if details.starts_with(&format!("{REFUSED_PREFIX}{code}: ")))
+}
+
 fn refused(code: &str, details: &str) -> PubkyCoreError {
     validation(format!("{REFUSED_PREFIX}{code}: {details}"))
 }
@@ -3855,6 +3893,11 @@ fn refusal_code(error: &SignerError) -> Option<&'static str> {
         SignerError::Store(StoreError::Corrupt) => REFUSED_STORE,
         SignerError::Records(RecordsFault::InvalidHeader)
         | SignerError::Refused(Refusal::WrittenByLaterVersion) => REFUSED_UPDATE,
+        SignerError::Dispatch(error) if lost_for_good(error) => REFUSED_ACCOUNT_LOST,
+        SignerError::Alarm(Alert::Rollback {
+            source: Source::Dispatch,
+            ..
+        }) => REFUSED_ACCOUNT_LOST,
         SignerError::Records(_)
         | SignerError::StoredData(_)
         | SignerError::Alarm(_)
@@ -3930,6 +3973,7 @@ mod tests {
 
     use super::*;
 
+    mod account_loss;
     mod leave;
     mod relay;
     mod restore;
