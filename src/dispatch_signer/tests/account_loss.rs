@@ -373,6 +373,63 @@ async fn an_account_started_again_on_one_device_is_taken_over_on_the_other() {
 }
 
 #[tokio::test]
+async fn an_account_whose_newest_version_never_arrived_is_not_lost() {
+    on_runtime(async {
+        // The tap on the install that signed before and on a new one, and a restore by the app.
+        for (name, by_user) in [("before", true), ("new", true), ("new", false)] {
+            let label = format!("{name}, by the user: {by_user}");
+            let enrolled = Enrolled::new(true).await;
+            for name in ["before", "ring"] {
+                let store = enrolled.store(name);
+                assert!(enrolled.restored(&store, &label).await.is_empty());
+            }
+            // The backup has the version, and the Dispatch doesn't.
+            let dispatch = &enrolled.scripted.dispatch;
+            dispatch.fail_next(unsent("/identity"));
+            let ring = enrolled.store("ring");
+            enrolled
+                .approves(&ring, "late.example")
+                .await
+                .1
+                .unwrap_err();
+            let (generation, sent) = (enrolled.generation().unwrap(), enrolled.enrollments());
+
+            let store = enrolled.store(name);
+            let named = hex::encode(enrolled.named().await);
+            let replaces = match by_user {
+                true => Replaces::Any,
+                false => Replaces::Remembered(Some(named)),
+            };
+            let call = async || {
+                let (mut here, env) = (None, enrolled.scripted.env(&store));
+                let (keypair, grants) = (&enrolled.keypair, &enrolled.grants);
+                let signs = restore(&mut here, &env, &store, keypair, &replaces, grants, None);
+                let signs = signs.await.map_err(|error| error.to_string());
+                (here, signs)
+            };
+            // Nor is what this install makes of it, which doesn't arrive either.
+            for _ in 0..2 {
+                dispatch.fail_next(unsent("/identity"));
+                let (here, signs) = call().await;
+                close_any(here).await;
+                let error = signs.unwrap_err();
+                assert!(error.contains(RETRY), "{label}: {error}");
+                assert_eq!(enrolled.generation(), Some(generation), "{label}");
+            }
+            let (here, signs) = call().await;
+            assert_eq!(signs, Ok(Signs::This), "{label}");
+            let here = here.unwrap();
+            enrolled
+                .assert_started(&store, here, generation, &label)
+                .await;
+            assert_eq!(enrolled.enrollments(), sent, "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_account_that_is_lost_once_more_during_its_start_starts_again() {
     on_runtime(async {
         // How far the start got before, and whether the Dispatch still knows that it had one.

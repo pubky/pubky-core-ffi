@@ -88,8 +88,9 @@ pub(super) async fn loss(
     let backup = backup.map(|records| records.identity_doc().clone());
     let own = here.map(Signer::identity_doc).transpose()?.flatten();
     let is_published = published.is_some();
-    // The backup doesn't count: it is written before its version is delivered.
-    let delivered = [&published, &own].into_iter().flatten().map(place).max();
+    // Only this one says that the Dispatch took its version. The backup is written before that, and
+    // a restore makes the backup's version this install's own.
+    let delivered = published.as_ref().map(place);
     let copies: Vec<IdentityDoc> = [published, own, backup].into_iter().flatten().collect();
     let Some(newest) = copies.iter().max_by_key(|doc| place(doc)) else {
         return Ok(None);
