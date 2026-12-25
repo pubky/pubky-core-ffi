@@ -31,15 +31,45 @@ pub(super) fn lost_for_good(error: &ClientError) -> bool {
     }
 }
 
-/// Whether the Dispatch holds another account than the one that the signer's request was made for
-/// (Dispatch account binding 1 and 3), so that it never takes that request.
-pub(super) fn binding_conflict(error: &ClientError) -> bool {
-    let changed = |current: &serde_json::Value| current.get("binding").is_some();
-    error.is_creation_conflict()
-        || matches!(
-            error,
-            ClientError::Dispatch { code: ErrorCode::Conflict, current, .. } if changed(current)
-        )
+/// Whether `signer` started the account again and its Dispatch hasn't taken that yet.
+pub(super) fn is_starting(signer: &Signer) -> bool {
+    matches!(signer.status(), SignerStatus::Recovering { .. })
+}
+
+/// The refusal code when the start that `signer` has under way stopped with `error` and can't go
+/// on, or `None` when the next call goes on with it.
+///
+/// A start is made for the account as the Dispatch had it then (Dispatch account binding 3), and
+/// the signer keeps to it. Why the Dispatch doesn't take it any more is what became of the account
+/// since, and its answer to the start doesn't tell that: after five minutes it only says that the
+/// start expired.
+pub(super) async fn start_refused(
+    signer: &Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+    error: &SignerError,
+) -> Option<&'static str> {
+    let SignerError::Dispatch(error) = error else {
+        return None;
+    };
+    let refused = match error {
+        ClientError::Dispatch { code, .. } => matches!(
+            code,
+            ErrorCode::Conflict | ErrorCode::NotFound | ErrorCode::RecoveryRequired
+        ),
+        // Its key may have changed.
+        ClientError::BadServiceSignature { status } => *status < 500,
+        _ => false,
+    };
+    if !refused || !is_starting(signer) {
+        return None;
+    }
+    match loss(Some(signer), env, keypair).await {
+        // Another install started it before.
+        Ok(None) => Some(REFUSED_OTHER_SIGNER),
+        Ok(Some(Loss::ForGood { .. })) => Some(REFUSED_ACCOUNT_LOST),
+        Ok(Some(Loss::ForNow)) | Err(_) => None,
+    }
 }
 
 /// Ask the Dispatch about the account. `None` when it isn't lost, or was never set up. `here` is
@@ -69,8 +99,6 @@ pub(super) async fn loss(
         origin: origin.clone(),
         signer: newest.body().signer,
     };
-    // A start that this install has under way goes on by itself.
-    let starting = here.is_some_and(is_starting);
 
     let client = |service_key| {
         let key = Arc::new(key());
@@ -80,7 +108,7 @@ pub(super) async fn loss(
     };
     let account = client(None)?.observe_account().await?;
     let Some(created) = account.body().created else {
-        return Ok((!starting).then_some(lost));
+        return Ok(Some(lost));
     };
     let mut answer = apps(client(Some(account.body().service_key)), created).await;
     // An account that hasn't followed a change of the service's key still answers with the one from
@@ -112,28 +140,16 @@ pub(super) async fn loss(
         }) => {
             let known = delivered.map_or(0, |(generation, _)| generation);
             let gone = RecoveryNotice::from_current(&current).is_ok_and(|notice| {
-                let is_current = match starting {
-                    // What the start gave is lost again.
-                    true => notice.generation > known,
-                    false => notice.generation >= known || notice.reason == NoticeReason::MarkLost,
-                };
+                let is_current =
+                    notice.generation >= known || notice.reason == NoticeReason::MarkLost;
                 notice.permanent && is_current
             });
-            return Ok(match (gone, starting) {
-                (true, _) => Some(lost),
-                (false, true) => None,
-                (false, false) => Some(Loss::ForNow),
-            });
+            return Ok(Some(if gone { lost } else { Loss::ForNow }));
         }
         Err(error) if error.is_not_hosted() => true,
         Err(error) => return Err(error.into()),
     };
-    Ok((gone && !starting).then_some(lost))
-}
-
-/// Whether `signer` started the account again and its Dispatch hasn't taken that yet.
-pub(super) fn is_starting(signer: &Signer) -> bool {
-    matches!(signer.status(), SignerStatus::Recovering { .. })
+    Ok(gone.then_some(lost))
 }
 
 /// What the Dispatch says of the account that was created at `created`.

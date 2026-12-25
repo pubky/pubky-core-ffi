@@ -79,7 +79,7 @@ use crate::{
 };
 
 mod account_loss;
-use account_loss::{binding_conflict, is_starting, lost_for_good};
+use account_loss::{is_starting, lost_for_good};
 mod restore;
 use restore::{
     active_grants, apps_of, finish_restored, keep_lost, restore_signer, restoring, unfinished,
@@ -445,7 +445,8 @@ pub fn dispatch_approve_request(
             };
         // An approval doesn't need the restore finished: what fails here, the next resume does.
         let grants = async || active_grants(&home).await;
-        let _ = finish_restored(&store, &identity, &mut signer, grants).await;
+        let env = signer_env(&store, &home)?;
+        let _ = finish_restored(&store, &env, &keypair, &mut signer, grants).await;
         let outcome = approve_open(
             &mut signer,
             &keypair,
@@ -550,11 +551,33 @@ async fn resume_all(
             }
         }
     };
-    // First, so that a kept revocation finds every app of its client.
     let grants = async || active_grants(&home).await;
-    let restored = finish_restored(store, identity, &mut signer, grants).await;
-    let resumed = resume_open(&mut signer, keypair, store, identity, tried, pieces).await;
-    close(signer, home, store, identity, resumed.and(restored)).await
+    let env = signer_env(store, &home)?;
+    let resumed = resume_signer(&mut signer, &env, keypair, store, grants, tried, pieces).await;
+    close(signer, home, store, identity, resumed).await
+}
+
+/// Finish an interrupted restore or take-over, and then the rest ([`resume_open`]).
+async fn resume_signer(
+    signer: &mut Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+    store: &Arc<SqliteStore>,
+    grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
+    tried: &mut Vec<Tried>,
+    pieces: &mut Abandoned,
+) -> Result<(), PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
+    // First, so that a kept revocation finds every app of its client.
+    let restored = finish_restored(store, env, keypair, signer, grants).await;
+    let resumed = match &restored {
+        // Everything else waits for the start of the account, and that one for the user.
+        Err(error) if is_starting(signer) && is_refusal(error) => {
+            drop_unsent(signer, store, identity, pieces)
+        }
+        _ => resume_open(signer, keypair, store, identity, tried, pieces).await,
+    };
+    resumed.and(restored)
 }
 
 /// An approval that [`resume_open`] tried to finish, by its request: delivered, or why it wasn't.
@@ -703,7 +726,7 @@ pub fn dispatch_restore(
 /// `dispatch-pending/retry`. A start never answers `confirm`: every app is cut off until then, and
 /// `reconnect` names those that stay so. It is made once: after an interruption this call or
 /// [`dispatch_resume`] finishes it. Only one that can't end any more is replaced by another, as
-/// when another device started the account at the same time.
+/// when another device started the account first, or the Dispatch lost it once more.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_take_over_signing(
     secret_key: String,
@@ -955,7 +978,7 @@ async fn revoke_found<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pub
     pieces: &mut Abandoned,
 ) -> Result<bool, PubkyCoreError> {
     let identity = &keypair.public_key().z32();
-    let Some(mut signer) = open_signer(env, keypair).await? else {
+    let Some(mut signer) = open_signer(env.clone(), keypair).await? else {
         // The restore stopped before it had a signer. Once it is repeated, `dispatch_resume`
         // revokes the apps it brings.
         if unfinished(store, identity)? {
@@ -967,7 +990,8 @@ async fn revoke_found<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pub
     };
     // First, so that the revocation finds every app of its client. After a failure here,
     // `revoke_open` keeps it.
-    let _ = finish_restored(store, identity, &mut signer, async || grants().await).await;
+    let grants = async || grants().await;
+    let _ = finish_restored(store, &env, keypair, &mut signer, grants).await;
     let outcome = revoke_open(&mut signer, store, identity, client_id, pieces).await;
     close_signer(signer, store, identity, outcome).await
 }
@@ -1150,10 +1174,6 @@ fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str
         (_, SignerStatus::FirstEnrollmentHeld) => Some(REFUSED_FIRST_ENROLLMENT_CHANGED),
         // The Dispatch refused this install's start of a lost account: it takes another one.
         (_, SignerStatus::RecoveryRefused { .. }) => Some(REFUSED_ACCOUNT_LOST),
-        // Another install started the account again before this one's start arrived.
-        (SignerError::Dispatch(error), _) if is_starting(signer) && binding_conflict(error) => {
-            Some(REFUSED_OTHER_SIGNER)
-        }
         _ => refusal_code(error),
     }
 }
@@ -1536,8 +1556,19 @@ fn end_resume(
     let Some(code) = stopped_for_user(signer, &error) else {
         return Err(failure.unwrap_or_else(|| signer_error(error)));
     };
-    // Nothing kept can finish while the signer waits for the user. The records of grants that
-    // went out, or may have, still keep their requests from a second one.
+    drop_unsent(signer, store, identity, pieces)?;
+    Err(refused(code, &format!("signer: {error}")))
+}
+
+/// Drop every kept approval that nothing was sent for, because none can finish while the signer
+/// waits for the user. The records of grants that went out, or may have, still keep their requests
+/// from a second one.
+fn drop_unsent(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    pieces: &mut Abandoned,
+) -> Result<(), PubkyCoreError> {
     for (hash, kept) in pending(store, identity)? {
         if kept
             .as_ref()
@@ -1547,7 +1578,7 @@ fn end_resume(
             forget_dropped(signer, store, identity, kept.as_ref())?;
         }
     }
-    Err(refused(code, &format!("signer: {error}")))
+    Ok(())
 }
 
 /// The claim the signer holds for `kept`, when it signed it before. The app already got the claim
@@ -6493,6 +6524,11 @@ mod tests {
     ) -> Result<u32, PubkyCoreError> {
         let mut tried = Vec::new();
         resume_open(signer, keypair, store, identity, &mut tried, pieces).await?;
+        delivered(tried)
+    }
+
+    /// How many of the approvals `tried` were delivered, or the first thing that failed.
+    fn delivered(tried: Vec<Tried>) -> Result<u32, PubkyCoreError> {
         let delivered: Result<Vec<()>, _> = tried.into_iter().map(|(_, tried)| tried).collect();
         Ok(u32::try_from(delivered?.len()).unwrap())
     }

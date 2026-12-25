@@ -204,17 +204,29 @@ impl Enrolled {
         env
     }
 
-    /// The next start of the app: what [`dispatch_resume`] does with the signer it opened.
+    /// The next start of the app: what [`dispatch_resume`] does with the signer it opened. Returns
+    /// how many approvals it delivered.
     pub(super) async fn resumed(
         &self,
         store: &Arc<SqliteStore>,
         signer: &mut Signer,
     ) -> Result<u32, PubkyCoreError> {
-        let (identity, pieces) = (self.identity(), &mut Vec::new());
+        let (env, keypair) = (self.scripted.env(store), &self.keypair);
         let grants = async || Ok(self.grants.clone());
-        let restored = finish_restored(store, &identity, signer, grants).await;
-        let resumed = resume_kept(signer, &self.keypair, store, &identity, pieces).await;
-        resumed.and_then(|delivered| restored.map(|()| delivered))
+        let (mut tried, pieces) = (Vec::new(), &mut Vec::new());
+        resume_signer(signer, &env, keypair, store, grants, &mut tried, pieces).await?;
+        delivered(tried)
+    }
+
+    /// [`finish_restored`], with the apps' `grants`.
+    pub(super) async fn finishes(
+        &self,
+        store: &Arc<SqliteStore>,
+        signer: &mut Signer,
+        grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
+    ) -> Result<(), PubkyCoreError> {
+        let env = self.scripted.env(store);
+        finish_restored(store, &env, &self.keypair, signer, grants).await
     }
 
     /// What [`dispatch_app_enrolled`] answers for the install whose records are in `name`.
@@ -798,7 +810,7 @@ async fn connected_before_the_restore_finished(resumes: bool) {
         enrolled.resumed(&store, &mut signer).await.unwrap_err();
     } else {
         let grants = async || Ok(enrolled.grants.clone());
-        let finished = finish_restored(&store, &identity, &mut signer, grants).await;
+        let finished = enrolled.finishes(&store, &mut signer, grants).await;
         finished.unwrap_err();
         let approved = confirm_and_approve(&mut signer, &enrolled.keypair, &store, &link).await;
         approved.unwrap();
@@ -1671,7 +1683,7 @@ async fn a_restore_that_could_not_look_leaves_nothing_to_finish() {
 #[tokio::test]
 async fn an_install_that_took_over_since_ends_what_a_restore_left_to_finish() {
     let enrolled = Enrolled::new(true).await;
-    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let store = enrolled.store("after");
     let write = |to: &str| (to == IDENTITY_PATH).then_some(Failed::Unsent);
     let (signer, signs) = enrolled.restore(&store, |_| None, write).await;
     signs.unwrap_err();
@@ -1679,7 +1691,7 @@ async fn an_install_that_took_over_since_ends_what_a_restore_left_to_finish() {
     // It signs at the next start, and the grants can't be read.
     let mut signer = enrolled.open(&store).await.unwrap();
     let failed = async || Err(validation("offline"));
-    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+    let finished = enrolled.finishes(&store, &mut signer, failed).await;
     finished.unwrap_err();
     assert_eq!(signer.status(), SignerStatus::Signing);
     assert!(enrolled.says_enrolled("after", "to.bitkit"));
@@ -1701,7 +1713,7 @@ async fn a_lost_app_is_still_named_after_another_install_took_over_in_between() 
     for starts in [true, false] {
         let label = format!("starts: {starts}");
         let enrolled = Enrolled::new(true).await;
-        let (store, identity) = (enrolled.store("after"), enrolled.identity());
+        let store = enrolled.store("after");
         let (signer, signs) = enrolled.key_alone(&store, None).await;
         close_any(signer).await;
         let survey = shown(signs, enrolled.app_id);
@@ -1711,7 +1723,7 @@ async fn a_lost_app_is_still_named_after_another_install_took_over_in_between() 
         assert_eq!(signs.unwrap(), Signs::This, "{label}");
         let mut signer = signer.unwrap();
         let failed = async || Err(validation("offline"));
-        let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+        let finished = enrolled.finishes(&store, &mut signer, failed).await;
         finished.unwrap_err();
 
         let third = enrolled.store("third");
@@ -1741,11 +1753,11 @@ async fn a_resume_that_finishes_a_restore_knows_its_apps() {
     let mut signer = enrolled.open(&store).await.unwrap();
     // The grants can't be read the first time. After that there is nothing left to finish.
     let failed = async || Err(validation("offline"));
-    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+    let finished = enrolled.finishes(&store, &mut signer, failed).await;
     finished.unwrap_err();
     enrolled.resumed(&store, &mut signer).await.unwrap();
     let again = async || panic!("it reads the grants again");
-    let finished = finish_restored(&store, &identity, &mut signer, again).await;
+    let finished = enrolled.finishes(&store, &mut signer, again).await;
     finished.unwrap();
     signer.close().await.unwrap();
     enrolled.assert_connected(&store, "resumed");

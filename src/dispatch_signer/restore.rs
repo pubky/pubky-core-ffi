@@ -11,7 +11,7 @@ use pubky_dispatch_signer::{
     RestoreConfirmed,
 };
 
-use super::account_loss::{loss, Loss};
+use super::account_loss::{loss, start_refused, Loss};
 use super::*;
 
 /// The App IDs that recoveries with the key alone revoked, 16 bytes each, by identity, until their
@@ -159,10 +159,12 @@ pub(super) async fn active_grants(home: &RootHomeserver) -> Result<Vec<GrantInfo
 /// Its caller may never repeat it.
 pub(super) async fn finish_restored(
     store: &Arc<SqliteStore>,
-    identity: &str,
+    env: &SignerEnv,
+    keypair: &Keypair,
     signer: &mut Signer,
     grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
 ) -> Result<(), PubkyCoreError> {
+    let identity = &keypair.public_key().z32();
     if !restoring(store, identity, signer)? {
         return Ok(());
     }
@@ -176,7 +178,14 @@ pub(super) async fn finish_restored(
             end_unfinished(store, identity, &[])?;
         }
     }
-    resumed.map_err(signer_error)?;
+    if let Err(error) = resumed {
+        // On the heap, as it is rarely needed.
+        let code = Box::pin(start_refused(signer, env, keypair, &error)).await;
+        return Err(match code {
+            Some(code) => refused(code, &format!("signer: {error}")),
+            None => signer_error(error),
+        });
+    }
     if signer.status() == SignerStatus::Signing {
         note_restored(store, identity, signer, &grants().await?)?;
     }
@@ -423,7 +432,7 @@ async fn make_signer(
                 }
                 false
             }
-            _ => return Err(stopped(signer, resumed.err())),
+            _ => return Err(stopped(signer, env, keypair, resumed.err()).await),
         },
     };
     let own = here.as_ref().map(Signer::install_id);
@@ -495,40 +504,45 @@ async fn past_a_loss(
         }
     }
     let by_user = matches!(replaces, Replaces::Any);
-    let origin = match here.as_ref().map(Signer::status) {
-        // Another install started the account again, and the signer has no way back from its own
-        // start: only a later one goes on.
-        Some(SignerStatus::Recovering { origin })
-            if by_user && is_refused_as(&error, REFUSED_OTHER_SIGNER) =>
-        {
-            origin
+    let start = match here.as_ref().map(Signer::status) {
+        Some(SignerStatus::Recovering { origin }) => Some(origin),
+        _ => None,
+    };
+    let mut codes = [REFUSED_OTHER_SIGNER, REFUSED_ACCOUNT_LOST].into_iter();
+    let refused_start = start.is_some() && codes.any(|code| is_refused_as(&error, code));
+    let lost = match start.is_some() && !refused_start {
+        // The start under way goes on by itself.
+        true => Ok(None),
+        false => loss(here.as_ref(), env, keypair).await,
+    };
+    let origin = match (lost, start) {
+        (Ok(Some(Loss::ForNow)), _) => {
+            let waits = "the operator of the Dispatch may still bring the account back";
+            return Err(pending_error(validation(waits)));
         }
-        _ => match loss(here.as_ref(), env, keypair).await {
-            Ok(Some(Loss::ForNow)) => {
-                let waits = "the operator of the Dispatch may still bring the account back";
-                return Err(pending_error(validation(waits)));
+        (Ok(Some(Loss::ForGood { origin, .. })), _) if by_user => origin,
+        (Ok(Some(Loss::ForGood { signer, .. })), _) => {
+            let own = here.as_ref().map(Signer::install_id);
+            return match may_replace(replaces, own, signer) {
+                true => Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again")),
+                false => Ok(Signs::Other),
+            };
+        }
+        // Another install started the account before, and the signer has no way back from its own
+        // start: only a later one goes on.
+        (Ok(None), Some(origin)) if by_user && refused_start => origin,
+        (Ok(None), _) if by_user => {
+            if !clear_alarms(here).await? {
+                return Err(error);
             }
-            Ok(Some(Loss::ForGood { origin, .. })) if by_user => origin,
-            Ok(Some(Loss::ForGood { signer, .. })) => {
-                let own = here.as_ref().map(Signer::install_id);
-                return match may_replace(replaces, own, signer) {
-                    true => Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again")),
-                    false => Ok(Signs::Other),
-                };
-            }
-            Ok(None) if by_user => {
-                if !clear_alarms(here).await? {
-                    return Err(error);
-                }
-                close_here(here).await?;
-                return make_signer(
-                    here, env, store, keypair, replaces, grants, confirmed, begun,
-                )
-                .await;
-            }
-            // Without an answer nothing says that it is lost.
-            Ok(None) | Err(_) => return Err(error),
-        },
+            close_here(here).await?;
+            return make_signer(
+                here, env, store, keypair, replaces, grants, confirmed, begun,
+            )
+            .await;
+        }
+        // Without an answer nothing says that it is lost.
+        (Ok(None) | Err(_), _) => return Err(error),
     };
     start_again(here, env, store, keypair, &origin, begun).await
 }
@@ -729,15 +743,23 @@ async fn set_up_elsewhere(
 }
 
 /// Why the signer in this store doesn't get as far as a restore, after its resume.
-fn stopped(signer: &Signer, error: Option<SignerError>) -> PubkyCoreError {
+async fn stopped(
+    signer: &Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+    error: Option<SignerError>,
+) -> PubkyCoreError {
     let status = signer.status();
-    let unfinished = Refusal::FlowInProgress.into();
-    match stopped_for_user(signer, error.as_ref().unwrap_or(&unfinished)) {
-        Some(code) => refused(code, &format!("signer: {status:?}")),
-        None => match error {
-            Some(error) => restore_error(error),
-            None => refused(REFUSED_RESTORE, &format!("signer: {status:?}")),
-        },
+    let code = match &error {
+        Some(error) => Box::pin(start_refused(signer, env, keypair, error))
+            .await
+            .or_else(|| stopped_for_user(signer, error)),
+        None => stopped_for_user(signer, &Refusal::FlowInProgress.into()),
+    };
+    match (code, error) {
+        (Some(code), _) => refused(code, &format!("signer: {status:?}")),
+        (None, Some(error)) => restore_error(error),
+        (None, None) => refused(REFUSED_RESTORE, &format!("signer: {status:?}")),
     }
 }
 

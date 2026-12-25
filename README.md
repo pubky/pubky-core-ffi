@@ -343,18 +343,21 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   user asks for it: the other one stops, and learns it with `other-signer`. Two
   installs that take over by themselves would take the pubky from each other again and
   again.
-- The code `account-lost` means that the pubky's Dispatch lost its account for good, or went back
-  to an earlier version of it. `dispatch_resume` has it in `due`. `dispatch_restore` answers it
-  when this install was the signer, and `other` when another one was. Offer the user the
-  take-over then: `dispatch_take_over_signing` starts the account again at the same Dispatch,
-  also on the device that signed before. The connected apps stay connected. Only one whose
-  certificate can't be found doesn't, and `reconnect` names it. There is no `confirm` for that,
-  because without the start every app stays cut off. It asks the Dispatch itself, so the host
-  makes the same call whatever happened: an account that is served is taken over, and nothing
-  starts again in an outage, nor while the operator of the Dispatch may still bring the account
-  back. Those answer `dispatch-pending/retry`. A start that was interrupted is finished by the
-  same call or by `dispatch_resume`, never made a second time. Another device that signed before
-  learns it with `other-signer`.
+- The code `account-lost` means that the pubky's Dispatch lost its account for good, or went
+  back to an earlier version of it. `dispatch_resume` has it in `due`, and an approval is
+  refused with it. `dispatch_restore` answers it when this install was the signer, and `other`
+  when another one was. Offer the user the take-over then: `dispatch_take_over_signing` starts
+  the account again at the same Dispatch, also on the device that signed before. The connected
+  apps stay connected. Only one whose certificate can't be found doesn't, and `reconnect` names
+  it. There is no `confirm` for that, because without the start every app stays cut off. It asks
+  the Dispatch itself, so the host makes the same call whatever happened: an account that is
+  served is taken over, and nothing starts again in an outage, nor while the operator of the
+  Dispatch may still bring the account back. Those answer `dispatch-pending/retry`. A start that
+  was interrupted is finished by the same call or by `dispatch_resume`, never made a second
+  time. Only when it can't be finished, because the Dispatch lost the account once more or
+  another device started it first, does `dispatch_resume` answer `account-lost` or
+  `other-signer` again, and the user's next take-over makes another one. Another device that
+  signed before learns it with `other-signer`.
 - When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled
