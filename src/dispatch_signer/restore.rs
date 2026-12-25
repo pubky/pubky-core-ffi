@@ -608,6 +608,10 @@ async fn start_again(
             signer.resume().await.map_err(restore_error)?;
         }
     }
+    // Another install took over since: the signer had nothing to resume then.
+    if let Some(SignerStatus::ManagedBy { install }) = here.as_ref().map(Signer::status) {
+        return Err(restore_error(SignerError::NotNamed { install }));
+    }
     Ok(Signs::This)
 }
 

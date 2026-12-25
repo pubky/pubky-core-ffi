@@ -638,6 +638,85 @@ async fn starts_elsewhere(env: SignerEnv, keypair: Keypair) -> [u8; 16] {
     named
 }
 
+/// An install in another process takes the account over.
+async fn takes_over_elsewhere(env: SignerEnv, keypair: Keypair) -> [u8; 16] {
+    let keyring = || keyring(&keypair).unwrap();
+    let survey = Signer::survey_key_recovery_new(env.clone(), keyring()).await;
+    let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&survey.unwrap(), &[]);
+    let taken_over = Signer::restore_new(env, keyring(), confirmed).await;
+    let signer = taken_over.unwrap();
+    let named = signer.install_id();
+    signer.close().await.unwrap();
+    named
+}
+
+#[tokio::test]
+async fn a_start_says_that_another_device_took_over_before_its_version_was_published() {
+    on_runtime(async {
+        // Another device takes over just before each request that comes after the start. Once this
+        // one's version is published, it signed for the account, and the next call says the rest.
+        for before in 0.. {
+            let label = format!("before request {before}");
+            let (enrolled, ring) = Enrolled::on_ring().await;
+            let named = enrolled.named().await;
+            // An alarm keeps the new version from the Homeserver at first.
+            enrolled.contradict(&ring).await;
+            let lost = enrolled.lose(Lost::ForGood);
+            let taken_over = Arc::new(OnceLock::new());
+            let happens = {
+                let (taken_over, new) = (taken_over.clone(), enrolled.store("new"));
+                let (env, keypair) = (enrolled.scripted.env(&new), enrolled.keypair.clone());
+                let dispatch = enrolled.scripted.dispatch.clone();
+                let files = enrolled.scripted.files.clone();
+                async move {
+                    let is_new = |doc: IdentityDoc| doc.generation() > lost;
+                    let published = files.identity_doc(&dispatch.identity());
+                    let is_published = published.is_some_and(is_new);
+                    let by = match dispatch.identity_doc().is_some_and(is_new) {
+                        true => Some((takes_over_elsewhere(env, keypair).await, is_published)),
+                        false => None,
+                    };
+                    taken_over.set(by).unwrap();
+                }
+            };
+            let real = enrolled.scripted.env(&ring);
+            let env = SignerEnv {
+                transport: Arc::new(Meanwhile {
+                    real: real.transport.clone(),
+                    left: AtomicUsize::new(before),
+                    happens: std::sync::Mutex::new(Some(Box::pin(happens))),
+                }),
+                ..real
+            };
+            let (here, signs) = enrolled.sets_up_again(&ring, env, Some(named)).await;
+            close_any(here).await;
+            let Some(by) = taken_over.get() else {
+                assert_eq!(signs, Ok(Signs::This), "{label}");
+                assert!(before > 5, "{label}");
+                enrolled.end().await;
+                break;
+            };
+            let Some((by, is_published)) = by else {
+                assert_eq!(signs, Ok(Signs::This), "{label}");
+                enrolled.end().await;
+                continue;
+            };
+            match signs {
+                Ok(Signs::This) => assert!(*is_published, "{label}"),
+                Ok(signs) => assert_eq!(signs, Signs::Other, "{label}"),
+                Err(error) => assert!(error.contains("/other-signer: "), "{label}: {error}"),
+            }
+            let env = enrolled.scripted.env(&ring);
+            let (here, signs) = enrolled.sets_up_again(&ring, env, Some(named)).await;
+            close_any(here).await;
+            assert_eq!(signs, Ok(Signs::Other), "{label}");
+            assert_eq!(enrolled.named().await, *by, "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn setting_up_again_never_displaces_a_device_that_was_faster() {
     on_runtime(async {
