@@ -187,7 +187,7 @@ pub(super) async fn finish_restored(
     }
     if let Err(error) = resumed {
         // On the heap, as it is rarely needed.
-        let code = Box::pin(start_refused(signer, env, keypair, &error)).await;
+        let code = Box::pin(start_refused(signer, env, store, keypair, &error)).await;
         return Err(match code {
             Some(code) => refused(code, &format!("signer: {error}")),
             None => signer_error(error),
@@ -451,7 +451,7 @@ async fn make_signer(
                 }
                 false
             }
-            _ => return Err(stopped(signer, env, keypair, resumed.err()).await),
+            _ => return Err(stopped(signer, env, store, keypair, resumed.err()).await),
         },
     };
     let own = here.as_ref().map(Signer::install_id);
@@ -829,12 +829,13 @@ async fn set_up_elsewhere(
 async fn stopped(
     signer: &Signer,
     env: &SignerEnv,
+    store: &Arc<SqliteStore>,
     keypair: &Keypair,
     error: Option<SignerError>,
 ) -> PubkyCoreError {
     let status = signer.status();
     let code = match &error {
-        Some(error) => Box::pin(start_refused(signer, env, keypair, error))
+        Some(error) => Box::pin(start_refused(signer, env, store, keypair, error))
             .await
             .or_else(|| stopped_for_user(signer, error)),
         None => stopped_for_user(signer, &Refusal::FlowInProgress.into()),

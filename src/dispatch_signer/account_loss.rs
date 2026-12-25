@@ -97,6 +97,19 @@ impl Account {
         let is_same = created.is_some_and(|created| created == started);
         Ok(is_same && !self.is_ahead(signer).map_err(signer_error)?)
     }
+
+    /// Whether the Dispatch has the start that a restore brought to `signer`.
+    fn has_restored(
+        &self,
+        signer: &Signer,
+        store: &Arc<SqliteStore>,
+        identity: &str,
+    ) -> Result<bool, PubkyCoreError> {
+        let started = store.get(STARTED_NS, identity.as_bytes());
+        let known = signer.identity_doc().map_err(signer_error)?;
+        let is_known = known.is_some_and(|known| self.served == Some(place(&known)));
+        Ok(is_known && started.map_err(store_error)?.is_none())
+    }
 }
 
 /// Before this install restores the account: no start that its records have then is its own.
@@ -185,6 +198,7 @@ pub(super) fn may_come_back() -> PubkyCoreError {
 pub(super) async fn start_refused(
     signer: &Signer,
     env: &SignerEnv,
+    store: &Arc<SqliteStore>,
     keypair: &Keypair,
     error: &SignerError,
 ) -> Option<&'static str> {
@@ -210,6 +224,13 @@ pub(super) async fn start_refused(
         Some(account) => match account.lost {
             Some(Loss::ForGood) => Some(REFUSED_ACCOUNT_LOST),
             Some(Loss::ForNow) => None,
+            // Nothing became of the account, so the error was about something else.
+            None if account
+                .has_restored(signer, store, &keypair.public_key().z32())
+                .ok()? =>
+            {
+                None
+            }
             // It came back just now.
             None if account.signer == signer.install_id()
                 || account.is_back(signer).ok()? && !account.is_replaced(signer).ok()? =>

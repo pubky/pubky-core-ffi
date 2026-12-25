@@ -1668,6 +1668,39 @@ async fn a_restored_start_writes_nothing_once_the_account_is_back() {
 }
 
 #[tokio::test]
+async fn a_restored_start_waits_when_something_else_answers_for_the_dispatch() {
+    on_runtime(async {
+        for call in CALLS {
+            let (enrolled, ring) = Enrolled::on_ring().await;
+            let lost = enrolled.lose(Lost::ForGood);
+            let named = enrolled.tap_signs(&ring, lost + 1, call).await;
+            let mut stores = (0..).map(|at| (at, enrolled.store(&format!("new {at}"))));
+            let new = loop {
+                let (requests, store) = stores.next().unwrap();
+                enrolled.taps_until(&store, requests, false).await.ok();
+                if enrolled.has_start(&store).await {
+                    break store;
+                }
+            };
+            let stands = enrolled.stands();
+            let refused = Fault::ErrorSignedWith {
+                path: "/identity".into(),
+                code: ErrorCode::NotFound,
+                secret: [7; 32],
+            };
+            enrolled.scripted.dispatch.fail_next(refused);
+            let error = enrolled.calls(call, &new, named).await.unwrap_err();
+            assert!(error.contains(RETRY), "{call}: {error}");
+            assert!(enrolled.stands() == stands, "{call}");
+            assert_eq!(enrolled.calls(call, &new, named).await, Ok(()), "{call}");
+            assert_ne!(enrolled.named().await, named, "{call}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_start_in_a_backup_that_never_arrived_writes_nothing_once_the_account_is_back() {
     on_runtime(async {
         for call in CALLS {
