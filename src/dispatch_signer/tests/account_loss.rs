@@ -1,8 +1,12 @@
 //! Starting an account again that its Dispatch lost for good.
 
-use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+use pubky_dispatch_client::testing::{Fault, ScriptedDispatch, DISPATCH_ORIGIN};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
+use pubky_dispatch_signer::KeyRecoveryConfirmed;
 
 use super::restore::{
     close_any, grant_of, no_backup, offline, on_runtime, restore, shown, Enrolled, Failed, Read,
@@ -79,6 +83,21 @@ impl Enrolled {
         let (keypair, grants) = (&self.keypair, &self.grants);
         let signs = restore(&mut here, &env, store, keypair, &any, grants, confirmed).await;
         (here, signs)
+    }
+
+    /// The user has this device set up again, on `store` and through `env`. `remembered` is the ID
+    /// that this install had before.
+    async fn sets_up_again(
+        &self,
+        store: &Arc<SqliteStore>,
+        env: SignerEnv,
+        remembered: Option<[u8; 16]>,
+    ) -> (Option<Signer>, Result<Signs, String>) {
+        let mut here = None;
+        let replaces = Replaces::RememberedByUser(remembered.map(hex::encode));
+        let (keypair, grants) = (&self.keypair, &self.grants);
+        let signs = restore(&mut here, &env, store, keypair, &replaces, grants, None).await;
+        (here, signs.map_err(|error| error.to_string()))
     }
 
     /// The tap that can't go through now. Returns its error.
@@ -506,6 +525,217 @@ async fn a_start_that_came_too_late_asks_before_it_cuts_off_an_app() {
 }
 
 #[tokio::test]
+async fn setting_up_again_starts_only_what_this_install_signed_for() {
+    on_runtime(async {
+        for lost in [Lost::ForNow, Lost::ForGood, Lost::Unknown] {
+            for signed in [true, false] {
+                let label = format!("{lost:?}, signed: {signed}");
+                let (enrolled, ring) = Enrolled::on_ring().await;
+                let named = enrolled.named().await;
+                let first = enrolled.generation().unwrap();
+                let sent = enrolled.enrollments();
+                let healthy = enrolled.scripted.env(&ring);
+                let (here, signs) = enrolled.sets_up_again(&ring, healthy, Some(named)).await;
+                assert_eq!(signs, Ok(Signs::This), "{label}");
+                let still = enrolled
+                    .assert_started(&ring, here.unwrap(), first, &label)
+                    .await;
+                assert_eq!(still, named, "{label}");
+                let other = enrolled.store("other");
+                let env = enrolled.scripted.env(&other);
+                let (here, signs) = enrolled.sets_up_again(&other, env, Some([7; 16])).await;
+                close_any(here).await;
+                assert_eq!(signs, Ok(Signs::Other), "{label}");
+
+                enrolled.lose(lost);
+                for remembered in [None, Some([7; 16])] {
+                    let env = enrolled.scripted.env(&other);
+                    let (here, signs) = enrolled.sets_up_again(&other, env, remembered).await;
+                    close_any(here).await;
+                    match lost {
+                        Lost::ForNow => assert!(signs.unwrap_err().contains(RETRY), "{label}"),
+                        _ => assert_eq!(signs, Ok(Signs::Other), "{label}"),
+                    }
+                }
+                let store = match signed {
+                    true => ring,
+                    false => enrolled.store("after"),
+                };
+                // Its records say it too.
+                let remembered = (!signed).then_some(named);
+                let offline = SignerEnv {
+                    transport: Arc::new(Elsewhere(None)),
+                    ..enrolled.scripted.env(&store)
+                };
+                let (here, signs) = enrolled.sets_up_again(&store, offline, remembered).await;
+                close_any(here).await;
+                assert!(signs.unwrap_err().contains(RETRY), "{label}");
+                assert_eq!(enrolled.enrollments(), sent, "{label}");
+
+                let env = enrolled.scripted.env(&store);
+                let (here, signs) = enrolled.sets_up_again(&store, env, remembered).await;
+                if lost == Lost::ForNow {
+                    close_any(here).await;
+                    assert!(signs.unwrap_err().contains(RETRY), "{label}");
+                    assert_eq!(enrolled.enrollments(), sent, "{label}");
+                } else {
+                    assert_eq!(signs, Ok(Signs::This), "{label}");
+                    enrolled
+                        .assert_started(&store, here.unwrap(), first + 1, &label)
+                        .await;
+                    assert_eq!(enrolled.enrollments(), sent + 1, "{label}");
+                }
+                enrolled.end().await;
+            }
+        }
+    })
+    .await;
+}
+
+/// The way to the Dispatch, where something `happens` before the request that comes after `left`
+/// others.
+struct Meanwhile {
+    real: Arc<dyn Transport>,
+    left: AtomicUsize,
+    happens: std::sync::Mutex<Option<BoxFuture<'static, ()>>>,
+}
+
+impl Transport for Meanwhile {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let is_now = self.left.fetch_sub(1, Ordering::Relaxed) == 0;
+        let happens = is_now.then(|| self.happens.lock().unwrap().take());
+        Box::pin(async move {
+            if let Some(happens) = happens.flatten() {
+                happens.await;
+            }
+            self.real.send(request).await
+        })
+    }
+}
+
+/// An install in another process starts the lost account.
+async fn starts_elsewhere(env: SignerEnv, keypair: Keypair) -> [u8; 16] {
+    let keyring = || keyring(&keypair).unwrap();
+    let survey = Signer::survey_provider_loss_with_key(env.clone(), keyring(), DISPATCH_ORIGIN);
+    let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&survey.await.unwrap(), &[]);
+    let started = Signer::declare_provider_loss_with_key(env, keyring(), confirmed).await;
+    let signer = started.unwrap();
+    let named = signer.install_id();
+    signer.close().await.unwrap();
+    named
+}
+
+#[tokio::test]
+async fn setting_up_again_never_displaces_a_device_that_was_faster() {
+    on_runtime(async {
+        // On the install that signed and after its records got lost, for each request that it makes
+        // up to its own start: another device starts the account just before that.
+        for signed in [true, false] {
+            for before in 0.. {
+                let label = format!("signed: {signed}, before request {before}");
+                let (enrolled, ring) = Enrolled::on_ring().await;
+                let named = enrolled.named().await;
+                let lost = enrolled.lose(Lost::ForGood);
+                let store = match signed {
+                    true => ring,
+                    false => enrolled.store("after"),
+                };
+                let faster = Arc::new(OnceLock::new());
+                let happens = {
+                    let (faster, new) = (faster.clone(), enrolled.store("new"));
+                    let (env, keypair) = (enrolled.scripted.env(&new), enrolled.keypair.clone());
+                    let transport = enrolled.scripted.transport.clone();
+                    let enrolls = move || {
+                        let sent = transport.requests();
+                        let sent = sent.iter().filter(|r| r.path_and_query.contains("/enroll"));
+                        sent.count()
+                    };
+                    let sent = enrolls();
+                    async move {
+                        if enrolls() == sent {
+                            faster.set(starts_elsewhere(env, keypair).await).unwrap();
+                        }
+                    }
+                };
+                let real = enrolled.scripted.env(&store);
+                let env = SignerEnv {
+                    transport: Arc::new(Meanwhile {
+                        real: real.transport.clone(),
+                        left: AtomicUsize::new(before),
+                        happens: std::sync::Mutex::new(Some(Box::pin(happens))),
+                    }),
+                    ..real
+                };
+                let (here, mut signs) = enrolled.sets_up_again(&store, env, Some(named)).await;
+                close_any(here).await;
+                let Some(faster) = faster.get() else {
+                    assert_eq!(signs, Ok(Signs::This), "{label}");
+                    assert!(before > 5, "{label}");
+                    enrolled.end().await;
+                    break;
+                };
+                if let Err(error) = &signs {
+                    let refused = error.contains("dispatch-refused/restore: ");
+                    assert!(refused || error.contains(RETRY), "{label}: {error}");
+                    let env = enrolled.scripted.env(&store);
+                    let (here, again) = enrolled.sets_up_again(&store, env, Some(named)).await;
+                    close_any(here).await;
+                    signs = again;
+                }
+                assert_eq!(signs, Ok(Signs::Other), "{label}");
+                assert_eq!(enrolled.generation(), Some(lost + 1), "{label}");
+                assert_eq!(enrolled.named().await, *faster, "{label}");
+
+                // The user can still have this device take over.
+                let (here, signs) = enrolled.tap(&store, enrolled.scripted.env(&store)).await;
+                assert_eq!(signs.map_err(|e| e.to_string()), Ok(Signs::This), "{label}");
+                let signer = here.unwrap();
+                assert_eq!(enrolled.named().await, signer.install_id(), "{label}");
+                signer.close().await.unwrap();
+                enrolled.end().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_that_came_too_late_is_no_claim_to_the_account() {
+    on_runtime(async {
+        let (enrolled, ring) = Enrolled::on_ring().await;
+        let named = enrolled.named().await;
+        let lost = enrolled.lose(Lost::ForGood);
+        enrolled.scripted.dispatch.fail_next(unsent("/v1/enroll"));
+        let env = enrolled.scripted.env(&ring);
+        let (here, signs) = enrolled.sets_up_again(&ring, env, Some(named)).await;
+        close_any(here).await;
+        assert!(signs.unwrap_err().contains(RETRY));
+        let new = enrolled.store("new");
+        enrolled.tap_signs(&new, lost + 1, "faster").await;
+        let sent = enrolled.enrollments();
+        // Nor once it is lost again, which the other device signed for then.
+        for (is_lost, code) in [(false, "/other-signer: "), (true, ACCOUNT_LOST)] {
+            if is_lost {
+                enrolled.lose(Lost::ForGood);
+            }
+            for _ in 0..2 {
+                let env = enrolled.scripted.env(&ring);
+                let (here, signs) = enrolled.sets_up_again(&ring, env, Some(named)).await;
+                close_any(here).await;
+                assert_eq!(signs, Ok(Signs::Other), "{code}");
+                // Its own start can still not end, and a run says why.
+                let error = enrolled.runs(&ring).await.unwrap_err();
+                assert!(error.contains(code), "{error}");
+            }
+        }
+        assert_eq!(enrolled.enrollments(), sent);
+        enrolled.tap_signs(&ring, lost + 2, "taken over").await;
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_account_that_is_lost_once_more_during_its_start_starts_again() {
     on_runtime(async {
         // How far the start got before, and whether the Dispatch still knows that it had one.
@@ -752,6 +982,57 @@ async fn a_tap_goes_on_past_an_alarm_that_is_over() {
         enrolled.tap_signs(&ring, lost + 1, "lost").await;
         assert_eq!(enrolled.runs(&ring).await, Ok(0));
         enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn setting_up_again_goes_on_past_an_alarm() {
+    on_runtime(async {
+        // Nothing is lost, the account is, or another device took over.
+        for (is_lost, taken_over) in [(false, false), (true, false), (false, true)] {
+            let label = format!("lost: {is_lost}, taken over: {taken_over}");
+            let (enrolled, ring) = Enrolled::on_ring().await;
+            let named = enrolled.named().await;
+            enrolled.contradict(&ring).await;
+            let first = enrolled.generation().unwrap();
+            let other = match taken_over {
+                true => {
+                    // The Homeserver has the right file again, and this device doesn't know yet.
+                    let served = enrolled.scripted.dispatch.identity_doc().unwrap();
+                    let served = serde_json::to_vec(served.signed()).unwrap();
+                    let identity = enrolled.keypair.public_key().to_bytes();
+                    enrolled.scripted.files.put(identity, IDENTITY_PATH, served);
+                    let new = enrolled.store("new");
+                    Some(enrolled.tap_signs(&new, first, &label).await)
+                }
+                false => None,
+            };
+            if is_lost {
+                enrolled.lose(Lost::ForGood);
+            }
+            let sent = enrolled.enrollments();
+            let env = enrolled.scripted.env(&ring);
+            let (here, signs) = enrolled.sets_up_again(&ring, env, Some(named)).await;
+            if let Some(other) = other {
+                close_any(here).await;
+                assert_eq!(signs, Ok(Signs::Other), "{label}");
+                assert_eq!(enrolled.named().await, other, "{label}");
+            } else {
+                assert_eq!(signs, Ok(Signs::This), "{label}");
+                let generation = first + u64::from(is_lost);
+                enrolled
+                    .assert_started(&ring, here.unwrap(), generation, &label)
+                    .await;
+                assert_eq!(enrolled.runs(&ring).await, Ok(0), "{label}");
+            }
+            assert_eq!(
+                enrolled.enrollments(),
+                sent + usize::from(is_lost),
+                "{label}"
+            );
+            enrolled.end().await;
+        }
     })
     .await;
 }

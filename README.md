@@ -291,6 +291,11 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   on the Homeserver shows. After an error or an interruption, call it again; it finishes
   what it started. `dispatch_resume` finishes it too, and the next `dispatch_restore` then still
   names the apps to connect again.
+- `dispatch_restore` with `start_again` is for a user who asks to have this device set up again. It
+  also starts an account again that this install signed for and the Dispatch lost (`account-lost`),
+  and clears an alarm (`restore`), as the take-over does. It never takes the pubky from another
+  device, also not from one that started the account a moment before: then the answer is `other`, and
+  only the take-over goes on, once the user chose that.
 - Read `dispatch_install_id` after every approval, `dispatch_resume`, `dispatch_restore`,
   `dispatch_take_over_signing` and `dispatch_revoke_app`: a restore can give this install a
   new ID, also when it was interrupted, and any other call may finish it. Replace an ID kept
@@ -322,13 +327,14 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   being revoked.
 - The code `restore` means that this device can't sign for the pubky, and that trying again
   later doesn't help by itself. The signer's records can hold an alarm, because the Dispatch or
-  the Homeserver had an `identity.json` that contradicts them. Offer the user the take-over then:
-  `dispatch_take_over_signing` clears the alarm, which acknowledges it, and checks again. It
-  answers `restore` once more only while the Dispatch's copy still contradicts them. The records
-  can also be damaged: when the take-over doesn't help, go on with an empty folder and a new key,
-  as after `store`. Before the first enrollment, the Homeserver can hold a signer backup or an
-  `identity.json` that can't be read: another install may have written it, so the user goes on
-  there, or removes the file if no other install signs for the pubky.
+  the Homeserver had an `identity.json` that contradicts them. Offer the user to go on then:
+  `dispatch_restore` with `start_again`, or `dispatch_take_over_signing`, clears the alarm,
+  which acknowledges it, and checks again. It answers `restore` once more only while the
+  Dispatch's copy still contradicts them. The records can also be damaged: when that doesn't
+  help, go on with an empty folder and a new key, as after `store`. Before the first
+  enrollment, the Homeserver can hold a signer backup or an `identity.json` that can't be read:
+  another install may have written it, so the user goes on there, or removes the file if no
+  other install signs for the pubky.
 - The code `update-required` means that a newer version of the signer wrote this device's
   records, the signer's backup or `identity.json`. Keep `store_dir` and `store_key`, and
   tell the user to update the app: the updated one makes the same call. A revocation can
@@ -350,19 +356,20 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
 - The code `account-lost` means that the pubky's Dispatch lost its account for good, or went
   back to an earlier version of it. `dispatch_resume` has it in `due`, and an approval is
   refused with it. `dispatch_restore` answers it when this install was the signer, and `other`
-  when another one was. Offer the user the take-over then: `dispatch_take_over_signing` starts
-  the account again at the same Dispatch, also on the device that signed before. The connected
+  when another one was. Offer the user to start it again: `dispatch_take_over_signing` does so
+  at the same Dispatch, also on the device that signed before, and there `dispatch_restore`
+  with `start_again` does it without displacing another device that was faster. The connected
   apps stay connected. Only one whose certificate can't be found doesn't, and `reconnect` names
-  it. There is no `confirm` for that, because without the start every app stays cut off. It asks
-  the Dispatch itself, so the host makes the same call whatever happened: an account that is
-  served is taken over, and nothing starts again in an outage, nor while the operator of the
-  Dispatch may still bring the account back. Those answer `dispatch-pending/retry`. A start that
-  was interrupted is finished by the same call or by `dispatch_resume`, never made a second
-  time. Only when it can't be finished, because the Dispatch lost the account once more or
-  another device started it first, does `dispatch_resume` answer `account-lost` or
-  `other-signer` again, and the user's next take-over makes another one. When another device
-  started it first, the apps are connected again, so that take-over answers `confirm` before it
-  cuts one off. Another device that signed before learns it with `other-signer`.
+  it. There is no `confirm` for that, because without the start every app stays cut off. Both
+  ask the Dispatch themselves, so the host makes the same call whatever happened: an account
+  that is served goes on or is taken over, and nothing starts again in an outage, nor while the
+  operator of the Dispatch may still bring the account back. Those answer
+  `dispatch-pending/retry`. A start that was interrupted is finished by the same call or by
+  `dispatch_resume`, never made a second time. When it can't be finished, `dispatch_resume`
+  answers with a code again. After `account-lost`, because the Dispatch lost the account once
+  more, the same call makes another start. After `other-signer`, because another device started
+  it first, only the take-over does. The apps are connected again then, so it answers `confirm`
+  before it cuts one off. Another device that signed before learns it with `other-signer`.
 - When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled

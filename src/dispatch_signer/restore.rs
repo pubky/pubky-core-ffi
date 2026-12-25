@@ -28,6 +28,8 @@ pub(super) const RESTORING_NS: &str = "pubky-core-ffi/dispatch-restoring";
 pub(super) enum Replaces {
     /// The one with this ID: this install, before its records got lost.
     Remembered(Option<String>),
+    /// The same, because the user asked for it.
+    RememberedByUser(Option<String>),
     /// Any, because the user asked for it.
     Any,
 }
@@ -222,7 +224,8 @@ struct Begun {
     /// Whether the next call goes on with it after an error: it is an earlier call's, or this one
     /// got further than its survey.
     goes_on: bool,
-    /// Whether the start of a lost account stays under way while the user is asked.
+    /// Whether this install's start of a lost account stays under way: without the note nothing
+    /// tells later why it can't end.
     starts: bool,
     /// The revocations kept before that, unless an earlier call's note was there: they don't wait
     /// for this call.
@@ -360,7 +363,7 @@ pub(super) async fn restore(
     match &made {
         Ok((Signs::This | Signs::None, _)) => {}
         Err(_) if begun.goes_on => {}
-        Ok((Signs::Losing { .. }, _)) if begun.starts => {}
+        Ok(_) if begun.starts => {}
         _ => end_unfinished(store, identity, &begun.known)?,
     }
     made
@@ -396,7 +399,7 @@ async fn make_signer(
         // Neither call enrolls the identity: that takes an approval. Only a take-over goes on, with
         // the account that another install set up meanwhile.
         if enrolls_first(signer)
-            && (matches!(replaces, Replaces::Remembered(_))
+            && (!matches!(replaces, Replaces::Any)
                 || !set_up_elsewhere(signer, env, keypair).await?)
         {
             return Ok(Signs::None);
@@ -488,7 +491,8 @@ async fn make_signer(
 /// What [`restore`] does after [`make_signer`] failed with `error`. When the Dispatch lost the
 /// account for good, the user's own action starts it again, and nothing else does. Such an action
 /// also goes on past an alarm about a copy of `identity.json` that contradicted the signer's: it is
-/// raised again if that still does.
+/// raised again if that still does. Neither takes the place of an install that `replaces` doesn't
+/// allow.
 #[allow(clippy::too_many_arguments)]
 async fn past_a_loss(
     here: &mut Option<Signer>,
@@ -508,12 +512,14 @@ async fn past_a_loss(
             return Err(error);
         }
     }
-    let by_user = matches!(replaces, Replaces::Any);
+    let own = here.as_ref().map(Signer::install_id);
+    let by_user = !matches!(replaces, Replaces::Remembered(_));
     let start = match here.as_ref().map(Signer::status) {
         Some(SignerStatus::Recovering { origin }) => Some(origin),
         _ => None,
     };
     let mut codes = [REFUSED_OTHER_SIGNER, REFUSED_ACCOUNT_LOST].into_iter();
+    begun.starts = start.is_some();
     let refused_start = start.is_some() && codes.any(|code| is_refused_as(&error, code));
     let lost = match start.is_some() && !refused_start {
         // The start under way goes on by itself.
@@ -522,24 +528,26 @@ async fn past_a_loss(
     };
     // Every app is cut off until a lost account starts again, and one that nobody has the
     // certificate of doesn't come back without the start either: nobody is asked about it.
-    let mut asks = None;
+    let mut asks = false;
     let origin = match (lost, start) {
         (Ok(Some(Loss::ForNow)), _) => {
             let waits = "the operator of the Dispatch may still bring the account back";
             return Err(pending_error(validation(waits)));
         }
+        (Ok(Some(Loss::ForGood { signer, .. })), _) if !may_replace(replaces, own, signer) => {
+            return Ok(Signs::Other);
+        }
         (Ok(Some(Loss::ForGood { origin, .. })), _) if by_user => origin,
-        (Ok(Some(Loss::ForGood { signer, .. })), _) => {
-            let own = here.as_ref().map(Signer::install_id);
-            return match may_replace(replaces, own, signer) {
-                true => Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again")),
-                false => Ok(Signs::Other),
-            };
+        (Ok(Some(Loss::ForGood { .. })), _) => {
+            return Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again"));
         }
         // Another install started the account before, and its apps are connected. The signer has no
-        // way back from its own start: only a later one goes on.
-        (Ok(None), Some(origin)) if by_user && refused_start => {
-            asks = Some((grants, confirmed));
+        // way back from its own start: only a later one goes on, in place of that install.
+        (Ok(None), Some(origin)) if refused_start => {
+            if !matches!(replaces, Replaces::Any) {
+                return Ok(Signs::Other);
+            }
+            asks = true;
             origin
         }
         (Ok(None), _) if by_user => {
@@ -555,21 +563,29 @@ async fn past_a_loss(
         // Without an answer nothing says that it is lost.
         (Ok(None) | Err(_), _) => return Err(error),
     };
-    start_again(here, env, store, keypair, &origin, asks, begun).await
+    let stops = |survey: &KeyRecoverySurvey, lost: &[[u8; 16]]| {
+        // Another one may have started it since.
+        if !may_replace(replaces, own, survey.signer) {
+            return Some(Signs::Other);
+        }
+        let losing = asks.then(|| unconfirmed(survey, lost, grants, confirmed));
+        losing.flatten()
+    };
+    start_again(here, env, store, keypair, &origin, stops, begun).await
 }
 
 /// Start the account again at its Dispatch `origin`, one generation on (Dispatch spec 12.6). Once
 /// the signer's records have the start, [`Signer::resume`] finishes it, in whichever call.
 ///
-/// With `asks`, the grants and the survey that the user confirmed, it asks about the apps that
-/// nobody has the certificate of first, as [`make_signer`] does.
+/// Nothing is written when `stops` has an answer for the account as it is now and the apps that
+/// nobody has the certificate of.
 async fn start_again(
     here: &mut Option<Signer>,
     env: &SignerEnv,
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
     origin: &str,
-    asks: Option<(&[GrantInfo], Option<&str>)>,
+    stops: impl FnOnce(&KeyRecoverySurvey, &[[u8; 16]]) -> Option<Signs>,
     begun: &mut Begun,
 ) -> Result<Signs, PubkyCoreError> {
     let identity = &keypair.public_key().z32();
@@ -577,11 +593,8 @@ async fn start_again(
     let survey = Signer::survey_provider_loss_with_key(env.clone(), keyring(keypair)?, origin);
     let survey = survey.await.map_err(restore_error)?;
     let lost = lost_in(&survey);
-    if let Some((grants, confirmed)) = asks {
-        if let Some(losing) = unconfirmed(&survey, &lost, grants, confirmed) {
-            begun.starts = true;
-            return Ok(losing);
-        }
+    if let Some(signs) = stops(&survey, &lost) {
+        return Ok(signs);
     }
     put_apps(RESTORING_NS, store, identity, Some(&lost))?;
     begun.goes_on = true;
@@ -612,12 +625,19 @@ async fn clear_alarms(here: &mut Option<Signer>) -> Result<bool, PubkyCoreError>
             Alert::Rollback { .. } | Alert::Equivocation { .. }
         )
     });
+    // Whether another install signs by now is for the caller to find out.
+    let unless_replaced = |error: SignerError| match error {
+        SignerError::NotNamed { .. } => Ok(()),
+        error => Err(restore_error(error)),
+    };
     if alarms.is_empty() && signer.status() == SignerStatus::Alarm {
-        signer.run_due().await.map_err(restore_error)?;
+        let ran = signer.run_due().await.map(drop);
+        ran.or_else(unless_replaced)?;
         return Ok(true);
     }
     for told in &alarms {
-        signer.clear_alert(told).await.map_err(restore_error)?;
+        let cleared = signer.clear_alert(told).await;
+        cleared.or_else(unless_replaced)?;
     }
     Ok(!alarms.is_empty())
 }
@@ -633,7 +653,9 @@ async fn close_here(here: &mut Option<Signer>) -> Result<(), PubkyCoreError> {
 /// Whether this install, `own` by its records, may take the place of the install `named`.
 fn may_replace(replaces: &Replaces, own: Option<[u8; 16]>, named: [u8; 16]) -> bool {
     let allowed = match replaces {
-        Replaces::Remembered(id) => *id == Some(hex::encode(named)),
+        Replaces::Remembered(id) | Replaces::RememberedByUser(id) => {
+            *id == Some(hex::encode(named))
+        }
         Replaces::Any => true,
     };
     allowed || own == Some(named)

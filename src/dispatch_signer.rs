@@ -163,7 +163,7 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// `identity.json` that can't be read before the first enrollment. Another install may have written
 /// that file: the user goes on there, or removes the file if no other install signs. An alarm, about
 /// a copy of `identity.json` that contradicts the records, is cleared by the user's
-/// [`dispatch_take_over_signing`].
+/// [`dispatch_take_over_signing`], or [`dispatch_restore`] with `start_again`.
 ///
 /// From [`dispatch_restore`] and [`dispatch_take_over_signing`] also: the records are in the middle
 /// of another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
@@ -171,9 +171,10 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
 /// The identity's Dispatch lost its account for good, or went back to an earlier version of it.
-/// Until the user has this device or another one start it again ([`dispatch_take_over_signing`]),
-/// nothing can be signed for the identity. The same call answers `dispatch-pending/retry` in an
-/// outage, and while the operator of the Dispatch may still bring the account back.
+/// Until the user has this device or another one start it again ([`dispatch_take_over_signing`], or
+/// [`dispatch_restore`] with `start_again`), nothing can be signed for the identity. The same call
+/// answers `dispatch-pending/retry` in an outage, and while the operator of the Dispatch may still
+/// bring the account back.
 pub const REFUSED_ACCOUNT_LOST: &str = "account-lost";
 /// The store in `store_dir` can't be read with `store_key`: it was made with another key, or it is
 /// damaged. It stays so. With an empty folder and a new key, [`dispatch_restore`] sets the signer up
@@ -693,22 +694,30 @@ fn outcome_of(
 /// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
 /// stays connected without a grant is in [`dispatch_enrolled_apps`] by its App ID.
 ///
-/// An account that this install signed for and its Dispatch lost is refused with
-/// [`REFUSED_ACCOUNT_LOST`]: only [`dispatch_take_over_signing`] starts it again.
+/// An account that this install or `remembered` signed for and its Dispatch lost is refused with
+/// [`REFUSED_ACCOUNT_LOST`]. With `start_again`, for a user who asked to have this device set up
+/// again, it starts again as with [`dispatch_take_over_signing`], and an alarm of the signer is
+/// cleared ([`REFUSED_RESTORE`]). Unlike that call it never takes the place of another install: one
+/// that started the account first goes on signing, and the answer is `other`. When that happens
+/// during this call, it can fail first, also with [`REFUSED_RESTORE`], and the next one says it.
 ///
 /// After an error or an interruption, call it again: it finishes what it started. So does the next
 /// [`dispatch_resume`], approval or [`dispatch_revoke_app`], once the signer's records have it;
 /// `reconnect` then comes with the next call of this one. Read [`dispatch_install_id`] after each
 /// call, also after one that failed.
-#[uniffi::export(default(confirmed = None))]
+#[uniffi::export(default(confirmed = None, start_again = false))]
 pub fn dispatch_restore(
     secret_key: String,
     store_dir: String,
     store_key: String,
     remembered: Option<String>,
     confirmed: Option<String>,
+    start_again: bool,
 ) -> Result<String, PubkyCoreError> {
-    let replaces = Replaces::Remembered(remembered);
+    let replaces = match start_again {
+        true => Replaces::RememberedByUser(remembered),
+        false => Replaces::Remembered(remembered),
+    };
     run(restore_signer(
         secret_key, store_dir, store_key, replaces, confirmed,
     ))
@@ -4769,7 +4778,7 @@ mod tests {
                 dispatch_enrolled_apps(enrolled, path.clone(), key.clone()).map(drop),
                 dispatch_revoke_app(app, me().0, me().1, me().2).map(drop),
                 dispatch_resume(me().0, me().1, me().2).map(drop),
-                dispatch_restore(me().0, me().1, me().2, None, None).map(drop),
+                dispatch_restore(me().0, me().1, me().2, None, None, false).map(drop),
                 dispatch_install_id(me().0, me().1, me().2).map(drop),
             ]
             .map(|answer| answer.unwrap_err().to_string())
