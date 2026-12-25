@@ -14,9 +14,7 @@ use super::restore::{
     close_any, grant_of, no_backup, offline, on_runtime, restore, shown, Enrolled, Failed, Read,
 };
 use super::*;
-use crate::dispatch_signer::restore::{
-    note_restored, put_apps, unfinished, Replaces, Signs, RESTORING_NS,
-};
+use crate::dispatch_signer::restore::{note_restored, unfinished, Replaces, Signs};
 
 /// A Dispatch and the way to it.
 type Before = (Arc<ScriptedDispatch>, Arc<MockTransport>);
@@ -1140,30 +1138,17 @@ async fn no_start_locks_the_devices_out_of_the_account_that_the_operator_brought
 #[tokio::test]
 async fn a_start_stops_in_every_call_once_the_account_is_back() {
     on_runtime(async {
-        // Also without the note of the call that started it.
-        for (call, noted) in [
-            ("take over", true),
-            ("set up again", true),
-            ("run", true),
-            ("run", false),
-            ("approve", true),
-            ("approve", false),
-            ("revoke", true),
-            ("revoke", false),
-        ] {
+        for call in ["take over", "set up again", "run", "approve", "revoke"] {
             let (mut enrolled, ring) = Enrolled::on_ring().await;
             let generation = enrolled.generation().unwrap();
             let named = enrolled.named().await;
             // The signer goes on with it by writing the backup.
             let before = enrolled.is_cut_off(&ring, Sent::Backup, false, call).await;
             enrolled.is_back(before);
-            if !noted {
-                put_apps(RESTORING_NS, &ring, &enrolled.identity(), None).unwrap();
-            }
             let stands = enrolled.stands();
             // Also when the Dispatch can't be asked just before.
             for asked in [false, true] {
-                let label = format!("{call}, noted: {noted}, asked: {asked}");
+                let label = format!("{call}, asked: {asked}");
                 if !asked {
                     enrolled.scripted.dispatch.fail_next(unsent("/"));
                 }
@@ -1252,7 +1237,9 @@ async fn a_start_at_a_dispatch_that_went_back_goes_on_after_a_cut_off() {
 #[tokio::test]
 async fn a_start_at_a_dispatch_that_went_back_stops_once_another_device_signed() {
     on_runtime(async {
-        // The first device to sign has a start under way, or one that never signed.
+        // The device with the start signed before, or it never did. The Dispatch refuses the start
+        // of the latter anyway, as the approval has its version already. Those two cases only cover
+        // that the device says so, writes nothing and can take over.
         for (sent, signed) in [
             (Sent::Enrollment, true),
             (Sent::Backup, true),
@@ -1461,6 +1448,52 @@ async fn a_start_is_not_made_again_for_an_account_that_comes_back_during_it() {
             assert!(enrolled.stands() == stands, "{label}");
             assert_eq!(enrolled.runs(&ring).await, Ok(0), "{label}");
             enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restore_of_a_finished_start_goes_on_after_the_dispatch_was_away() {
+    on_runtime(async {
+        for call in ["run", "approve"] {
+            // The Dispatch is away after so many requests of the restore.
+            let mut cut_off = 0;
+            for requests in 0.. {
+                let label = format!("{call}, after {requests} requests");
+                let (enrolled, ring) = Enrolled::on_ring().await;
+                let lost = enrolled.lose(Lost::ForGood);
+                let named = enrolled.tap_signs(&ring, lost + 1, &label).await;
+                let new = enrolled.store("new");
+                let mut env = enrolled.scripted.env(&new);
+                env.transport = Arc::new(CutOff {
+                    real: env.transport.clone(),
+                    left: AtomicUsize::new(requests),
+                });
+                let (here, signs) = enrolled.tap(&new, env).await;
+                let is_cut_off = here.as_ref().is_some_and(is_starting);
+                if let (Ok(Signs::This), Some(signer)) = (&signs, &here) {
+                    let (identity, grants) = (enrolled.identity(), &enrolled.grants);
+                    note_restored(&new, &identity, signer, grants).unwrap();
+                }
+                close_any(here).await;
+                // The backup is the first version of the start, which the signer sends once more.
+                if is_cut_off {
+                    cut_off += 1;
+                    assert_eq!(enrolled.named().await, named, "{label}");
+                    match call {
+                        "run" => assert_eq!(enrolled.runs(&new).await, Ok(0), "{label}"),
+                        _ => enrolled.approves(&new, "late.example").await.1.unwrap(),
+                    }
+                    assert_ne!(enrolled.named().await, named, "{label}");
+                    enrolled.tap_signs(&new, lost + 1, &label).await;
+                }
+                enrolled.end().await;
+                if signs.is_ok() && !is_cut_off {
+                    break;
+                }
+            }
+            assert!(cut_off > 0, "{call}");
         }
     })
     .await;
