@@ -36,11 +36,18 @@ async fn resumed(shop: &mut ConnectedShop) -> (Vec<Named>, String) {
 
 /// The user confirmed `link` this long ago, and its grant went this far.
 fn confirmed(shop: &ConnectedShop, link: &str, ago_secs: u64, grant: GrantDelivery) {
+    confirmed_then(shop, link, |kept| {
+        kept.saved_at -= ago_secs;
+        kept.grant = grant;
+    });
+}
+
+/// The user confirmed `link`, and what was kept of it changed since.
+fn confirmed_then(shop: &ConnectedShop, link: &str, change: impl FnOnce(&mut Pending)) {
     let (store, identity) = (&shop.store, &shop.identity);
     let hash = confirm(&shop.signer, store, identity, link).unwrap().hash;
     let mut kept = kept_approval(store, identity, &hash).unwrap().unwrap();
-    kept.saved_at -= ago_secs;
-    kept.grant = grant;
+    change(&mut kept);
     put_pending(store, identity, &hash, &kept).unwrap();
 }
 
@@ -118,6 +125,53 @@ async fn an_approval_that_needs_an_update_is_told_apart_from_a_signer_that_does(
     assert_eq!(approvals.len(), 2);
     assert!(approvals.iter().all(|(_, outcome, _)| *outcome == Dropped));
     shop.close().await;
+}
+
+#[tokio::test]
+async fn a_resume_says_why_what_the_user_confirmed_holds_no_more() {
+    on_runtime(async {
+        let mut shop = ConnectedShop::new().await;
+        let link = |client: &str| {
+            let (link, _) = client_link(client, &["paykit_pay", "paykit_contacts"]);
+            link.replace("https://httprelay.pubky.app/inbox/", &shop.relay)
+        };
+        // At another Dispatch than the review showed, for other terms, and with a claim that the
+        // signer doesn't have any more.
+        confirmed_then(&shop, &link("moved.example"), |kept| {
+            kept.origin_shown = Some("https://other.dispatch.example".into());
+        });
+        let terms = link("terms.example");
+        confirmed_then(&shop, &terms, |kept| {
+            kept.consent = consented_approval(&terms).consent;
+        });
+        let claimed = link("claimed.example");
+        confirmed_then(&shop, &claimed, |kept| {
+            let request = EnrollmentRequest::parse(&claimed).unwrap();
+            let (store, caps) = (&shop.store, &request.auth.caps);
+            let sealed = kept.prepare_claim(store, &shop.identity, &request, &[7; 80], caps);
+            assert!(sealed.unwrap().is_some());
+        });
+        // Kept by an earlier version, which allowed other relays.
+        confirmed_then(&shop, &link("earlier.example"), |kept| {
+            kept.url = kept.url.replace(&shop.relay, "http://relay.example/inbox/");
+        });
+        // And the app's certificate was renewed since.
+        confirmed_then(&shop, &shop.link("shop.example"), |kept| {
+            kept.renews_certificate_shown = Some(hex::encode([6; 32]));
+        });
+
+        let ended = [
+            ("claimed.example", "dispatch-refused/request"),
+            ("earlier.example", "dispatch-refused/link"),
+            ("moved.example", "dispatch-refused/origin"),
+            ("shop.example", "dispatch-refused/request"),
+            ("terms.example", "dispatch-refused/request"),
+        ];
+        let ended = ended.map(|(client, code)| named(client, Dropped, code));
+        assert_eq!(resumed(&mut shop).await, (ended.into(), String::new()));
+        shop.close().await;
+    })
+    .await;
 }
 
 #[test]

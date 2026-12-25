@@ -1306,10 +1306,7 @@ async fn approve_open(
             .retire_claim(store, identity, request, pieces)
             .map_err(pending_error)?;
         forget_unsigned(signer, store, identity, request)?;
-        return Err(refused(
-            REFUSED_ORIGIN,
-            "the identity is enrolled at another Dispatch than the review showed",
-        ));
+        return Err(enrolled_elsewhere());
     }
     let resumed = match enrolls_first(signer) {
         true => while_approved(store, identity, request, &kept, signer.resume(), pieces).await?,
@@ -1357,14 +1354,7 @@ async fn approve_open(
     if earlier.sealed_claim.is_some()
         || (earlier.consent.is_some() && signer.holds_claim(&request.hash).map_err(signer_error)?)
     {
-        return match resume_one(signer, keypair, store, identity, request, earlier, pieces).await? {
-            true => Ok(()),
-            // Dropped: the request changed or was refused since it was kept.
-            false => Err(refused(
-                REFUSED_REQUEST,
-                "the kept approval no longer holds: ask the app again",
-            )),
-        };
+        return resume_one(signer, keypair, store, identity, request, earlier, pieces).await;
     }
     let approved = match held_claim(signer, store, identity, request, &earlier, pieces).await? {
         Some(approved) => approved,
@@ -1386,10 +1376,7 @@ async fn approve_open(
             }
             if !at_shown_origin(signer, &kept) {
                 drop_unsigned(signer, store, identity, request, &earlier)?;
-                return Err(refused(
-                    REFUSED_ORIGIN,
-                    "the identity is enrolled at another Dispatch than the review showed",
-                ));
+                return Err(enrolled_elsewhere());
             }
             // A revocation that came in while the signer resumed stops it before anything is
             // recorded for the app.
@@ -1508,7 +1495,7 @@ async fn resume_open(
             {
                 request
             }
-            _ => {
+            unread => {
                 // Without it nothing says that the app got the claim of the approval it replaced.
                 if kept.as_ref().is_some_and(|kept| kept.replaces_sent) {
                     signer.claim_delivered(&hash).await.map_err(signer_error)?;
@@ -1517,6 +1504,9 @@ async fn resume_open(
                     continue;
                 }
                 forget_dropped(signer, store, identity, kept.as_ref())?;
+                if let Some(Err(error)) = unread {
+                    tried.push((hash, Err(error)));
+                }
                 continue;
             }
         };
@@ -1526,8 +1516,7 @@ async fn resume_open(
         }
         // One approval that can't be finished now doesn't hold back the others.
         match resume_one(signer, keypair, store, identity, &request, kept, pieces).await {
-            Ok(true) => tried.push((hash, Ok(()))),
-            Ok(false) => {}
+            Ok(()) => tried.push((hash, Ok(()))),
             Err(error) => {
                 tried.push((hash, Err(error)));
                 // As above: the next approval is read against a published version, or waits.
@@ -1659,8 +1648,20 @@ async fn review(
     Ok(signer.review(&request.signed, &request.auth))
 }
 
-/// Sign and deliver one kept approval whose grant hasn't gone out. `Ok(false)` when it was dropped
-/// instead, as what the user confirmed no longer applies.
+/// The refusal of an approval that isn't for what the user confirmed any more.
+fn holds_no_more() -> PubkyCoreError {
+    let why = "the kept approval no longer holds: ask the app again";
+    refused(REFUSED_REQUEST, why)
+}
+
+/// The refusal of an approval that the user confirmed for another Dispatch.
+fn enrolled_elsewhere() -> PubkyCoreError {
+    let why = "the identity is enrolled at another Dispatch than the review showed";
+    refused(REFUSED_ORIGIN, why)
+}
+
+/// Sign and deliver one kept approval whose grant hasn't gone out. It is dropped with a refusal once
+/// what the user confirmed no longer applies.
 async fn resume_one(
     signer: &mut Signer,
     keypair: &Keypair,
@@ -1669,14 +1670,14 @@ async fn resume_one(
     request: &EnrollmentRequest,
     kept: Pending,
     pieces: &mut Abandoned,
-) -> Result<bool, PubkyCoreError> {
+) -> Result<(), PubkyCoreError> {
     let approved = match held_claim(signer, store, identity, request, &kept, pieces).await? {
         Some(approved) => approved,
         // This claim was released before. A withheld claim must never fall
         // through to a new approval using the earlier consent.
         None if kept.sealed_claim.is_some() => {
             kept.retire_claim(store, identity, request, pieces)?;
-            return Ok(false);
+            return Err(holds_no_more());
         }
         // The signer withholds it (recovering, handing over), or its newest version isn't published
         // yet: wait for it, until the approval expires, instead of dropping it.
@@ -1693,7 +1694,7 @@ async fn resume_one(
                     let app_id = request.app_request.body().app_id;
                     if kept.renews_shown && !renewal_shown(signer, &kept, app_id)? {
                         drop_unsigned(signer, store, identity, request, &kept)?;
-                        return Ok(false);
+                        return Err(holds_no_more());
                     }
                     let refusal = drop_refused(signer, store, identity, request, &kept, error)?;
                     return Err(refusal);
@@ -1712,11 +1713,15 @@ async fn resume_one(
                 }
                 None => saved.is_none().then_some(review),
             };
-            let Some(review) = review.filter(|_| at_shown_origin(signer, &kept)) else {
+            let is_there = at_shown_origin(signer, &kept);
+            let Some(review) = review.filter(|_| is_there) else {
                 drop_pending_as_read(store, identity, &request.hash, Some(&kept))
                     .map_err(pending_error)?;
                 forget_unsigned(signer, store, identity, request)?;
-                return Ok(false);
+                return Err(match is_there {
+                    true => holds_no_more(),
+                    false => enrolled_elsewhere(),
+                });
             };
             stop_if_revoking(store, identity, request, pieces).map_err(pending_error)?;
             // Saved before signing, so a claim the signer then withholds reads as this
@@ -1741,8 +1746,7 @@ async fn resume_one(
                 (approved, kept),
                 pieces,
             )
-            .await
-            .map(|()| true);
+            .await;
         }
     };
     deliver(
@@ -1754,8 +1758,7 @@ async fn resume_one(
         (approved, kept),
         pieces,
     )
-    .await?;
-    Ok(true)
+    .await
 }
 
 /// Sign the reviewed approval. What fails here may clear up (the clock, a held claim, records
@@ -5377,17 +5380,19 @@ mod tests {
             .await
             .unwrap();
         assert!(signer.approved(&hash).unwrap().is_none());
-        assert!(!resume_one(
+        let error = resume_one(
             &mut signer,
             &keypair,
             &store,
             &identity,
             &request,
             kept,
-            &mut Vec::new()
+            &mut Vec::new(),
         )
         .await
-        .unwrap());
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("dispatch-refused/request: "), "{error}");
         assert!(kept_approval(&store, &identity, &hash).unwrap().is_none());
         signer.close().await.unwrap();
         drop(store);
@@ -7138,7 +7143,8 @@ mod tests {
             expire(expired);
             let pieces = &mut Vec::new();
             let resumed = resume_kept(&mut signer, &keypair, &store, &identity, pieces).await;
-            assert_eq!(resumed.unwrap(), 0);
+            let error = resumed.unwrap_err().to_string();
+            assert!(error.contains("dispatch-refused/request: "), "{error}");
             for hash in [replaced, expired] {
                 assert!(kept_approval(&store, &identity, hash).unwrap().is_none());
             }
@@ -7823,7 +7829,13 @@ mod tests {
             } else if confirms {
                 shop.approve(&replaced).await.unwrap();
             }
-            assert_eq!(shop.resume().await, Ok(u32::from(stops)), "{label}");
+            let resumed = shop.resume().await;
+            if confirms {
+                assert_eq!(resumed, Ok(u32::from(stops)), "{label}");
+            } else {
+                let error = resumed.unwrap_err();
+                assert!(error.contains("dispatch-refused/request: "), "{error}");
+            }
             let now = shop.signer.apps().unwrap()[0].listed_cert;
             assert_eq!(now != listed, confirms, "{label}");
             let hash = EnrollmentRequest::parse(&replaced).unwrap().hash;
@@ -7860,7 +7872,8 @@ mod tests {
             save_pending(store, identity, &hash, &kept).unwrap();
 
             let listed = shop.signer.apps().unwrap()[0].listed_cert;
-            assert_eq!(shop.resume().await, Ok(0), "confirms: {confirms}");
+            let error = shop.resume().await.unwrap_err();
+            assert!(error.contains("dispatch-refused/request: "), "{error}");
             let now = shop.signer.apps().unwrap()[0].listed_cert;
             assert_eq!(now, listed, "confirms: {confirms}");
             let kept = kept_approval(&shop.store, &shop.identity, &hash).unwrap();
@@ -8628,7 +8641,8 @@ mod tests {
             &mut Vec::new(),
         )
         .await;
-        assert!(!resumed.unwrap());
+        let error = resumed.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/origin: "), "{error}");
         assert!(unchanged());
         assert!(signer.certificates().unwrap().is_empty());
         signer.close().await.unwrap();
