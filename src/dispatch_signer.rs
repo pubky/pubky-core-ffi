@@ -723,10 +723,11 @@ pub fn dispatch_restore(
 /// this install signed for it before (Dispatch spec 12.6). It asks the Dispatch itself, so the
 /// caller needs no [`REFUSED_ACCOUNT_LOST`] from before. In an outage, and while the operator of
 /// the Dispatch may still bring the account back, nothing changes and the answer is
-/// `dispatch-pending/retry`. A start never answers `confirm`: every app is cut off until then, and
+/// `dispatch-pending/retry`. There is no `confirm` for it: every app is cut off until then, and
 /// `reconnect` names those that stay so. It is made once: after an interruption this call or
 /// [`dispatch_resume`] finishes it. Only one that can't end any more is replaced by another, as
-/// when another device started the account first, or the Dispatch lost it once more.
+/// when the Dispatch lost the account once more, or another device started it first. Its apps are
+/// connected again then, so the answer is `confirm` before one is cut off.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_take_over_signing(
     secret_key: String,

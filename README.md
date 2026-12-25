@@ -356,8 +356,9 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   was interrupted is finished by the same call or by `dispatch_resume`, never made a second
   time. Only when it can't be finished, because the Dispatch lost the account once more or
   another device started it first, does `dispatch_resume` answer `account-lost` or
-  `other-signer` again, and the user's next take-over makes another one. Another device that
-  signed before learns it with `other-signer`.
+  `other-signer` again, and the user's next take-over makes another one. When another device
+  started it first, the apps are connected again, so that take-over answers `confirm` before it
+  cuts one off. Another device that signed before learns it with `other-signer`.
 - When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled

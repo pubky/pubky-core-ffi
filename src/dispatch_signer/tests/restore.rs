@@ -9,7 +9,7 @@ use crate::dispatch_signer::restore::{
     RESTORING_NS,
 };
 
-type Read = Result<Option<Vec<u8>>, TransportError>;
+pub(super) type Read = Result<Option<Vec<u8>>, TransportError>;
 /// A fault of the Dispatch at a path, after that many requests.
 type MakeFault = fn(String, usize) -> Fault;
 
@@ -89,7 +89,7 @@ async fn restore_listing(
     restored.map(|(signs, _)| signs)
 }
 
-fn grant_of(client_id: &str, app_id: &[u8; 16]) -> GrantInfo {
+pub(super) fn grant_of(client_id: &str, app_id: &[u8; 16]) -> GrantInfo {
     GrantInfo {
         grant_id: pubky::GrantId::generate(),
         client_id: client_id.into(),
@@ -628,7 +628,7 @@ async fn a_revocation_leaves_a_first_enrollment_to_an_approval() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn no_backup(path: &str) -> Option<Read> {
+pub(super) fn no_backup(path: &str) -> Option<Read> {
     (path == SIGNER_BACKUP_PATH).then_some(Ok(None))
 }
 

@@ -222,6 +222,8 @@ struct Begun {
     /// Whether the next call goes on with it after an error: it is an earlier call's, or this one
     /// got further than its survey.
     goes_on: bool,
+    /// Whether the start of a lost account stays under way while the user is asked.
+    starts: bool,
     /// The revocations kept before that, unless an earlier call's note was there: they don't wait
     /// for this call.
     known: Vec<ClientApp>,
@@ -234,6 +236,7 @@ fn begin(store: &Arc<SqliteStore>, identity: &str) -> Result<Begun, PubkyCoreErr
     if unfinished(store, identity)? {
         return Ok(Begun {
             goes_on: true,
+            starts: false,
             known: Vec::new(),
         });
     }
@@ -241,6 +244,7 @@ fn begin(store: &Arc<SqliteStore>, identity: &str) -> Result<Begun, PubkyCoreErr
     put_apps(RESTORING_NS, store, identity, Some(&[]))?;
     Ok(Begun {
         goes_on: false,
+        starts: false,
         known,
     })
 }
@@ -356,6 +360,7 @@ pub(super) async fn restore(
     match &made {
         Ok((Signs::This | Signs::None, _)) => {}
         Err(_) if begun.goes_on => {}
+        Ok((Signs::Losing { .. }, _)) if begun.starts => {}
         _ => end_unfinished(store, identity, &begun.known)?,
     }
     made
@@ -515,6 +520,9 @@ async fn past_a_loss(
         true => Ok(None),
         false => loss(here.as_ref(), env, keypair).await,
     };
+    // Every app is cut off until a lost account starts again, and one that nobody has the
+    // certificate of doesn't come back without the start either: nobody is asked about it.
+    let mut asks = None;
     let origin = match (lost, start) {
         (Ok(Some(Loss::ForNow)), _) => {
             let waits = "the operator of the Dispatch may still bring the account back";
@@ -528,9 +536,12 @@ async fn past_a_loss(
                 false => Ok(Signs::Other),
             };
         }
-        // Another install started the account before, and the signer has no way back from its own
-        // start: only a later one goes on.
-        (Ok(None), Some(origin)) if by_user && refused_start => origin,
+        // Another install started the account before, and its apps are connected. The signer has no
+        // way back from its own start: only a later one goes on.
+        (Ok(None), Some(origin)) if by_user && refused_start => {
+            asks = Some((grants, confirmed));
+            origin
+        }
         (Ok(None), _) if by_user => {
             if !clear_alarms(here).await? {
                 return Err(error);
@@ -544,27 +555,35 @@ async fn past_a_loss(
         // Without an answer nothing says that it is lost.
         (Ok(None) | Err(_), _) => return Err(error),
     };
-    start_again(here, env, store, keypair, &origin, begun).await
+    start_again(here, env, store, keypair, &origin, asks, begun).await
 }
 
 /// Start the account again at its Dispatch `origin`, one generation on (Dispatch spec 12.6). Once
 /// the signer's records have the start, [`Signer::resume`] finishes it, in whichever call.
 ///
-/// It doesn't ask about the apps that nobody has the certificate of, as [`make_signer`] does: every
-/// app is cut off until the start, and these don't come back without it either.
+/// With `asks`, the grants and the survey that the user confirmed, it asks about the apps that
+/// nobody has the certificate of first, as [`make_signer`] does.
 async fn start_again(
     here: &mut Option<Signer>,
     env: &SignerEnv,
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
     origin: &str,
+    asks: Option<(&[GrantInfo], Option<&str>)>,
     begun: &mut Begun,
 ) -> Result<Signs, PubkyCoreError> {
     let identity = &keypair.public_key().z32();
     close_here(here).await?;
     let survey = Signer::survey_provider_loss_with_key(env.clone(), keyring(keypair)?, origin);
     let survey = survey.await.map_err(restore_error)?;
-    put_apps(RESTORING_NS, store, identity, Some(&lost_in(&survey)))?;
+    let lost = lost_in(&survey);
+    if let Some((grants, confirmed)) = asks {
+        if let Some(losing) = unconfirmed(&survey, &lost, grants, confirmed) {
+            begun.starts = true;
+            return Ok(losing);
+        }
+    }
+    put_apps(RESTORING_NS, store, identity, Some(&lost))?;
     begun.goes_on = true;
     let accepted = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
     let started =

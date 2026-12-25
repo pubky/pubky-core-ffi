@@ -4,7 +4,9 @@ use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
 
-use super::restore::{close_any, offline, on_runtime, restore, Enrolled, Failed};
+use super::restore::{
+    close_any, grant_of, no_backup, offline, on_runtime, restore, shown, Enrolled, Failed, Read,
+};
 use super::*;
 use crate::dispatch_signer::restore::{note_restored, unfinished, Replaces, Signs};
 
@@ -63,9 +65,19 @@ impl Enrolled {
         store: &Arc<SqliteStore>,
         env: SignerEnv,
     ) -> (Option<Signer>, Result<Signs, PubkyCoreError>) {
+        self.tap_confirmed(store, env, None).await
+    }
+
+    /// [`Enrolled::tap`], with the survey that the user accepted.
+    async fn tap_confirmed(
+        &self,
+        store: &Arc<SqliteStore>,
+        env: SignerEnv,
+        confirmed: Option<&str>,
+    ) -> (Option<Signer>, Result<Signs, PubkyCoreError>) {
         let (mut here, any) = (None, Replaces::Any);
         let (keypair, grants) = (&self.keypair, &self.grants);
-        let signs = restore(&mut here, &env, store, keypair, &any, grants, None).await;
+        let signs = restore(&mut here, &env, store, keypair, &any, grants, confirmed).await;
         (here, signs)
     }
 
@@ -423,6 +435,70 @@ async fn an_account_whose_newest_version_never_arrived_is_not_lost() {
                 .assert_started(&store, here, generation, &label)
                 .await;
             assert_eq!(enrolled.enrollments(), sent, "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_that_came_too_late_asks_before_it_cuts_off_an_app() {
+    on_runtime(async {
+        for backup in [false, true] {
+            let label = format!("backup: {backup}");
+            let (mut enrolled, ring) = Enrolled::on_ring().await;
+            let lost = enrolled.lose(Lost::ForGood);
+            enrolled.scripted.dispatch.fail_next(unsent("/v1/enroll"));
+            let env = enrolled.scripted.env(&ring);
+            enrolled.tap_fails(&ring, env, &label).await;
+
+            // The user started the account on another device, and connected an app there, whose
+            // certificate only the backup has.
+            let new = enrolled.store("new");
+            enrolled.tap_signs(&new, lost + 1, &label).await;
+            let (app_id, approved) = enrolled.approves(&new, "late.example").await;
+            approved.unwrap();
+            let dispatch = &enrolled.scripted.dispatch;
+            dispatch.show_listed_cert(app_id, serde_json::Value::Null);
+            enrolled.grants.push(grant_of("late.example", &app_id));
+            let is_listed = || {
+                let served = enrolled.scripted.dispatch.identity_doc().unwrap();
+                served.listed_cert(&app_id).is_some()
+            };
+            let read = move |path: &str| -> Option<Read> {
+                match backup {
+                    true => None,
+                    false => no_backup(path),
+                }
+            };
+            let tap = async |confirmed: Option<&str>| {
+                let env = enrolled.env(&ring, read, |_| None);
+                let (here, signs) = enrolled.tap_confirmed(&ring, env, confirmed).await;
+                close_any(here).await;
+                signs
+            };
+
+            let mut confirmed = None;
+            if !backup {
+                let (kept, sent) = (enrolled.keeps(&ring).await, enrolled.enrollments());
+                for _ in 0..2 {
+                    let survey = shown(tap(None).await, app_id);
+                    assert_eq!(enrolled.generation(), Some(lost + 1));
+                    assert!(is_listed());
+                    // Until then another device signs.
+                    let error = enrolled.runs(&ring).await.unwrap_err();
+                    assert!(error.contains("/other-signer: "), "{error}");
+                    assert!(!enrolled.still_keeps(&ring, &kept));
+                    let asked = confirmed.replace(survey.clone());
+                    assert!(asked.is_none_or(|asked| asked == survey));
+                }
+                assert_eq!(enrolled.enrollments(), sent);
+            }
+            let signs = tap(confirmed.as_deref()).await;
+            assert_eq!(signs.map_err(|e| e.to_string()), Ok(Signs::This), "{label}");
+            assert_eq!(enrolled.generation(), Some(lost + 2), "{label}");
+            assert_eq!(is_listed(), backup, "{label}");
+            enrolled.assert_connected(&ring, &label);
             enrolled.end().await;
         }
     })
