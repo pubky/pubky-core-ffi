@@ -890,6 +890,27 @@ async fn an_approval_ends_with_a_start_that_was_refused() {
 }
 
 #[tokio::test]
+async fn a_revocation_says_that_another_device_started_the_account() {
+    on_runtime(async {
+        let (enrolled, ring) = Enrolled::overtaken().await;
+        // Lost once more, it goes through after the next start.
+        for (is_lost, code) in [(false, "/other-signer: "), (true, RETRY)] {
+            if is_lost {
+                enrolled.lose(Lost::ForGood);
+            }
+            for _ in 0..2 {
+                let revoked = enrolled.revokes(&ring, "to.bitkit").await;
+                let error = revoked.unwrap_err().to_string();
+                assert!(error.contains(code), "{error}");
+                assert!(revoking(&ring, &enrolled.identity(), "to.bitkit").unwrap());
+            }
+        }
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_app_that_nobody_has_the_certificate_of_is_named_after_the_start() {
     on_runtime(async {
         let enrolled = Enrolled::new(true).await;

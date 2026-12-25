@@ -1003,8 +1003,13 @@ async fn revoke_found<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pub
     // First, so that the revocation finds every app of its client. After a failure here,
     // `revoke_open` keeps it.
     let grants = async || grants().await;
-    let _ = finish_restored(store, &env, keypair, &mut signer, grants).await;
+    let restored = finish_restored(store, &env, keypair, &mut signer, grants).await;
     let outcome = revoke_open(&mut signer, store, identity, client_id, pieces).await;
+    // It can't tell that another install started the lost account before this one did.
+    let outcome = outcome.map_err(|error| match restored {
+        Err(other) if is_refused_as(&other, REFUSED_OTHER_SIGNER) => other,
+        _ => error,
+    });
     close_signer(signer, store, identity, outcome).await
 }
 
