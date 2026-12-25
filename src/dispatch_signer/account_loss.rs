@@ -17,7 +17,7 @@ pub(super) struct Account {
     /// The install that signed the version served, or the newest one of a lost account.
     pub(super) signer: [u8; 16],
     /// The generation of the newest version.
-    generation: u64,
+    pub(super) generation: u64,
     /// The generation of the version served, if any is.
     served: Option<u64>,
     pub(super) lost: Option<Loss>,

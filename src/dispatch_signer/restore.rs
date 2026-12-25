@@ -548,7 +548,7 @@ async fn past_a_loss(
     let is_lost = account.as_ref().and_then(|account| account.lost.as_ref());
     // Every app is cut off until a lost account starts again, and one that nobody has the
     // certificate of doesn't come back without the start either: nobody is asked about it.
-    let (origin, asks) = match (is_lost, &account, start) {
+    let (origin, lost_at) = match (is_lost, &account, start) {
         (Some(Loss::ForNow), ..) => {
             let waits = "the operator of the Dispatch may still bring the account back";
             return Err(pending_error(validation(waits)));
@@ -570,7 +570,9 @@ async fn past_a_loss(
             }
             return Ok(Signs::This);
         }
-        (Some(Loss::ForGood), Some(account), _) if by_user => (account.origin.clone(), false),
+        (Some(Loss::ForGood), Some(account), _) if by_user => {
+            (account.origin.clone(), account.generation)
+        }
         (Some(Loss::ForGood), ..) => {
             return Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again"));
         }
@@ -586,7 +588,7 @@ async fn past_a_loss(
             if !matches!(replaces, Replaces::Any) {
                 return Ok(Signs::Other);
             }
-            (origin, true)
+            (origin, 0)
         }
         (None, ..) if by_user => {
             if !clear_alarms(here).await? {
@@ -605,7 +607,8 @@ async fn past_a_loss(
         if !may_replace(replaces, own, survey.signer) {
             return Some(Signs::Other);
         }
-        let losing = asks.then(|| unconfirmed(survey, lost, grants, confirmed));
+        let started = survey.generation > lost_at;
+        let losing = started.then(|| unconfirmed(survey, lost, grants, confirmed));
         losing.flatten()
     };
     start_again(here, env, store, keypair, &origin, stops, begun).await
