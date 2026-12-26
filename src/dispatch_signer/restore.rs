@@ -13,7 +13,7 @@ use pubky_dispatch_signer::{
 
 use super::account_loss::{
     account, forget_start, give_up_start, go_on_with_start, is_starting, may_come_back,
-    start_refused, Loss,
+    start_refused, started_for, Loss,
 };
 use super::*;
 
@@ -556,6 +556,11 @@ async fn past_a_loss(
         }
         _ => false,
     };
+    // The start that a backup brought, until another one replaces it.
+    let brought = match here.as_ref().filter(|_| begun.starts) {
+        Some(signer) if started_for(signer, store)?.is_none() => own,
+        _ => None,
+    };
     let is_lost = account.as_ref().and_then(|account| account.lost.as_ref());
     // Every app is cut off until a lost account starts again, and one that nobody has the
     // certificate of doesn't come back without the start either: nobody is asked about it.
@@ -619,7 +624,7 @@ async fn past_a_loss(
         let losing = started.then(|| unconfirmed(survey, lost, grants, confirmed));
         let losing = losing.flatten();
         if let (None, Some(account)) = (&losing, &account) {
-            account.note_start(store, &keypair.public_key().z32())?;
+            account.note_start(store, &keypair.public_key().z32(), brought)?;
         }
         Ok(losing)
     };

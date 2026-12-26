@@ -1893,6 +1893,37 @@ async fn a_start_waits_for_the_next_version_when_another_one_is_in_place_of_its_
 }
 
 #[tokio::test]
+async fn a_restored_start_stays_one_when_the_start_in_its_place_is_cut_off() {
+    on_runtime(async {
+        // The take-over is cut off after so many requests, also before it is the signer's start.
+        for requests in 0.. {
+            let label = format!("after {requests} requests");
+            let (mut enrolled, new, earlier) = Enrolled::with_restored_start(&label).await;
+            enrolled
+                .is_displaced(
+                    &earlier,
+                    false,
+                    &[SIGNER_BACKUP_PATH, IDENTITY_PATH],
+                    &label,
+                )
+                .await;
+            let generation = enrolled.generation().unwrap();
+            let signs = enrolled.taps_until(&new, requests, false).await;
+            if let Err(error) = enrolled.runs(&new).await {
+                assert!(error.contains("/other-signer: "), "{label}: {error}");
+            }
+            enrolled.tap_signs(&new, generation + 1, &label).await;
+            enrolled.end().await;
+            if signs.is_ok() {
+                assert!(requests > 5, "{label}");
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_start_in_a_backup_that_never_arrived_writes_nothing_once_the_account_is_back() {
     on_runtime(async {
         for call in CALLS {

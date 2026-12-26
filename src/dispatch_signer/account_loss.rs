@@ -10,8 +10,11 @@ use pubky_dispatch_core::records::{IdentityDoc, SignerBackup, IDENTITY_PATH, SIG
 
 use super::*;
 
-/// The creation of the account that this install's last start was made for, by identity. Empty when
-/// the Dispatch served no version of it then. There is none for a start that a backup brought.
+/// What this install's last start was made for, by identity: the creation of the account, or nothing
+/// when the Dispatch served no version of it then. There is none for a start that a backup brought.
+///
+/// The note is written before the signer has the start. So when that is to replace one that a backup
+/// brought, the ID of its signer follows, and the note doesn't count as long as that is the signer.
 const STARTED_NS: &str = "pubky-core-ffi/dispatch-started";
 
 /// The identity's account, as its Dispatch and the signed copies of `identity.json` have it.
@@ -85,17 +88,20 @@ impl Account {
     }
 
     /// Note before this install starts it again which account that is, for [`go_on_with_start`].
+    /// `replaced` is the ID of its signer, if that has a start under way that a backup brought.
     pub(super) fn note_start(
         &self,
         store: &Arc<SqliteStore>,
         identity: &str,
+        replaced: Option<[u8; 16]>,
     ) -> Result<(), PubkyCoreError> {
         let mut batch = WriteBatch::new();
         let created = self.served.as_ref().and(self.created);
         let created = created.map(u64::to_be_bytes);
+        let note = [created.as_slice().concat(), replaced.as_slice().concat()];
         let key = identity.as_bytes().to_vec();
         batch
-            .put(STARTED_NS, key, created.as_slice().concat())
+            .put(STARTED_NS, key, note.concat())
             .map_err(|error| validation(format!("start: {error}")))?;
         store.commit(batch).map_err(store_error)
     }
@@ -132,13 +138,17 @@ impl Account {
 
 /// The creation of the account that `signer` made its start for ([`STARTED_NS`]). `None` for a start
 /// that a backup brought.
-fn started_for(
+pub(super) fn started_for(
     signer: &Signer,
     store: &Arc<SqliteStore>,
 ) -> Result<Option<Vec<u8>>, PubkyCoreError> {
     let identity = zbase32_encode(&signer.identity());
-    let created = store.get(STARTED_NS, identity.as_bytes());
-    created.map_err(store_error)
+    let note = store.get(STARTED_NS, identity.as_bytes());
+    let Some(mut created) = note.map_err(store_error)? else {
+        return Ok(None);
+    };
+    let replaced = created.split_off(created.len() % 16);
+    Ok((replaced != signer.install_id()).then_some(created))
 }
 
 /// Before this install restores the account: no start that its records have then is its own.
