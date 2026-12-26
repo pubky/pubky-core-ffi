@@ -596,15 +596,16 @@ async fn past_a_loss(
         }
         (None, Some(account), _) if is_displaced && by_user => (account.origin.clone(), 0),
         (None, _, start) if by_user => {
-            let goes_on = match (start, here.as_mut()) {
+            let gave_up = match (start, here.as_mut()) {
                 (Some(_), Some(signer)) => {
                     give_up_start(signer).await.map_err(restore_error)?;
                     begun.starts = false;
                     true
                 }
-                _ => clear_alarms(here).await?,
+                _ => false,
             };
-            if !goes_on {
+            // A start leaves an alarm from before it in place.
+            if !clear_alarms(here).await? && !gave_up {
                 return Err(error);
             }
             close_here(here).await?;
