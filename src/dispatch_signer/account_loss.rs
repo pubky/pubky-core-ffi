@@ -29,6 +29,8 @@ pub(super) struct Account {
     served: Option<IdentityDoc>,
     /// When the account at the Dispatch was created.
     created: Option<u64>,
+    /// Whether the Dispatch signs with another key than the newest version names.
+    has_new_key: bool,
     /// Whether the signer's backup holds that version.
     pub(super) backed_up: bool,
     pub(super) lost: Option<Loss>,
@@ -249,7 +251,7 @@ pub(super) async fn start_refused(
             ErrorCode::Conflict | ErrorCode::NotFound | ErrorCode::RecoveryRequired
         ),
         // Its key may have changed.
-        ClientError::BadServiceSignature { status } => *status < 500,
+        ClientError::BadServiceSignature { .. } => true,
         _ => false,
     };
     if !refused || !is_starting(signer) {
@@ -258,6 +260,16 @@ pub(super) async fn start_refused(
     let Ok(account) = account(Some(signer), env, keypair).await else {
         return None;
     };
+    // Something before the Dispatch can fail like that too. A start made here doesn't tell the two
+    // apart, as its account is lost until it arrives.
+    let may_be_down =
+        matches!(error, ClientError::BadServiceSignature { status } if *status >= 500);
+    if may_be_down
+        && started_for(signer, store).ok()?.is_some()
+        && !account.as_ref().is_some_and(|account| account.has_new_key)
+    {
+        return None;
+    }
     match account {
         Some(account) => match account.lost {
             Some(Loss::ForGood) => Some(REFUSED_ACCOUNT_LOST),
@@ -313,6 +325,7 @@ pub(super) async fn account(
         generation: newest.generation(),
         served: None,
         created: None,
+        has_new_key: false,
         backed_up: false,
         lost: Some(Loss::ForGood),
     };
@@ -325,6 +338,7 @@ pub(super) async fn account(
     };
     let observed = client(None)?.observe_account().await?;
     account.created = observed.body().created;
+    account.has_new_key = observed.body().service_key != newest.inbox().service_key;
     let Some(created) = account.created else {
         return Ok(Some(account));
     };

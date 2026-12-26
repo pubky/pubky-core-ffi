@@ -1924,6 +1924,50 @@ async fn a_restored_start_stays_one_when_the_start_in_its_place_is_cut_off() {
 }
 
 #[tokio::test]
+async fn a_start_ends_when_its_dispatch_changed_its_key_and_lost_the_account_again() {
+    on_runtime(async {
+        for is_restored in [true, false] {
+            let label = format!("restored: {is_restored}");
+            let (mut enrolled, store) = match is_restored {
+                true => {
+                    let (enrolled, new, _) = Enrolled::with_restored_start(&label).await;
+                    (enrolled, new)
+                }
+                false => {
+                    let (mut enrolled, ring) = Enrolled::on_ring().await;
+                    let sent = Sent::Version;
+                    enrolled.is_cut_off(&ring, sent, false, &label).await;
+                    (enrolled, ring)
+                }
+            };
+            // Something before the Dispatch fails.
+            let fails = Fault::ErrorSignedWith {
+                path: "/identity".into(),
+                code: ErrorCode::RecoveryRequired,
+                secret: [7; 32],
+            };
+            enrolled.scripted.dispatch.fail_next(fails);
+            let error = enrolled.runs(&store).await.unwrap_err();
+            assert!(error.contains(RETRY), "{label}: {error}");
+
+            let changed = enrolled.scripted.dispatch.change_key_into([8; 32]);
+            let transport = changed.transport();
+            enrolled.is_back((changed, transport));
+            enrolled.scripted.dispatch.lose_account();
+            enrolled.scripted.dispatch.retire(2);
+            enrolled.scripted.clock.advance_ms(1_000);
+            for _ in 0..2 {
+                let error = enrolled.runs(&store).await.unwrap_err();
+                assert!(error.contains(ACCOUNT_LOST), "{label}: {error}");
+            }
+            enrolled.tap_signs(&store, 3, &label).await;
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_start_in_a_backup_that_never_arrived_writes_nothing_once_the_account_is_back() {
     on_runtime(async {
         for call in CALLS {
