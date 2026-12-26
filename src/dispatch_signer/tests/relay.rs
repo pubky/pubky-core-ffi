@@ -154,8 +154,9 @@ async fn an_unsigned_approval_for_a_relay_refused_since_leaves_no_app_noted() {
     let kept = Pending::confirmed(&link.replace(DEFAULT, FORMER));
     save_pending(&store, &identity, &hash, &kept).unwrap();
 
-    let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
-    assert_eq!(resumed.unwrap(), 0);
+    let resumed = resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+    let error = resumed.unwrap_err().to_string();
+    assert!(error.contains("dispatch-refused/link: "), "{error}");
     assert!(pending(&store, &identity).unwrap().is_empty());
     let known = enrolled_apps(&store, &identity, "to.bitkit").unwrap();
     assert!(known.is_empty());
@@ -187,8 +188,9 @@ async fn a_signed_approval_for_a_relay_refused_since_leaves_its_app_listed() {
     let listed = || dispatch_enrolled_apps(identity.clone(), path.clone(), key.clone()).unwrap();
     assert!(listed().is_empty());
 
-    let resumed = resume_open(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
-    assert_eq!(resumed.unwrap(), 0);
+    let resumed = resume_kept(&mut signer, &keypair, &store, &identity, &mut Vec::new()).await;
+    let error = resumed.unwrap_err().to_string();
+    assert!(error.contains("dispatch-refused/link: "), "{error}");
     assert!(pending(&store, &identity).unwrap().is_empty());
     assert_eq!(listed(), ["to.bitkit"]);
     signer.close().await.unwrap();
