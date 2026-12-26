@@ -1,6 +1,6 @@
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{app_record_path, IDENTITY_PATH, SIGNER_BACKUP_PATH};
+use pubky_dispatch_core::records::{app_record_path, Limits, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
 use super::*;
@@ -9,7 +9,7 @@ use crate::dispatch_signer::restore::{
     RESTORING_NS,
 };
 
-type Read = Result<Option<Vec<u8>>, TransportError>;
+pub(super) type Read = Result<Option<Vec<u8>>, TransportError>;
 /// A fault of the Dispatch at a path, after that many requests.
 type MakeFault = fn(String, usize) -> Fault;
 
@@ -89,7 +89,7 @@ async fn restore_listing(
     restored.map(|(signs, _)| signs)
 }
 
-fn grant_of(client_id: &str, app_id: &[u8; 16]) -> GrantInfo {
+pub(super) fn grant_of(client_id: &str, app_id: &[u8; 16]) -> GrantInfo {
     GrantInfo {
         grant_id: pubky::GrantId::generate(),
         client_id: client_id.into(),
@@ -118,6 +118,17 @@ impl Enrolled {
     pub(super) async fn new(take_over: bool) -> Self {
         let keypair = Keypair::random();
         let scripted = Scripted::new(&keypair);
+        Self::on(scripted, keypair, take_over).await
+    }
+
+    /// [`Enrolled::new`] at a Dispatch that takes no more than `app_limit` apps.
+    pub(super) async fn with_app_limit(app_limit: u64, take_over: bool) -> Self {
+        let keypair = Keypair::random();
+        let scripted = Scripted::new(&keypair);
+        scripted.dispatch.set_enroll_limits(Limits {
+            app_limit,
+            ..Limits::default()
+        });
         Self::on(scripted, keypair, take_over).await
     }
 
@@ -193,17 +204,29 @@ impl Enrolled {
         env
     }
 
-    /// The next start of the app: what [`dispatch_resume`] does with the signer it opened.
+    /// The next start of the app: what [`dispatch_resume`] does with the signer it opened. Returns
+    /// how many approvals it delivered.
     pub(super) async fn resumed(
         &self,
         store: &Arc<SqliteStore>,
         signer: &mut Signer,
     ) -> Result<u32, PubkyCoreError> {
-        let (identity, pieces) = (self.identity(), &mut Vec::new());
+        let (env, keypair) = (self.scripted.env(store), &self.keypair);
         let grants = async || Ok(self.grants.clone());
-        let restored = finish_restored(store, &identity, signer, grants).await;
-        let resumed = resume_open(signer, &self.keypair, store, &identity, pieces).await;
-        resumed.and_then(|delivered| restored.map(|()| delivered))
+        let (mut tried, pieces) = (Vec::new(), &mut Vec::new());
+        resume_signer(signer, &env, keypair, store, grants, &mut tried, pieces).await?;
+        delivered(tried)
+    }
+
+    /// [`finish_restored`], with the apps' `grants`.
+    pub(super) async fn finishes(
+        &self,
+        store: &Arc<SqliteStore>,
+        signer: &mut Signer,
+        grants: impl AsyncFnOnce() -> Result<Vec<GrantInfo>, PubkyCoreError>,
+    ) -> Result<(), PubkyCoreError> {
+        let env = self.scripted.env(store);
+        finish_restored(store, &env, &self.keypair, signer, grants).await
     }
 
     /// What [`dispatch_app_enrolled`] answers for the install whose records are in `name`.
@@ -605,7 +628,7 @@ async fn a_revocation_leaves_a_first_enrollment_to_an_approval() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn no_backup(path: &str) -> Option<Read> {
+pub(super) fn no_backup(path: &str) -> Option<Read> {
     (path == SIGNER_BACKUP_PATH).then_some(Ok(None))
 }
 
@@ -787,7 +810,7 @@ async fn connected_before_the_restore_finished(resumes: bool) {
         enrolled.resumed(&store, &mut signer).await.unwrap_err();
     } else {
         let grants = async || Ok(enrolled.grants.clone());
-        let finished = finish_restored(&store, &identity, &mut signer, grants).await;
+        let finished = enrolled.finishes(&store, &mut signer, grants).await;
         finished.unwrap_err();
         let approved = confirm_and_approve(&mut signer, &enrolled.keypair, &store, &link).await;
         approved.unwrap();
@@ -802,10 +825,16 @@ async fn connected_before_the_restore_finished(resumes: bool) {
 
 #[tokio::test]
 async fn a_lost_app_is_named_until_an_approval_reached_the_one_that_replaces_it() {
-    on_runtime(replaced_without_a_grant()).await;
+    on_runtime(async {
+        for renews in [false, true] {
+            replaced_without_a_grant(renews).await;
+        }
+    })
+    .await;
 }
 
-async fn replaced_without_a_grant() {
+/// The replacement is a new app, or one with another client ID that asks for the lost one's.
+async fn replaced_without_a_grant(renews: bool) {
     let (mut enrolled, survey) = on_two_devices(false).await;
     let (store, identity) = (enrolled.store("after"), enrolled.identity());
     let (signer, _) = enrolled.key_alone(&store, Some(&survey)).await;
@@ -813,11 +842,24 @@ async fn replaced_without_a_grant() {
     assert_eq!(reconnect, ["to.bitkit"]);
 
     let keys = AppKeys::generate().unwrap();
-    let (relay, _) = answering_relay("500 Internal Server Error", |_| {}).await;
-    let (link, hash) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
-    let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
+    let link = |client: &str, relay: &str| {
+        let (link, hash) = app_link(&keys, client, &["paykit_pay", "paykit_contacts"]);
+        let link = link.replace("https://httprelay.pubky.app/inbox/", relay);
+        (link, hash)
+    };
+    let keypair = &enrolled.keypair;
     let mut signer = enrolled.open(&store).await.unwrap();
-    let approved = confirm_and_approve(&mut signer, &enrolled.keypair, &store, &link).await;
+    if renews {
+        let (link, _) = link("other.example", &loopback_relay().await.0);
+        let approved = confirm_and_approve(&mut signer, keypair, &store, &link).await;
+        approved.unwrap();
+        join(&enrolled.scripted.dispatch, &keys, &signer);
+        let granted = grant_of("other.example", &keys.app_id_bytes());
+        enrolled.grants.push(granted);
+    }
+    let (relay, _) = answering_relay("500 Internal Server Error", |_| {}).await;
+    let (link, hash) = link("to.bitkit", &relay);
+    let approved = confirm_and_approve(&mut signer, keypair, &store, &link).await;
     let error = approved.unwrap_err().to_string();
     assert!(error.contains("dispatch-pending/retry: "), "{error}");
     signer.close().await.unwrap();
@@ -831,6 +873,37 @@ async fn replaced_without_a_grant() {
     let granted = grant_of("to.bitkit", &keys.app_id_bytes());
     enrolled.grants.push(granted);
     assert!(enrolled.restored(&store, "connected").await.is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_lost_app_is_named_again_when_nobody_took_the_grant_that_was_sent() {
+    on_runtime(replaced_by_an_app_that_never_came()).await;
+}
+
+async fn replaced_by_an_app_that_never_came() {
+    let (mut enrolled, survey) = on_two_devices(false).await;
+    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let (signer, _) = enrolled.key_alone(&store, Some(&survey)).await;
+    let reconnect = enrolled.signs(&store, signer.unwrap(), "lost").await;
+    assert_eq!(reconnect, ["to.bitkit"]);
+
+    let (next, approved) = enrolled.approves(&store, "to.bitkit").await;
+    approved.unwrap();
+    // The app may still take it.
+    assert!(enrolled.restored(&store, "sent").await.is_empty());
+    let kept = kept_for_app(&store, &identity, "to.bitkit", &[]).unwrap();
+    let [(hash, _, mut sent)] = <[_; 1]>::try_from(kept).ok().unwrap();
+    sent.saved_at -= PENDING_TTL_SECS;
+    put_pending(&store, &identity, &hash, &sent).unwrap();
+    let mut signer = enrolled.open(&store).await.unwrap();
+    enrolled.resumed(&store, &mut signer).await.unwrap();
+    signer.close().await.unwrap();
+    assert_eq!(enrolled.restored(&store, "expired").await, ["to.bitkit"]);
+
+    // The app had it all the same, and used it only now.
+    enrolled.grants.push(grant_of("to.bitkit", &next));
+    assert!(enrolled.restored(&store, "used").await.is_empty());
     enrolled.end().await;
 }
 
@@ -1610,7 +1683,7 @@ async fn a_restore_that_could_not_look_leaves_nothing_to_finish() {
 #[tokio::test]
 async fn an_install_that_took_over_since_ends_what_a_restore_left_to_finish() {
     let enrolled = Enrolled::new(true).await;
-    let (store, identity) = (enrolled.store("after"), enrolled.identity());
+    let store = enrolled.store("after");
     let write = |to: &str| (to == IDENTITY_PATH).then_some(Failed::Unsent);
     let (signer, signs) = enrolled.restore(&store, |_| None, write).await;
     signs.unwrap_err();
@@ -1618,7 +1691,7 @@ async fn an_install_that_took_over_since_ends_what_a_restore_left_to_finish() {
     // It signs at the next start, and the grants can't be read.
     let mut signer = enrolled.open(&store).await.unwrap();
     let failed = async || Err(validation("offline"));
-    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+    let finished = enrolled.finishes(&store, &mut signer, failed).await;
     finished.unwrap_err();
     assert_eq!(signer.status(), SignerStatus::Signing);
     assert!(enrolled.says_enrolled("after", "to.bitkit"));
@@ -1640,7 +1713,7 @@ async fn a_lost_app_is_still_named_after_another_install_took_over_in_between() 
     for starts in [true, false] {
         let label = format!("starts: {starts}");
         let enrolled = Enrolled::new(true).await;
-        let (store, identity) = (enrolled.store("after"), enrolled.identity());
+        let store = enrolled.store("after");
         let (signer, signs) = enrolled.key_alone(&store, None).await;
         close_any(signer).await;
         let survey = shown(signs, enrolled.app_id);
@@ -1650,7 +1723,7 @@ async fn a_lost_app_is_still_named_after_another_install_took_over_in_between() 
         assert_eq!(signs.unwrap(), Signs::This, "{label}");
         let mut signer = signer.unwrap();
         let failed = async || Err(validation("offline"));
-        let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+        let finished = enrolled.finishes(&store, &mut signer, failed).await;
         finished.unwrap_err();
 
         let third = enrolled.store("third");
@@ -1680,11 +1753,11 @@ async fn a_resume_that_finishes_a_restore_knows_its_apps() {
     let mut signer = enrolled.open(&store).await.unwrap();
     // The grants can't be read the first time. After that there is nothing left to finish.
     let failed = async || Err(validation("offline"));
-    let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+    let finished = enrolled.finishes(&store, &mut signer, failed).await;
     finished.unwrap_err();
     enrolled.resumed(&store, &mut signer).await.unwrap();
     let again = async || panic!("it reads the grants again");
-    let finished = finish_restored(&store, &identity, &mut signer, again).await;
+    let finished = enrolled.finishes(&store, &mut signer, again).await;
     finished.unwrap();
     signer.close().await.unwrap();
     enrolled.assert_connected(&store, "resumed");
@@ -1956,26 +2029,19 @@ async fn a_signed_approval_goes_on_only_while_this_install_signs_for_its_app() {
             let went_on = match resumes {
                 true => {
                     let pieces = &mut Vec::new();
-                    resume_open(signer, &keypair, &store, &identity, pieces).await
+                    resume_kept(signer, &keypair, &store, &identity, pieces).await
                 }
                 false => confirm_and_approve(signer, &keypair, &store, &link)
                     .await
                     .map(|()| 1),
             };
-            let code = match (since, resumes) {
-                (TakenOver | RevokedThere, _) => Some("dispatch-refused/other-signer: "),
-                (Unreachable, _) => Some("dispatch-pending/retry: "),
-                (_, false) => Some("dispatch-refused/request: "),
-                (_, true) => None,
+            let code = match since {
+                TakenOver | RevokedThere => "dispatch-refused/other-signer: ",
+                Unreachable => "dispatch-pending/retry: ",
+                RevokedThereAndTakenBack | Revoked => "dispatch-refused/request: ",
             };
-            match (went_on, code) {
-                (Err(error), Some(code)) => {
-                    assert!(error.to_string().contains(code), "{label}: {error}");
-                }
-                (went_on, code) => {
-                    assert_eq!((went_on.unwrap(), code), (0, None), "{label}");
-                }
-            }
+            let error = went_on.unwrap_err().to_string();
+            assert!(error.contains(code), "{label}: {error}");
             // Neither the claim nor the grant went out.
             assert_eq!(posts.load(SeqCst), 0, "{label}");
             let kept = kept_approval(&store, &identity, &hash).unwrap();
@@ -1984,7 +2050,7 @@ async fn a_signed_approval_goes_on_only_while_this_install_signs_for_its_app() {
                 assert_eq!(kept.grant, GrantDelivery::Unsent, "{label}");
                 let pieces = &mut Vec::new();
                 let signer = &mut enrolled.first;
-                let resumed = resume_open(signer, &keypair, &store, &identity, pieces).await;
+                let resumed = resume_kept(signer, &keypair, &store, &identity, pieces).await;
                 assert_eq!(resumed.unwrap(), 1, "{label}");
                 assert!(posts.load(SeqCst) > 0, "{label}");
             }
@@ -2277,18 +2343,20 @@ async fn an_app_revoked_before_the_restore_that_brings_it_is_listed_and_can_be_r
 }
 
 #[tokio::test]
-async fn a_restore_frees_the_label_of_an_app_that_was_revoked_before() {
+async fn a_restore_frees_what_an_app_held_that_was_revoked_before() {
     on_runtime(async {
-        // The user approves the next app of the label again, or a resume goes on with it.
-        for resumes in [false, true] {
-            restored_with_a_revoked_label(resumes).await;
+        // The next app asks for its label, or for its place at the app limit. The user approves it
+        // again, or a resume goes on with it.
+        for (at_limit, resumes) in [(false, false), (false, true), (true, false), (true, true)] {
+            restored_with_a_revoked_app(at_limit, resumes).await;
         }
     })
     .await;
 }
 
-async fn restored_with_a_revoked_label(resumes: bool) {
-    let mut enrolled = Enrolled::new(false).await;
+async fn restored_with_a_revoked_app(at_limit: bool, resumes: bool) {
+    let app_limit = if at_limit { 3 } else { 4 };
+    let mut enrolled = Enrolled::with_app_limit(app_limit, false).await;
     let (relay, _) = loopback_relay().await;
     let [shop, other, back] = [(); 3].map(|()| AppKeys::generate().unwrap());
     let link = |keys: &AppKeys, client: &str, scopes: &[&str]| {
@@ -2333,7 +2401,11 @@ async fn restored_with_a_revoked_label(resumes: bool) {
     assert!(matches!(standing, AppStanding::Revoking { .. }));
     // The Dispatch still can't take it.
     enrolled.scripted.dispatch.fail_next(unreachable());
-    let back = link(&back, "shop.example", &SHOP);
+    let (client, scopes): (_, &[&str]) = match at_limit {
+        true => ("next.example", &["paykit_pay", "paykit_contacts"]),
+        false => ("shop.example", &SHOP),
+    };
+    let back = link(&back, client, scopes);
     let keypair = &enrolled.keypair;
     let waits = if resumes {
         confirm(&signer, &store, &identity, &back).unwrap();
@@ -2352,7 +2424,7 @@ async fn restored_with_a_revoked_label(resumes: bool) {
     assert_eq!(resumed.unwrap(), u32::from(resumes));
     enrolled.assert_removed(&shop, "after the restore");
     signer.close().await.unwrap();
-    assert!(enrolled.lists("after").contains(&"shop.example".to_owned()));
+    assert!(enrolled.lists("after").contains(&client.to_owned()));
     enrolled.end().await;
 }
 
@@ -2377,7 +2449,7 @@ async fn a_client_that_may_only_read_an_apps_record_is_not_taken_for_the_app() {
 #[tokio::test]
 async fn a_backup_of_a_former_dispatch_that_is_gone_does_not_stop_a_restore() {
     use pubky_dispatch_client::testing::{Router, ScriptedDispatch, DISPATCH_ORIGIN};
-    use pubky_dispatch_core::records::{IdentityDoc, Inbox, Limits, SignerBackup, SignerRecords};
+    use pubky_dispatch_core::records::{IdentityDoc, Inbox, SignerBackup, SignerRecords};
 
     const FORMER: &str = "https://former.example";
     let enrolled = Enrolled::new(false).await;

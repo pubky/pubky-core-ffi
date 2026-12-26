@@ -2,9 +2,9 @@
 
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{Limits, IDENTITY_PATH};
+use pubky_dispatch_core::records::IDENTITY_PATH;
 
-use super::restore::Enrolled;
+use super::restore::{on_runtime, Enrolled};
 use super::*;
 
 /// The install with its records in `ring` signs, and two apps are connected there. Also returns
@@ -40,9 +40,33 @@ impl Enrolled {
         let (link, _) = app_link(&keys, client_id, &["paykit_pay", "paykit_contacts"]);
         let link = link.replace("https://httprelay.pubky.app/inbox/", &relay);
         let mut signer = self.open(store).await.unwrap();
-        let approved = confirm_and_approve(&mut signer, &self.keypair, store, &link).await;
+        let approved = self.confirms(store, &mut signer, &link).await;
         let closed = close_signer(signer, store, &self.identity(), approved).await;
         (keys.app_id_bytes(), closed)
+    }
+
+    /// What [`dispatch_approve_request`] does with the signer it opened, once the user confirmed
+    /// the review of `link`.
+    async fn confirms(
+        &self,
+        store: &Arc<SqliteStore>,
+        signer: &mut Signer,
+        link: &str,
+    ) -> Result<(), PubkyCoreError> {
+        let shown = pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+        let (env, grants) = (self.scripted.env(store), async || Ok(self.grants.clone()));
+        let request = confirm(signer, store, &self.identity(), link)?;
+        approve_after_restore(
+            signer,
+            &env,
+            &self.keypair,
+            store,
+            grants,
+            &request,
+            shown,
+            &mut Vec::new(),
+        )
+        .await
     }
 
     fn is_published(&self, app_id: &[u8; 16]) -> bool {
@@ -94,6 +118,10 @@ async fn an_approval_under_way_stays_when_another_app_left() {
 
 #[tokio::test]
 async fn a_revocation_that_waits_still_ends_every_app_of_its_client() {
+    on_runtime(waiting_revocation()).await;
+}
+
+async fn waiting_revocation() {
     // The other app of the client left before the revocation, or while it waits.
     for left_before in [true, false] {
         let (enrolled, ring, _) = connected().await;
@@ -196,17 +224,17 @@ async fn a_new_app_of_a_connected_client_can_be_revoked_alone_before_it_is_signe
     enrolled.end().await;
 }
 
-#[tokio::test]
-async fn an_app_that_left_takes_no_place_at_the_app_limit() {
-    let keypair = Keypair::random();
-    let scripted = Scripted::new(&keypair);
-    scripted.dispatch.set_enroll_limits(Limits {
-        app_limit: 1,
-        ..Limits::default()
-    });
-    let enrolled = Enrolled::on(scripted, keypair, true).await;
+/// An identity whose Dispatch takes one app, and its signer in the store "ring" with that app.
+async fn at_the_app_limit() -> (Enrolled, Arc<SqliteStore>) {
+    let enrolled = Enrolled::with_app_limit(1, true).await;
     let ring = enrolled.store("ring");
     assert!(enrolled.restored(&ring, "ring").await.is_empty());
+    (enrolled, ring)
+}
+
+#[tokio::test]
+async fn an_app_that_left_takes_no_place_at_the_app_limit() {
+    let (enrolled, ring) = at_the_app_limit().await;
     let (_, refused) = enrolled.approves(&ring, "to.bitkit").await;
     let error = refused.unwrap_err().to_string();
     assert!(error.contains("dispatch-refused/request: "), "{error}");
@@ -216,4 +244,58 @@ async fn an_app_that_left_takes_no_place_at_the_app_limit() {
     approved.unwrap();
     assert!(!enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&next));
     enrolled.end().await;
+}
+
+#[tokio::test]
+async fn an_approval_at_the_app_limit_waits_for_a_revocation() {
+    on_runtime(revoked_at_the_app_limit()).await;
+}
+
+async fn revoked_at_the_app_limit() {
+    // How many requests of the revocation fail, from the approval on.
+    for unreachable in [0, 1, 4] {
+        let (enrolled, ring) = at_the_app_limit().await;
+        // The user disconnected the app, and the Dispatch hasn't taken that yet.
+        put_revoking(&ring, &enrolled.identity(), "to.bitkit", true).unwrap();
+        for _ in 0..unreachable {
+            enrolled.scripted.dispatch.fail_next(Fault::Unreachable {
+                path: "/revoke".into(),
+                after: 0,
+            });
+        }
+        let (next, mut approved) = enrolled.approves(&ring, "next.example").await;
+        let mut starts = 0;
+        while let Err(error) = approved {
+            let error = error.to_string();
+            assert!(error.contains("dispatch-pending/retry: "), "{error}");
+            assert!(starts < 4, "{unreachable}: {error}");
+            starts += 1;
+            let started = enrolled.starts(&ring, enrolled.scripted.env(&ring)).await;
+            approved = started.map(drop).map_err(validation);
+        }
+        assert_eq!(starts > 0, unreachable > 0);
+        assert!(!enrolled.is_published(&enrolled.app_id) && enrolled.is_published(&next));
+        assert_eq!(enrolled.lists("ring"), ["next.example"]);
+        enrolled.end().await;
+    }
+}
+
+#[tokio::test]
+async fn an_approval_at_the_app_limit_ends_when_the_account_is_lost() {
+    on_runtime(async {
+        let (enrolled, ring) = at_the_app_limit().await;
+        put_revoking(&ring, &enrolled.identity(), "to.bitkit", true).unwrap();
+        let dispatch = &enrolled.scripted.dispatch;
+        let generation = dispatch.identity_doc().unwrap().generation();
+        dispatch.lose_account();
+        dispatch.retire(generation);
+        let (_, refused) = enrolled.approves(&ring, "next.example").await;
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/account-lost: "), "{error}");
+        assert!(pending(&ring, &enrolled.identity()).unwrap().is_empty());
+        // The revocation waits for the start.
+        assert!(revoking(&ring, &enrolled.identity(), "to.bitkit").unwrap());
+        enrolled.end().await;
+    })
+    .await;
 }
