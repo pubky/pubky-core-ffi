@@ -4,7 +4,7 @@ use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 
 use super::restore::{self, close_any, restore, Enrolled, Failed};
 use super::*;
-use crate::dispatch_signer::restore::{finish_restored, unfinished, Replaces, Signs};
+use crate::dispatch_signer::restore::{unfinished, Replaces, Signs};
 
 #[tokio::test]
 async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_takes_it_back() {
@@ -22,7 +22,7 @@ async fn a_take_over_keeps_the_app_connected_and_only_a_tap_on_the_other_phone_t
     let identity = enrolled.keypair.public_key().z32();
     for _ in 0..2 {
         let (signer, keypair) = (&mut enrolled.first, &enrolled.keypair);
-        let resumed = resume_open(signer, keypair, &store, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(signer, keypair, &store, &identity, &mut Vec::new()).await;
         let error = resumed.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
         assert_eq!(enrolled.named().await, named);
@@ -67,7 +67,7 @@ async fn an_account_that_another_install_started_again_stays_its_own_until_a_tak
     let (store, identity) = (enrolled.store("first"), enrolled.identity());
     for _ in 0..2 {
         let (signer, keypair) = (&mut enrolled.first, &enrolled.keypair);
-        let resumed = resume_open(signer, keypair, &store, &identity, &mut Vec::new()).await;
+        let resumed = resume_kept(signer, keypair, &store, &identity, &mut Vec::new()).await;
         let error = resumed.unwrap_err().to_string();
         assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
         assert_eq!(enrolled.named().await, named);
@@ -367,12 +367,12 @@ async fn kept_revocation_reaches_inherited_apps() {
         // The grants can't be read the first time, so the inherited apps stay unknown.
         let mut signer = enrolled.open(&store).await.unwrap();
         let failed = async || Err(validation("offline"));
-        let finished = finish_restored(&store, &identity, &mut signer, failed).await;
+        let finished = enrolled.finishes(&store, &mut signer, failed).await;
         finished.unwrap_err();
         let pieces = &mut Vec::new();
         if starts {
             let keypair = &enrolled.keypair;
-            let resumed = resume_open(&mut signer, keypair, &store, &identity, pieces).await;
+            let resumed = resume_kept(&mut signer, keypair, &store, &identity, pieces).await;
             resumed.unwrap_err();
         }
         for client in clients {
@@ -388,7 +388,7 @@ async fn kept_revocation_reaches_inherited_apps() {
             enrolled.resumed(&store, &mut signer).await.unwrap();
         } else {
             let grants = async || Ok(enrolled.grants.clone());
-            let finished = finish_restored(&store, &identity, &mut signer, grants).await;
+            let finished = enrolled.finishes(&store, &mut signer, grants).await;
             finished.unwrap();
         }
         for client in clients {
