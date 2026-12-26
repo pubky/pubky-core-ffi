@@ -1849,45 +1849,52 @@ async fn a_restored_start_ends_once_another_device_started_the_account() {
 #[tokio::test]
 async fn a_start_waits_for_the_next_version_when_another_one_is_in_place_of_its_own() {
     on_runtime(async {
-        let mut enrolled = Enrolled::new(true).await;
-        let earlier = enrolled.scripted.dispatch.identity_doc().unwrap();
-        // Nobody else sees the version that this device signed.
-        let ring = enrolled.store("ring");
-        let is_unsent = |path: &str| {
-            let is_file = [SIGNER_BACKUP_PATH, IDENTITY_PATH].contains(&path);
-            is_file.then_some(Failed::Unsent)
-        };
-        let (here, _) = enrolled
-            .tap(&ring, enrolled.env(&ring, |_| None, is_unsent))
-            .await;
-        close_any(here).await;
-        let known = enrolled.scripted.dispatch.identity_doc().unwrap();
-        assert!(known.version() > earlier.version());
-        let before = enrolled.starts_empty();
-        enrolled.scripted.dispatch.fail_next(unsent("/v1/enroll"));
-        let env = enrolled.env(&ring, |_| None, is_unsent);
-        enrolled.tap_fails(&ring, env, "cut off").await;
-        assert!(enrolled.has_start(&ring).await);
-        enrolled.is_back(before);
-        enrolled.scripted.dispatch.set_back_to(&earlier);
-        let stands = enrolled.stands();
-        let error = enrolled.runs(&ring).await.unwrap_err();
-        assert!(error.contains(RESTORE), "{error}");
-        assert!(enrolled.stands() == stands);
+        // The Dispatch starts empty and then has the account back, or it only went back.
+        for went_back in [false, true] {
+            let label = format!("went back: {went_back}");
+            let mut enrolled = Enrolled::new(true).await;
+            let earlier = enrolled.scripted.dispatch.identity_doc().unwrap();
+            // Nobody else sees the version that this device signed.
+            let ring = enrolled.store("ring");
+            let is_unsent = |path: &str| {
+                let is_file = [SIGNER_BACKUP_PATH, IDENTITY_PATH].contains(&path);
+                is_file.then_some(Failed::Unsent)
+            };
+            let (here, _) = enrolled
+                .tap(&ring, enrolled.env(&ring, |_| None, is_unsent))
+                .await;
+            close_any(here).await;
+            let known = enrolled.scripted.dispatch.identity_doc().unwrap();
+            assert!(known.version() > earlier.version(), "{label}");
+            enrolled.scripted.dispatch.set_back_to(&earlier);
+            enrolled.scripted.clock.advance_ms(1_000);
+            let before = (!went_back).then(|| enrolled.starts_empty());
+            enrolled.scripted.dispatch.fail_next(unsent("/v1/enroll"));
+            let env = enrolled.env(&ring, |_| None, is_unsent);
+            enrolled.tap_fails(&ring, env, &label).await;
+            assert!(enrolled.has_start(&ring).await, "{label}");
+            if let Some(before) = before {
+                enrolled.is_back(before);
+                let stands = enrolled.stands();
+                let error = enrolled.runs(&ring).await.unwrap_err();
+                assert!(error.contains(RESTORE), "{label}: {error}");
+                assert!(enrolled.stands() == stands, "{label}");
+            }
 
-        let other = enrolled.store("other");
-        assert!(enrolled.restored(&other, "other").await.is_empty());
-        let served = enrolled.scripted.dispatch.identity_doc().unwrap();
-        assert_eq!(served.version(), known.version());
-        assert_ne!(served.hash(), known.hash());
-        assert!(!enrolled.gets_past(&ring, "in place").await);
-        assert_eq!(enrolled.runs(&other).await, Ok(0));
+            let other = enrolled.store("other");
+            assert!(enrolled.restored(&other, &label).await.is_empty());
+            let served = enrolled.scripted.dispatch.identity_doc().unwrap();
+            assert_eq!(served.version(), known.version(), "{label}");
+            assert_ne!(served.hash(), known.hash(), "{label}");
+            assert!(!enrolled.gets_past(&ring, &label).await, "{label}");
+            assert_eq!(enrolled.runs(&other).await, Ok(0), "{label}");
 
-        enrolled.approves(&other, "late.example").await.1.unwrap();
-        let error = enrolled.runs(&ring).await.unwrap_err();
-        assert!(error.contains("/other-signer: "), "{error}");
-        enrolled.tap_signs(&ring, known.generation(), "next").await;
-        enrolled.end().await;
+            enrolled.approves(&other, "late.example").await.1.unwrap();
+            let error = enrolled.runs(&ring).await.unwrap_err();
+            assert!(error.contains("/other-signer: "), "{label}: {error}");
+            enrolled.tap_signs(&ring, known.generation(), &label).await;
+            enrolled.end().await;
+        }
     })
     .await;
 }
@@ -1961,6 +1968,53 @@ async fn a_start_ends_when_its_dispatch_changed_its_key_and_lost_the_account_aga
                 assert!(error.contains(ACCOUNT_LOST), "{label}: {error}");
             }
             enrolled.tap_signs(&store, 3, &label).await;
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_compares_the_key_of_its_dispatch_with_the_one_it_was_made_for() {
+    on_runtime(async {
+        // The key changed before the start, and something before the Dispatch fails. Or it changed
+        // since, another device signed under the new one, and the account is lost again.
+        for is_before in [true, false] {
+            let label = format!("before the start: {is_before}");
+            let (mut enrolled, ring) = Enrolled::on_ring().await;
+            let changes_key = |enrolled: &mut Enrolled| {
+                let changed = enrolled.scripted.dispatch.change_key_into([8; 32]);
+                let transport = changed.transport();
+                enrolled.is_back((changed, transport));
+            };
+            if is_before {
+                changes_key(&mut enrolled);
+            }
+            let lost = enrolled.lose(Lost::ForGood);
+            let sent = Sent::Enrollment;
+            enrolled.fails_to_send(&ring, sent, false, &label).await;
+            if is_before {
+                let fails = Fault::ErrorSignedWith {
+                    path: "/v1/enroll".into(),
+                    code: ErrorCode::RecoveryRequired,
+                    secret: [7; 32],
+                };
+                enrolled.scripted.dispatch.fail_next(fails);
+                let error = enrolled.runs(&ring).await.unwrap_err();
+                assert!(error.contains(RETRY), "{label}: {error}");
+                assert_eq!(enrolled.runs(&ring).await, Ok(0), "{label}");
+                enrolled.tap_signs(&ring, lost + 1, &label).await;
+            } else {
+                changes_key(&mut enrolled);
+                let other = enrolled.store("other");
+                enrolled.tap_signs(&other, lost + 1, &label).await;
+                enrolled.lose(Lost::ForGood);
+                for _ in 0..2 {
+                    let error = enrolled.runs(&ring).await.unwrap_err();
+                    assert!(error.contains(ACCOUNT_LOST), "{label}: {error}");
+                }
+                enrolled.tap_signs(&ring, lost + 2, &label).await;
+            }
             enrolled.end().await;
         }
     })

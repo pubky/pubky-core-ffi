@@ -10,12 +10,33 @@ use pubky_dispatch_core::records::{IdentityDoc, SignerBackup, IDENTITY_PATH, SIG
 
 use super::*;
 
-/// What this install's last start was made for, by identity: the creation of the account, or nothing
-/// when the Dispatch served no version of it then. There is none for a start that a backup brought.
-///
-/// The note is written before the signer has the start. So when that is to replace one that a backup
-/// brought, the ID of its signer follows, and the note doesn't count as long as that is the signer.
+/// What this install's last start was made for, by identity ([`Started`]). There is no note for a
+/// start that a backup brought.
 const STARTED_NS: &str = "pubky-core-ffi/dispatch-started";
+
+/// What a start of the account was made for: the account and the key that the Dispatch had then.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Started {
+    /// The creation of the account and the hash of the version served, if any was.
+    served: Option<(u64, [u8; 32])>,
+    service_key: [u8; 32],
+    /// The note is written before the signer has the start. So when that is to replace one that a
+    /// backup brought, this is the ID of its signer, and the note doesn't count as long as that is
+    /// the signer.
+    replaced: Option<[u8; 16]>,
+}
+
+impl Started {
+    /// Whether it was made for the `account` that the Dispatch has now. That can have gone on to the
+    /// newest version that `signer` knows.
+    fn is_for(&self, account: &Account, signer: &Signer) -> Result<bool, PubkyCoreError> {
+        let Some((created, version)) = self.served else {
+            return Ok(false);
+        };
+        let is_same = account.served.as_ref().map(IdentityDoc::hash) == Some(version);
+        Ok(account.created == Some(created) && (is_same || account.has_newest(signer)?))
+    }
+}
 
 /// The identity's account, as its Dispatch and the signed copies of `identity.json` have it.
 pub(super) struct Account {
@@ -29,8 +50,8 @@ pub(super) struct Account {
     served: Option<IdentityDoc>,
     /// When the account at the Dispatch was created.
     created: Option<u64>,
-    /// Whether the Dispatch signs with another key than the newest version names.
-    has_new_key: bool,
+    /// The key that the Dispatch signs with.
+    service_key: [u8; 32],
     /// Whether the signer's backup holds that version.
     pub(super) backed_up: bool,
     pub(super) lost: Option<Loss>,
@@ -52,7 +73,8 @@ impl Account {
         served.is_some_and(|served| served.generation() < self.generation)
     }
 
-    /// Whether the Dispatch has the account from before the start that `signer` has under way.
+    /// Whether the Dispatch has the account from before the start that `signer` has under way, and
+    /// that isn't what the start was made for.
     ///
     /// The newest version that the signer knows is the one before a start that it made itself. A
     /// start that a backup brought is that version.
@@ -66,7 +88,7 @@ impl Account {
         let served = self.served.as_ref().map(IdentityDoc::generation);
         Ok(served.is_some()
             && match started_for(signer, store)? {
-                Some(_) => served <= known,
+                Some(started) => served <= known && !started.is_for(self, signer)?,
                 None => served < known,
             })
     }
@@ -89,35 +111,27 @@ impl Account {
         Ok(self.served.is_some() && !self.has_newest(signer)? && !self.is_ahead(signer)?)
     }
 
-    /// Note before this install starts it again which account that is, for [`go_on_with_start`].
-    /// `replaced` is the ID of its signer, if that has a start under way that a backup brought.
+    /// Note before this install starts it again what it does that for ([`Started`]).
     pub(super) fn note_start(
         &self,
         store: &Arc<SqliteStore>,
         identity: &str,
+        service_key: [u8; 32],
         replaced: Option<[u8; 16]>,
     ) -> Result<(), PubkyCoreError> {
+        let served = self.served.as_ref().map(IdentityDoc::hash);
+        let started = Started {
+            served: self.created.zip(served),
+            service_key,
+            replaced,
+        };
+        let error = |error: String| validation(format!("start: {error}"));
+        let note = serde_json::to_vec(&started).map_err(|failed| error(failed.to_string()))?;
         let mut batch = WriteBatch::new();
-        let created = self.served.as_ref().and(self.created);
-        let created = created.map(u64::to_be_bytes);
-        let note = [created.as_slice().concat(), replaced.as_slice().concat()];
-        let key = identity.as_bytes().to_vec();
         batch
-            .put(STARTED_NS, key, note.concat())
-            .map_err(|error| validation(format!("start: {error}")))?;
+            .put(STARTED_NS, identity.as_bytes().to_vec(), note)
+            .map_err(|failed| error(failed.to_string()))?;
         store.commit(batch).map_err(store_error)
-    }
-
-    /// Whether `signer` made the start that it has under way for the account that the Dispatch has
-    /// now, and nothing was signed there since.
-    fn is_started(
-        &self,
-        signer: &Signer,
-        store: &Arc<SqliteStore>,
-    ) -> Result<bool, PubkyCoreError> {
-        let created = self.created.map(|created| created.to_be_bytes().to_vec());
-        let is_same = created.is_some() && created == started_for(signer, store)?;
-        Ok(is_same && !self.is_ahead(signer)?)
     }
 
     /// Whether the Dispatch has the start that a backup brought to `signer`. It had arrived then, as
@@ -138,19 +152,19 @@ impl Account {
     }
 }
 
-/// The creation of the account that `signer` made its start for ([`STARTED_NS`]). `None` for a start
-/// that a backup brought.
+/// What `signer` made its start for. `None` for a start that a backup brought.
 pub(super) fn started_for(
     signer: &Signer,
     store: &Arc<SqliteStore>,
-) -> Result<Option<Vec<u8>>, PubkyCoreError> {
+) -> Result<Option<Started>, PubkyCoreError> {
     let identity = zbase32_encode(&signer.identity());
     let note = store.get(STARTED_NS, identity.as_bytes());
-    let Some(mut created) = note.map_err(store_error)? else {
+    let Some(note) = note.map_err(store_error)? else {
         return Ok(None);
     };
-    let replaced = created.split_off(created.len() % 16);
-    Ok((replaced != signer.install_id()).then_some(created))
+    let started: Started =
+        serde_json::from_slice(&note).map_err(|error| validation(format!("start: {error}")))?;
+    Ok((started.replaced != Some(signer.install_id())).then_some(started))
 }
 
 /// Before this install restores the account: no start that its records have then is its own.
@@ -199,7 +213,7 @@ pub(super) async fn go_on_with_start(
     if matches!(account.lost, Some(Loss::ForNow)) {
         return Err(may_come_back());
     }
-    if account.is_back(signer, store)? && !account.is_started(signer, store)? {
+    if account.is_back(signer, store)? {
         let code = match account.is_replaced(signer)? {
             true => REFUSED_OTHER_SIGNER,
             false => REFUSED_RESTORE,
@@ -264,11 +278,11 @@ pub(super) async fn start_refused(
     // apart, as its account is lost until it arrives.
     let may_be_down =
         matches!(error, ClientError::BadServiceSignature { status } if *status >= 500);
-    if may_be_down
-        && started_for(signer, store).ok()?.is_some()
-        && !account.as_ref().is_some_and(|account| account.has_new_key)
-    {
-        return None;
+    let key = account.as_ref().map(|account| account.service_key);
+    if let (true, Some(started)) = (may_be_down, started_for(signer, store).ok()?) {
+        if key.is_none() || key == Some(started.service_key) {
+            return None;
+        }
     }
     match account {
         Some(account) => match account.lost {
@@ -325,7 +339,7 @@ pub(super) async fn account(
         generation: newest.generation(),
         served: None,
         created: None,
-        has_new_key: false,
+        service_key: newest.inbox().service_key,
         backed_up: false,
         lost: Some(Loss::ForGood),
     };
@@ -338,7 +352,7 @@ pub(super) async fn account(
     };
     let observed = client(None)?.observe_account().await?;
     account.created = observed.body().created;
-    account.has_new_key = observed.body().service_key != newest.inbox().service_key;
+    account.service_key = observed.body().service_key;
     let Some(created) = account.created else {
         return Ok(Some(account));
     };
