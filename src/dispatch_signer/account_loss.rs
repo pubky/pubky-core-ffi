@@ -14,12 +14,11 @@ use super::*;
 /// start that a backup brought.
 const STARTED_NS: &str = "pubky-core-ffi/dispatch-started";
 
-/// What a start of the account was made for: the account and the key that the Dispatch had then.
+/// What a start of the account was made for: the account as the Dispatch had it then.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Started {
     /// The creation of the account and the hash of the version served, if any was.
     served: Option<(u64, [u8; 32])>,
-    service_key: [u8; 32],
     /// The note is written before the signer has the start. So when that is to replace one that a
     /// backup brought, this is the ID of its signer, and the note doesn't count as long as that is
     /// the signer.
@@ -50,8 +49,8 @@ pub(super) struct Account {
     served: Option<IdentityDoc>,
     /// When the account at the Dispatch was created.
     created: Option<u64>,
-    /// The key that the Dispatch signs with.
-    service_key: [u8; 32],
+    /// Whether the Dispatch signs with another key than the newest version names.
+    has_new_key: bool,
     /// Whether the signer's backup holds that version.
     pub(super) backed_up: bool,
     pub(super) lost: Option<Loss>,
@@ -116,13 +115,11 @@ impl Account {
         &self,
         store: &Arc<SqliteStore>,
         identity: &str,
-        service_key: [u8; 32],
         replaced: Option<[u8; 16]>,
     ) -> Result<(), PubkyCoreError> {
         let served = self.served.as_ref().map(IdentityDoc::hash);
         let started = Started {
             served: self.created.zip(served),
-            service_key,
             replaced,
         };
         let error = |error: String| validation(format!("start: {error}"));
@@ -278,11 +275,11 @@ pub(super) async fn start_refused(
     // apart, as its account is lost until it arrives.
     let may_be_down =
         matches!(error, ClientError::BadServiceSignature { status } if *status >= 500);
-    let key = account.as_ref().map(|account| account.service_key);
-    if let (true, Some(started)) = (may_be_down, started_for(signer, store).ok()?) {
-        if key.is_none() || key == Some(started.service_key) {
-            return None;
-        }
+    if may_be_down
+        && started_for(signer, store).ok()?.is_some()
+        && !account.as_ref().is_some_and(|account| account.has_new_key)
+    {
+        return None;
     }
     match account {
         Some(account) => match account.lost {
@@ -339,7 +336,7 @@ pub(super) async fn account(
         generation: newest.generation(),
         served: None,
         created: None,
-        service_key: newest.inbox().service_key,
+        has_new_key: false,
         backed_up: false,
         lost: Some(Loss::ForGood),
     };
@@ -352,7 +349,7 @@ pub(super) async fn account(
     };
     let observed = client(None)?.observe_account().await?;
     account.created = observed.body().created;
-    account.service_key = observed.body().service_key;
+    account.has_new_key = observed.body().service_key != newest.inbox().service_key;
     let Some(created) = account.created else {
         return Ok(Some(account));
     };

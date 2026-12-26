@@ -625,8 +625,7 @@ async fn past_a_loss(
         let losing = started.then(|| unconfirmed(survey, lost, grants, confirmed));
         let losing = losing.flatten();
         if let (None, Some(account)) = (&losing, &account) {
-            let identity = &keypair.public_key().z32();
-            account.note_start(store, identity, survey.service_key, brought)?;
+            account.note_start(store, &keypair.public_key().z32(), brought)?;
         }
         Ok(losing)
     };
