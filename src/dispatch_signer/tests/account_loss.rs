@@ -311,6 +311,78 @@ impl Enrolled {
         (enrolled, ring)
     }
 
+    /// "ring" started the account anew, and "new" restored that start from its backup, until the
+    /// Dispatch was away. The version isn't published yet. Also returns the backup from before.
+    async fn with_restored_start(label: &str) -> (Self, Arc<SqliteStore>, Vec<u8>) {
+        let (mut enrolled, ring) = Self::on_ring().await;
+        let earlier = enrolled.stands()[1].clone().unwrap();
+        let sent = Sent::Publication;
+        enrolled.is_cut_off(&ring, sent, false, label).await;
+        for requests in 0.. {
+            let new = enrolled.store(&format!("new {requests}"));
+            let signs = enrolled.taps_until(&new, requests, false).await;
+            if enrolled.has_start(&new).await {
+                return (enrolled, new, earlier);
+            }
+            assert!(signs.is_err(), "{label}: {signs:?}");
+        }
+        unreachable!()
+    }
+
+    /// The Dispatch lost the start in the backup, and another device started the account. It had read
+    /// the backup when that was still the `earlier` one, so its version is in the same place. When
+    /// `is_later`, one more was signed since. The files `unsent` don't reach the Homeserver. Returns
+    /// the store of the device that signs then.
+    async fn is_displaced(
+        &mut self,
+        earlier: &[u8],
+        is_later: bool,
+        unsent: &'static [&'static str],
+        label: &str,
+    ) -> Arc<SqliteStore> {
+        let backed_up = !unsent.contains(&SIGNER_BACKUP_PATH);
+        self.starts_empty();
+        let displaced = self.stands()[1].clone();
+        let env = |store: &Arc<SqliteStore>| {
+            let (files, identity) = (self.scripted.files.clone(), self.keypair.public_key());
+            let (displaced, earlier) = (displaced.clone(), earlier.to_vec());
+            let read = move |path: &str| -> Option<Read> {
+                let is_displaced = path == SIGNER_BACKUP_PATH
+                    && files.file(identity.to_bytes(), path) == displaced;
+                is_displaced.then(|| Ok(Some(earlier.clone())))
+            };
+            let is_unsent = move |path: &str| unsent.contains(&path).then_some(Failed::Unsent);
+            self.env(store, read, is_unsent)
+        };
+        let mut other = self.store("other");
+        let (here, _) = self.takes_over(&other, env(&other)).await;
+        close_any(here).await;
+        if is_later && backed_up {
+            self.approves(&other, "late.example").await.1.unwrap();
+        } else if is_later {
+            other = self.store("later");
+            let (here, _) = self.takes_over(&other, env(&other)).await;
+            close_any(here).await;
+        }
+        assert_eq!(self.stands()[1] == displaced, !backed_up, "{label}");
+        other
+    }
+
+    /// [`Enrolled::tap`], where the user accepts what that loses.
+    async fn takes_over(
+        &self,
+        store: &Arc<SqliteStore>,
+        env: SignerEnv,
+    ) -> (Option<Signer>, Result<Signs, String>) {
+        let (mut here, mut signs) = self.tap(store, env.clone()).await;
+        if let Ok(Signs::Losing { survey, .. }) = &signs {
+            let survey = survey.clone();
+            close_any(here).await;
+            (here, signs) = self.tap_confirmed(store, env, Some(&survey)).await;
+        }
+        (here, signs.map_err(|error| error.to_string()))
+    }
+
     /// The user has the install on `store` manage the pubky, whose Dispatch is away after so many
     /// `requests`. The app is `closed` before it notes that the call ended.
     async fn taps_until(
@@ -1696,6 +1768,126 @@ async fn a_restored_start_waits_when_something_else_answers_for_the_dispatch() {
             assert_ne!(enrolled.named().await, named, "{call}");
             enrolled.end().await;
         }
+    })
+    .await;
+}
+
+/// What a device with a start under way answers once the Dispatch serves the account, compared with
+/// the newest version that its signer knows. That is the one from before a start which this device
+/// made itself, and the start's own when a backup brought it.
+///
+/// | The Dispatch serves      | Made here                         | Brought by a backup |
+/// | ------------------------ | --------------------------------- | ------------------- |
+/// | an earlier version       | `restore` (1, 3)                  | `restore` (5)       |
+/// | that version             | `restore` (2)                     | it goes on (6)      |
+/// | another one in its place | `restore`, until the next one (3) | `other-signer` (7)  |
+/// | a later one, backed up   | `other-signer` (4)                | `other-signer` (7)  |
+/// | a later one, not yet     | `restore`, until it is (4)        | `other-signer` (7)  |
+///
+/// 1. [`no_start_locks_the_devices_out_of_the_account_that_the_operator_brought_back`]
+/// 2. [`a_start_stops_in_every_call_once_the_account_is_back`]
+/// 3. [`a_start_waits_for_the_next_version_when_another_one_is_in_place_of_its_own`]
+/// 4. [`a_start_stops_until_the_backup_names_the_device_that_took_over_since`]
+/// 5. [`a_restored_start_writes_nothing_once_the_account_is_back`]
+/// 6. [`a_restore_of_a_finished_start_goes_on_after_the_dispatch_was_away`]
+/// 7. This one. After each `other-signer` the user's take-over goes through.
+#[tokio::test]
+async fn a_restored_start_ends_once_another_device_started_the_account() {
+    on_runtime(async {
+        let unsent: [&[&str]; 3] = [
+            &[],
+            &[SIGNER_BACKUP_PATH],
+            &[SIGNER_BACKUP_PATH, IDENTITY_PATH],
+        ];
+        for (is_later, unsent) in [false, true]
+            .iter()
+            .flat_map(|is_later| unsent.map(|unsent| (*is_later, unsent)))
+        {
+            for call in CALLS {
+                let label = format!("{call}, later: {is_later}, unsent: {unsent:?}");
+                let (mut enrolled, new, earlier) = Enrolled::with_restored_start(&label).await;
+                let known = enrolled.scripted.dispatch.identity_doc().unwrap();
+                let other = enrolled
+                    .is_displaced(&earlier, is_later, unsent, &label)
+                    .await;
+                let served = enrolled.scripted.dispatch.identity_doc().unwrap();
+                assert_eq!(served.generation(), known.generation(), "{label}");
+                assert_eq!(served.version() > known.version(), is_later, "{label}");
+                assert_ne!(served.hash(), known.hash(), "{label}");
+
+                let (named, stands) = (enrolled.named().await, enrolled.stands());
+                if call == "set up again" {
+                    let env = enrolled.scripted.env(&new);
+                    let (here, signs) = enrolled.sets_up_again(&new, env, None).await;
+                    close_any(here).await;
+                    assert_eq!(signs, Ok(Signs::Other), "{label}");
+                } else if call != "take over" {
+                    for _ in 0..2 {
+                        let error = enrolled.calls(call, &new, named).await.unwrap_err();
+                        assert!(error.contains("/other-signer: "), "{label}: {error}");
+                    }
+                }
+                assert!(enrolled.stands() == stands, "{label}");
+
+                let (here, signs) = enrolled.takes_over(&new, enrolled.scripted.env(&new)).await;
+                assert_eq!(signs, Ok(Signs::This), "{label}");
+                enrolled.signs(&new, here.unwrap(), &label).await;
+                // It restores only a later version than its own, which one of the files shows.
+                let restores = is_later && unsent.len() < 2;
+                let generation = known.generation() + u64::from(!restores);
+                assert_eq!(enrolled.generation(), Some(generation), "{label}");
+                assert_eq!(enrolled.runs(&new).await, Ok(0), "{label}");
+                let error = enrolled.runs(&other).await.unwrap_err();
+                assert!(error.contains("/other-signer: "), "{label}: {error}");
+                enrolled.end().await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_waits_for_the_next_version_when_another_one_is_in_place_of_its_own() {
+    on_runtime(async {
+        let mut enrolled = Enrolled::new(true).await;
+        let earlier = enrolled.scripted.dispatch.identity_doc().unwrap();
+        // Nobody else sees the version that this device signed.
+        let ring = enrolled.store("ring");
+        let is_unsent = |path: &str| {
+            let is_file = [SIGNER_BACKUP_PATH, IDENTITY_PATH].contains(&path);
+            is_file.then_some(Failed::Unsent)
+        };
+        let (here, _) = enrolled
+            .tap(&ring, enrolled.env(&ring, |_| None, is_unsent))
+            .await;
+        close_any(here).await;
+        let known = enrolled.scripted.dispatch.identity_doc().unwrap();
+        assert!(known.version() > earlier.version());
+        let before = enrolled.starts_empty();
+        enrolled.scripted.dispatch.fail_next(unsent("/v1/enroll"));
+        let env = enrolled.env(&ring, |_| None, is_unsent);
+        enrolled.tap_fails(&ring, env, "cut off").await;
+        assert!(enrolled.has_start(&ring).await);
+        enrolled.is_back(before);
+        enrolled.scripted.dispatch.set_back_to(&earlier);
+        let stands = enrolled.stands();
+        let error = enrolled.runs(&ring).await.unwrap_err();
+        assert!(error.contains(RESTORE), "{error}");
+        assert!(enrolled.stands() == stands);
+
+        let other = enrolled.store("other");
+        assert!(enrolled.restored(&other, "other").await.is_empty());
+        let served = enrolled.scripted.dispatch.identity_doc().unwrap();
+        assert_eq!(served.version(), known.version());
+        assert_ne!(served.hash(), known.hash());
+        assert!(!enrolled.gets_past(&ring, "in place").await);
+        assert_eq!(enrolled.runs(&other).await, Ok(0));
+
+        enrolled.approves(&other, "late.example").await.1.unwrap();
+        let error = enrolled.runs(&ring).await.unwrap_err();
+        assert!(error.contains("/other-signer: "), "{error}");
+        enrolled.tap_signs(&ring, known.generation(), "next").await;
+        enrolled.end().await;
     })
     .await;
 }

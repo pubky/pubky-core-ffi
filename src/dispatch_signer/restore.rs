@@ -542,10 +542,19 @@ async fn past_a_loss(
     };
     let (is_replaced, is_back) = match (&account, here.as_ref()) {
         (Some(account), Some(signer)) if begun.starts => {
-            let is_replaced = account.is_replaced(signer).map_err(signer_error)?;
-            (is_replaced, account.is_back(signer).map_err(signer_error)?)
+            let is_replaced = account.is_replaced(signer)?;
+            (is_replaced, account.is_back(signer, store)?)
         }
         _ => (false, false),
+    };
+    // Whether this install stopped for another one that signed in place of what it has.
+    let is_displaced = match (&account, here.as_ref()) {
+        (Some(account), Some(signer))
+            if matches!(signer.status(), SignerStatus::ManagedBy { .. }) =>
+        {
+            account.is_other(signer)?
+        }
+        _ => false,
     };
     let is_lost = account.as_ref().and_then(|account| account.lost.as_ref());
     // Every app is cut off until a lost account starts again, and one that nobody has the
@@ -576,6 +585,11 @@ async fn past_a_loss(
             return Err(refused(REFUSED_RESTORE, why));
         }
         (None, _, Some(origin)) if !is_replaced => (origin, 0),
+        // That one can't be restored here, as it isn't later. Only another start goes past both.
+        (None, Some(account), _) if is_displaced && !may_replace(replaces, own, account.signer) => {
+            return Ok(Signs::Other);
+        }
+        (None, Some(account), _) if is_displaced && by_user => (account.origin.clone(), 0),
         (None, _, start) if by_user => {
             let goes_on = match (start, here.as_mut()) {
                 (Some(_), Some(signer)) => {

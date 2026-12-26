@@ -22,8 +22,8 @@ pub(super) struct Account {
     pub(super) signer: [u8; 16],
     /// The generation of the newest version.
     pub(super) generation: u64,
-    /// The place of the version served, if any is.
-    served: Option<(u64, u64)>,
+    /// The version served, if any is.
+    served: Option<IdentityDoc>,
     /// When the account at the Dispatch was created.
     created: Option<u64>,
     /// Whether the signer's backup holds that version.
@@ -43,26 +43,45 @@ impl Account {
     /// Whether the Dispatch has the account from before a start that was signed since. It takes no
     /// other start then: one goes on from the generation served, and that one is used.
     pub(super) fn is_before_start(&self) -> bool {
-        self.served
-            .is_some_and(|(generation, _)| generation < self.generation)
+        let served = self.served.as_ref();
+        served.is_some_and(|served| served.generation() < self.generation)
     }
 
     /// Whether the Dispatch has the account from before the start that `signer` has under way.
-    pub(super) fn is_back(&self, signer: &Signer) -> Result<bool, SignerError> {
-        let known = signer.identity_doc()?.as_ref().map(IdentityDoc::generation);
-        let served = self.served.map(|(generation, _)| generation);
-        Ok(served.is_some() && served <= known)
+    ///
+    /// The newest version that the signer knows is the one before a start that it made itself. A
+    /// start that a backup brought is that version.
+    pub(super) fn is_back(
+        &self,
+        signer: &Signer,
+        store: &Arc<SqliteStore>,
+    ) -> Result<bool, PubkyCoreError> {
+        let known = signer.identity_doc().map_err(signer_error)?;
+        let known = known.as_ref().map(IdentityDoc::generation);
+        let served = self.served.as_ref().map(IdentityDoc::generation);
+        Ok(served.is_some()
+            && match started_for(signer, store)? {
+                Some(_) => served <= known,
+                None => served < known,
+            })
     }
 
     /// Whether the Dispatch has a later version than the newest one that `signer` knows.
-    fn is_ahead(&self, signer: &Signer) -> Result<bool, SignerError> {
-        Ok(self.served > signer.identity_doc()?.as_ref().map(place))
+    fn is_ahead(&self, signer: &Signer) -> Result<bool, PubkyCoreError> {
+        let known = signer.identity_doc().map_err(signer_error)?;
+        Ok(self.served.as_ref().map(place) > known.as_ref().map(place))
     }
 
     /// Whether another install signed since the newest version that `signer` knows, and the backup
     /// shows it. The signer looks there before it declares a loss, and stops for that install.
-    pub(super) fn is_replaced(&self, signer: &Signer) -> Result<bool, SignerError> {
+    pub(super) fn is_replaced(&self, signer: &Signer) -> Result<bool, PubkyCoreError> {
         Ok(self.backed_up && self.signer != signer.install_id() && self.is_ahead(signer)?)
+    }
+
+    /// Whether the Dispatch has another version in the place of the newest one that `signer` knows, or
+    /// before it. The signer restores no such version.
+    pub(super) fn is_other(&self, signer: &Signer) -> Result<bool, PubkyCoreError> {
+        Ok(self.served.is_some() && !self.has_newest(signer)? && !self.is_ahead(signer)?)
     }
 
     /// Note before this install starts it again which account that is, for [`go_on_with_start`].
@@ -72,7 +91,8 @@ impl Account {
         identity: &str,
     ) -> Result<(), PubkyCoreError> {
         let mut batch = WriteBatch::new();
-        let created = self.served.and(self.created).map(u64::to_be_bytes);
+        let created = self.served.as_ref().and(self.created);
+        let created = created.map(u64::to_be_bytes);
         let key = identity.as_bytes().to_vec();
         batch
             .put(STARTED_NS, key, created.as_slice().concat())
@@ -80,36 +100,45 @@ impl Account {
         store.commit(batch).map_err(store_error)
     }
 
-    /// Whether the start that `signer` has under way was made for the account that the Dispatch has
-    /// now, and nothing was signed there since. One that a backup brought had arrived, as the survey
-    /// before each restore stops at any other: the Dispatch has that account until it goes back.
+    /// Whether `signer` made the start that it has under way for the account that the Dispatch has
+    /// now, and nothing was signed there since.
     fn is_started(
         &self,
         signer: &Signer,
         store: &Arc<SqliteStore>,
-        identity: &str,
     ) -> Result<bool, PubkyCoreError> {
-        let started = store.get(STARTED_NS, identity.as_bytes());
-        let Some(started) = started.map_err(store_error)? else {
-            return Ok(!self.is_before_start());
-        };
         let created = self.created.map(|created| created.to_be_bytes().to_vec());
-        let is_same = created.is_some_and(|created| created == started);
-        Ok(is_same && !self.is_ahead(signer).map_err(signer_error)?)
+        let is_same = created.is_some() && created == started_for(signer, store)?;
+        Ok(is_same && !self.is_ahead(signer)?)
     }
 
-    /// Whether the Dispatch has the start that a restore brought to `signer`.
+    /// Whether the Dispatch has the start that a backup brought to `signer`. It had arrived then, as
+    /// the survey before each restore stops at any other.
     fn has_restored(
         &self,
         signer: &Signer,
         store: &Arc<SqliteStore>,
-        identity: &str,
     ) -> Result<bool, PubkyCoreError> {
-        let started = store.get(STARTED_NS, identity.as_bytes());
-        let known = signer.identity_doc().map_err(signer_error)?;
-        let is_known = known.is_some_and(|known| self.served == Some(place(&known)));
-        Ok(is_known && started.map_err(store_error)?.is_none())
+        Ok(self.has_newest(signer)? && started_for(signer, store)?.is_none())
     }
+
+    /// Whether the Dispatch has the newest version that `signer` knows.
+    fn has_newest(&self, signer: &Signer) -> Result<bool, PubkyCoreError> {
+        let known = signer.identity_doc().map_err(signer_error)?;
+        let known = known.as_ref().map(IdentityDoc::hash);
+        Ok(known.is_some() && known == self.served.as_ref().map(IdentityDoc::hash))
+    }
+}
+
+/// The creation of the account that `signer` made its start for ([`STARTED_NS`]). `None` for a start
+/// that a backup brought.
+fn started_for(
+    signer: &Signer,
+    store: &Arc<SqliteStore>,
+) -> Result<Option<Vec<u8>>, PubkyCoreError> {
+    let identity = zbase32_encode(&signer.identity());
+    let created = store.get(STARTED_NS, identity.as_bytes());
+    created.map_err(store_error)
 }
 
 /// Before this install restores the account: no start that its records have then is its own.
@@ -158,9 +187,8 @@ pub(super) async fn go_on_with_start(
     if matches!(account.lost, Some(Loss::ForNow)) {
         return Err(may_come_back());
     }
-    let is_back = account.is_back(signer).map_err(signer_error)?;
-    if is_back && !account.is_started(signer, store, &keypair.public_key().z32())? {
-        let code = match account.is_replaced(signer).map_err(signer_error)? {
+    if account.is_back(signer, store)? && !account.is_started(signer, store)? {
+        let code = match account.is_replaced(signer)? {
             true => REFUSED_OTHER_SIGNER,
             false => REFUSED_RESTORE,
         };
@@ -225,15 +253,10 @@ pub(super) async fn start_refused(
             Some(Loss::ForGood) => Some(REFUSED_ACCOUNT_LOST),
             Some(Loss::ForNow) => None,
             // Nothing became of the account, so the error was about something else.
-            None if account
-                .has_restored(signer, store, &keypair.public_key().z32())
-                .ok()? =>
-            {
-                None
-            }
+            None if account.has_restored(signer, store).ok()? => None,
             // It came back just now.
             None if account.signer == signer.install_id()
-                || account.is_back(signer).ok()? && !account.is_replaced(signer).ok()? =>
+                || account.is_back(signer, store).ok()? && !account.is_replaced(signer).ok()? =>
             {
                 Some(REFUSED_RESTORE)
             }
@@ -311,12 +334,12 @@ pub(super) async fn account(
         }) => {
             let served = IdentityDoc::verify(&served, &identity);
             let served = served.map_err(SignerError::InvalidData)?;
-            account.served = Some(place(&served));
             account.backed_up = backed_up == Some(served.hash());
             let went_back = Some(place(&served)) < delivered;
             if !went_back {
                 account.signer = served.body().signer;
             }
+            account.served = Some(served);
             went_back
         }
         // It waits for a version, which is no loss while the first one is under way.
