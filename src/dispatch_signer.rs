@@ -1355,8 +1355,9 @@ fn has_signed(signer: &Signer) -> Result<bool, SignerError> {
 }
 
 /// The kept approval a first enrollment goes on for: within its hour, of an app the user didn't
-/// revoke, at the Dispatch its review showed, which is the one `signer` was created for. Those
-/// that no longer can are dropped, and the reason is added to `tried`.
+/// revoke, at the Dispatch its review showed, which is the one `signer` was created for. Of several,
+/// the one that the user confirmed last. Those that no longer can are dropped, and the reason is
+/// added to `tried`.
 fn first_to_enroll(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -1365,6 +1366,7 @@ fn first_to_enroll(
     pieces: &mut Abandoned,
 ) -> Result<Option<(EnrollmentRequest, Pending)>, PubkyCoreError> {
     let mut first = None;
+    let mut last = None;
     for (hash, kept) in pending(store, identity)? {
         // Another call created the signer meanwhile, and the app may have its grant.
         if kept
@@ -1413,7 +1415,8 @@ fn first_to_enroll(
                 let error = signer.map_or_else(holds_no_more, |_| enrolled_elsewhere());
                 tried.push((hash, Err(error)));
             }
-        } else if first.is_none() {
+        } else if let Some(kept) = kept.filter(|kept| Some(kept.place()) > last) {
+            last = Some(kept.place());
             first = Some(request);
         }
     }
@@ -9699,6 +9702,31 @@ mod tests {
             let hash = |request: EnrollmentRequest| request.hash;
             let goes_on_for = goes_on_for.map(|(request, _)| hash(request));
             assert_eq!(goes_on.map(hash), goes_on_for, "{case}");
+            setup.close(signer).await;
+            setup.end();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_begins_the_first_setup_with_what_the_user_confirmed_last() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        // The app was closed before a signer was there. Its records go by the hash of a request, so
+        // the last one is once before the other and once after it.
+        for is_first in [true, false] {
+            let setup = FirstSetup::new("two-kept-test");
+            let mut asked = [(GONE, "one.example"), (DISPATCH_ORIGIN, "two.example")]
+                .map(|(origin, client_id)| (origin, link_to(origin, client_id)));
+            asked.sort_by_key(|(_, link)| EnrollmentRequest::parse(link).unwrap().hash);
+            if is_first {
+                asked.reverse();
+            }
+            let now = unix_now();
+            let [_, (last, _)] = asked.map(|(origin, link)| setup.keep(&link, origin, now));
+            let (signer, goes_on) = setup.resume().await;
+            let origin = signer.first_enrollment_origin().unwrap();
+            assert_eq!(origin, last.origin.as_deref(), "{is_first}");
+            assert_eq!(goes_on.unwrap().hash, last.hash, "{is_first}");
             setup.close(signer).await;
             setup.end();
         }
