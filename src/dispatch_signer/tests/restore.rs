@@ -5,7 +5,7 @@ use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
 use super::*;
 use crate::dispatch_signer::restore::{
-    finish_restored, note_restored, put_apps, restore_error, unfinished, Replaces, Signs,
+    finish_restored, names_of, note_restored, put_apps, restore_error, unfinished, Replaces, Signs,
     RESTORING_NS,
 };
 
@@ -2135,6 +2135,48 @@ async fn an_app_whose_client_id_stands_for_another_one_is_listed_by_its_own_app_
         enrolled.assert_removed(&other, "by its App ID");
         enrolled.end().await;
     }
+}
+
+#[tokio::test]
+async fn a_lost_app_whose_client_id_stands_for_another_one_is_named_by_its_own_app_id() {
+    on_runtime(async {
+        let mut enrolled = Enrolled::new(false).await;
+        let store = enrolled.store("after");
+        let other = enrolled.connect_named(&unnamed_app(&enrolled.app_id)).await;
+        let dispatch = &enrolled.scripted.dispatch;
+        dispatch.show_listed_cert(other, serde_json::Value::Null);
+        let named = |mut names: Vec<String>, label: &str| {
+            names.sort();
+            assert_eq!(
+                names,
+                [unnamed_app(&other).as_str(), "to.bitkit"],
+                "{label}"
+            );
+        };
+        // What the user accepts to lose.
+        let losing = async |enrolled: &Enrolled| match enrolled.key_alone(&store, None).await.1 {
+            Ok(Signs::Losing { lost, survey }) => (names_of(&enrolled.grants, &lost), survey),
+            signs => panic!("{signs:?}"),
+        };
+        let (lost, survey) = losing(&enrolled).await;
+        named(lost, "shown");
+        let its_grant = enrolled.grants.pop().unwrap();
+        let (lost, without) = losing(&enrolled).await;
+        assert_eq!(lost, ["to.bitkit"]);
+        assert_ne!(survey, without);
+        enrolled.grants.push(its_grant);
+
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        assert_eq!(signs.unwrap(), Signs::This);
+        let reconnect = enrolled.signs(&store, signer.unwrap(), "lost").await;
+        named(reconnect, "lost");
+        named(enrolled.restored(&store, "again").await, "again");
+        // Until the user removes it.
+        enrolled.grants.pop();
+        assert_eq!(enrolled.restored(&store, "removed").await, ["to.bitkit"]);
+        enrolled.end().await;
+    })
+    .await;
 }
 
 #[tokio::test]

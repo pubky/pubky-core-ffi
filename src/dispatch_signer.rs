@@ -758,7 +758,8 @@ fn outcome_of(
 ///
 /// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
 /// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
-/// stays connected without a grant is in [`dispatch_enrolled_apps`] by its App ID.
+/// stays connected without a grant is in [`dispatch_enrolled_apps`] by its App ID. An app whose
+/// client ID starts with `dispatch-app:` is named by its own App ID in all three.
 ///
 /// An account that this install or `remembered` signed for and its Dispatch lost is refused with
 /// [`REFUSED_ACCOUNT_LOST`]. With `start_again`, for a user who asked to have this device set up

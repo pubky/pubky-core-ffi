@@ -133,7 +133,7 @@ pub(super) async fn restore_signer(
                 serde_json::json!({ "state": "signing", "reconnect": reconnect })
             }
             (Signs::Losing { lost, survey }, _) => {
-                let lost = owners(&grants, &lost);
+                let lost = names_of(&grants, &lost);
                 serde_json::json!({
                     "state": "confirm", "reconnect": [], "lost": lost, "survey": survey,
                 })
@@ -747,7 +747,7 @@ fn lost_in(survey: &KeyRecoverySurvey) -> Vec<[u8; 16]> {
 }
 
 /// The answer before `lost` are lost, unless the user accepted that for exactly this survey and the
-/// client IDs that `grants` give them.
+/// names that `grants` give them.
 ///
 /// The signer host guide (2.13, 3.10) has the host show the whole survey: the service, the install
 /// that stops signing, and what becomes of each app. This contract is simpler on purpose. The user
@@ -761,7 +761,7 @@ fn unconfirmed(
 ) -> Option<Signs> {
     // Its debug text has every field, the signer's own digest of the survey among them. The names
     // are what the user reads, and a grant can come or go without a change at the Dispatch.
-    let shown = format!("{survey:?}{:?}", owners(grants, lost));
+    let shown = format!("{survey:?}{:?}", names_of(grants, lost));
     let survey = blake3::hash(shown.as_bytes()).to_string();
     let accepted = lost.is_empty() || confirmed == Some(survey.as_str());
     let lost = lost.to_vec();
@@ -924,7 +924,8 @@ async fn carry_out(
 /// Note what approvals and revocations on this device would have noted: the enrollment, and the App
 /// IDs of each client, or an app by its App ID alone when neither a grant nor the signer names its
 /// client. A client ID in the form of [`unnamed_app`] names none: it could be another app's. Returns
-/// the clients whose app a recovery with the key alone revoked, until the user connects them again.
+/// the names of the apps that a recovery with the key alone revoked, until the user connects them
+/// again.
 pub(super) fn note_restored(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -969,10 +970,10 @@ pub(super) fn note_restored(
     let mut unanswered = Vec::new();
     for app_id in apps_in(LOST_NS, store, identity)?.unwrap_or_default() {
         // Without a grant the user removed the app since.
-        let Some(client_id) = owner(grants, &app_id) else {
+        let Some(client_id) = name_of(grants, &app_id) else {
             continue;
         };
-        let mut known = enrolled_apps(store, identity, client_id)?;
+        let mut known = enrolled_apps(store, identity, &client_id)?;
         known.retain(|other| {
             listed.contains(other) && !stayed.chunks(2).any(|pair| pair == [app_id, *other])
         });
@@ -986,7 +987,7 @@ pub(super) fn note_restored(
         }
         unconnected.push(app_id);
         // Until then the kept approval says that the grant was sent, and the app may still take it.
-        let kept = kept_for_app(store, identity, client_id, &[])?;
+        let kept = kept_for_app(store, identity, &client_id, &[])?;
         let is_sent = kept.iter().any(|(_, app_id, kept)| {
             known.contains(app_id) && kept.grant == GrantDelivery::Sent && kept.stands(unix_now())
         });
@@ -1000,7 +1001,7 @@ pub(super) fn note_restored(
     put_apps(LOST_NS, store, identity, Some(&unconnected))?;
     put_apps(STAYED_NS, store, identity, Some(&stayed))?;
     put_apps(RESTORING_NS, store, identity, None)?;
-    Ok(owners(grants, &unanswered))
+    Ok(names_of(grants, &unanswered))
 }
 
 /// Name the apps that the recovery revoked also after its own note is gone, and note which others
@@ -1051,6 +1052,14 @@ fn owner<'a>(grants: &'a [GrantInfo], app_id: &[u8; 16]) -> Option<&'a str> {
     first_granted(grants, app_id, 0..=u64::MAX)
 }
 
+/// What the user knows the app by: its [`owner`], or [`unnamed_app`] when the grant names none.
+/// `None` without a grant.
+fn name_of(grants: &[GrantInfo], app_id: &[u8; 16]) -> Option<String> {
+    let is_granted = grants.iter().any(|grant| grants_record(grant, app_id));
+    let name = || owner(grants, app_id).map_or_else(|| unnamed_app(app_id), str::to_owned);
+    is_granted.then(name)
+}
+
 /// The client that got the first grant to write the app's record in the time `issued`.
 fn first_granted<'a>(
     grants: &'a [GrantInfo],
@@ -1072,16 +1081,16 @@ fn grants_record(grant: &GrantInfo, app_id: &[u8; 16]) -> bool {
     capabilities.any(|capability| capability == named)
 }
 
-/// The clients of these apps, each once. Only active grants are known: an app without one has no
-/// client here.
-fn owners(grants: &[GrantInfo], app_ids: &[[u8; 16]]) -> Vec<String> {
-    let mut clients: Vec<String> = Vec::new();
-    for client_id in app_ids.iter().filter_map(|app_id| owner(grants, app_id)) {
-        if !clients.iter().any(|known| known == client_id) {
-            clients.push(client_id.to_owned());
+/// The names of these apps, each once. Only active grants are known: an app without one has no
+/// name here.
+pub(super) fn names_of(grants: &[GrantInfo], app_ids: &[[u8; 16]]) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in app_ids.iter().filter_map(|app_id| name_of(grants, app_id)) {
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
-    clients
+    names
 }
 
 fn apps_in(
