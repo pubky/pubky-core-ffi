@@ -667,7 +667,7 @@ fn open_approvals(
             Some((EnrollmentRequest::read(&kept.url).ok()?, kept))
         })
         .collect();
-    kept.sort_by_key(|(_, kept)| kept.saved_at);
+    kept.sort_by_key(|(_, kept)| kept.place());
     let app_id = |request: &EnrollmentRequest| request.app_request.body().app_id;
     let newest = kept
         .iter()
@@ -1332,7 +1332,7 @@ fn confirmed_elsewhere(
     let live = |kept: &Pending| kept.grant == GrantDelivery::Unsent && kept.is_live(now);
     let kept = pending(store, identity)?.into_iter();
     let kept = kept.filter_map(|(_, kept)| kept.filter(live));
-    let Some(kept) = kept.max_by_key(|kept| kept.saved_at) else {
+    let Some(kept) = kept.max_by_key(Pending::place) else {
         return Ok(None);
     };
     // One that doesn't read, or whose app the user revoked, is dropped with the rest.
@@ -1496,6 +1496,7 @@ async fn approve_open(
     // user, here again, confirms it afresh.
     let mut kept = Pending::confirmed(&request.url);
     kept.saved_at = earlier.saved_at;
+    kept.order = earlier.order;
     kept.renews_shown = earlier.renews_shown;
     kept.renews_certificate_shown = earlier.renews_certificate_shown.clone();
     kept.origin_shown = earlier.origin_shown.clone();
@@ -3048,6 +3049,10 @@ struct SavedClaim {
 struct Pending {
     /// When the user confirmed it, Unix seconds.
     saved_at: u64,
+    /// Higher than that of each approval confirmed before it, also when the clock was set back in
+    /// between. 0 for one kept by an earlier version.
+    #[serde(default)]
+    order: u64,
     /// The auth URL carrying the request.
     url: String,
     /// The review the user confirmed, once the signer made it; applied before signing on
@@ -3076,6 +3081,7 @@ impl Pending {
     fn confirmed(url: &str) -> Self {
         Self {
             saved_at: unix_now(),
+            order: 0,
             url: url.to_owned(),
             consent: None,
             grant: GrantDelivery::Unsent,
@@ -3099,6 +3105,11 @@ impl Pending {
         };
         EnrollmentRequest::parse(&self.url)
             .is_ok_and(|kept| inbox(&kept.relay) == inbox(&request.relay))
+    }
+
+    /// Its place among those that the user confirmed.
+    fn place(&self) -> (u64, u64) {
+        (self.order, self.saved_at)
     }
 
     fn has_approval(&self) -> bool {
@@ -3317,6 +3328,9 @@ fn keep_confirmed(
             Ok(None)
         }
         replaced => {
+            let kept = pending(store, identity)?.into_iter();
+            let orders = kept.filter_map(|(_, kept)| Some(kept?.order));
+            confirmed.order = orders.max().unwrap_or_default() + 1;
             confirmed.replaces_sent = replaced.as_ref().is_some_and(|earlier| {
                 earlier.replaces_sent || earlier.grant == GrantDelivery::Sent
             });
@@ -9464,7 +9478,7 @@ mod tests {
                 origin_shown: Some(origin.into()),
                 ..Pending::confirmed(link)
             };
-            save_pending(&self.store, &self.identity, &request.hash, &kept).unwrap();
+            keep_confirmed(&self.store, &self.identity, &request.hash, kept.clone()).unwrap();
             (request, kept)
         }
 
@@ -9639,27 +9653,32 @@ mod tests {
         let later = later.replace("https://dispatch.staging.pubky.app", DISPATCH_ORIGIN);
         let now = unix_now();
 
-        let setup = FirstSetup::new("closed-test");
-        let install = setup.begin().await;
-        setup.keep(&earlier, GONE, now - 60);
-        let (request, _) = setup.keep(&later, DISPATCH_ORIGIN, now);
-        let (signer, goes_on) = setup.resume().await;
-        let origin = signer.first_enrollment_origin().unwrap();
-        assert_eq!(origin, Some(DISPATCH_ORIGIN));
-        assert_ne!(signer.install_id(), install);
-        assert_eq!(goes_on.unwrap().hash, request.hash);
-        setup.close(signer).await;
-        setup.end();
+        // The clock can stand still or be set back in between.
+        for before in [now - 60, now, now + 30] {
+            let setup = FirstSetup::new("closed-test");
+            let install = setup.begin().await;
+            setup.keep(&earlier, GONE, before);
+            let (request, _) = setup.keep(&later, DISPATCH_ORIGIN, now);
+            let (signer, goes_on) = setup.resume().await;
+            let origin = signer.first_enrollment_origin().unwrap();
+            assert_eq!(origin, Some(DISPATCH_ORIGIN), "{before}, {now}");
+            assert_ne!(signer.install_id(), install);
+            assert_eq!(goes_on.unwrap().hash, request.hash);
+            setup.close(signer).await;
+            setup.end();
+        }
 
         // The user confirmed the first one again since, another app waits for it, or the user
         // revoked the app.
         for case in ["again", "awaited", "revoked"] {
             let setup = FirstSetup::new("closed-test");
             let install = setup.begin().await;
+            let other = link_to(GONE, "other.example");
+            let awaited = (case == "awaited").then(|| setup.keep(&other, GONE, now - 60));
             setup.keep(&later, DISPATCH_ORIGIN, now - 30);
             let goes_on_for = match case {
                 "again" => Some(setup.keep(&earlier, GONE, now)),
-                "awaited" => Some(setup.keep(&link_to(GONE, "other.example"), GONE, now - 60)),
+                "awaited" => awaited,
                 _ => {
                     mark_revoked(&setup.store, &setup.identity, &[keys.app_id_bytes()]).unwrap();
                     None
