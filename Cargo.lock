@@ -1872,8 +1872,8 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc11"
-source = "git+https://github.com/pubky/paykit-rs?rev=d22412987757b763eddf4f022d5d44f92aab3a6e#d22412987757b763eddf4f022d5d44f92aab3a6e"
+version = "0.2.0-rc12"
+source = "git+https://github.com/pubky/paykit-rs?tag=v0.2.0-rc12#84e6926993494acbb715c7a9b1b98182c830dc47"
 dependencies = [
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
