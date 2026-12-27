@@ -9493,16 +9493,25 @@ mod tests {
             (request, signer)
         }
 
-        /// The signer that a resume goes on with, and the approval it goes on for.
+        /// Resume while no Dispatch answers. Returns the signer that this leaves, and the approval that
+        /// it goes on for.
         async fn resume(&self) -> (Signer, Option<EnrollmentRequest>) {
-            let (store, identity) = (&self.store, &self.identity);
+            let (store, identity, keypair) = (&self.store, &self.identity, &self.keypair);
             let (tried, pieces) = (&mut Vec::new(), &mut Vec::new());
-            let env = signer_env(store, &self.home).unwrap();
-            let signer = open_signer(env, &self.keypair).await.unwrap();
-            let (home, keypair) = (&self.home, &self.keypair);
-            let signer = signer_to_resume(signer, home, keypair, store, identity, tried, pieces);
-            let signer = signer.await.unwrap().unwrap();
+            let env = || signer_env(store, &self.home).unwrap();
+            let (signer, home) = (open_signer(env(), keypair).await, self.home.clone());
+            let signer = signer.unwrap();
+            let resumed = resume_all(signer, home, keypair, store, identity, tried, pieces).await;
+
+            let signer = open_signer(env(), keypair).await.unwrap().unwrap();
             let first = first_to_enroll(store, identity, Some(&signer), tried, pieces).unwrap();
+            match &first {
+                Some(_) => {
+                    let error = resumed.unwrap_err().to_string();
+                    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+                }
+                None => resumed.unwrap(),
+            }
             (signer, first.map(|(request, _)| request))
         }
 
