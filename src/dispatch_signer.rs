@@ -79,7 +79,7 @@ use crate::{
 };
 
 mod account_loss;
-use account_loss::{is_starting, lost_for_good};
+use account_loss::{is_starting, lost_for_good, went_back};
 mod restore;
 use restore::{
     active_grants, apps_of, finish_restored, keep_lost, restore_signer, restoring, unfinished,
@@ -169,19 +169,20 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// that file: the user goes on there, or removes the file if no other install signs. An alarm, about
 /// a copy of `identity.json` that contradicts the records, is cleared by the user's
 /// [`dispatch_take_over_signing`], or [`dispatch_restore`] with `start_again`. Also when
-/// the operator of the Dispatch has an account back that this device was starting again: another
-/// install takes over or signs a new version first.
+/// the operator of the Dispatch has an account back that was started again, and that start is not
+/// published: another install takes over or signs a new version first.
 ///
 /// From [`dispatch_restore`] and [`dispatch_take_over_signing`] also: the records are in the middle
 /// of another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
 /// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
 /// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
-/// The identity's Dispatch lost its account for good, or went back to an earlier version of it.
-/// Until the user has this device or another one start it again ([`dispatch_take_over_signing`], or
-/// [`dispatch_restore`] with `start_again`), nothing can be signed for the identity. The same call
-/// answers `dispatch-pending/retry` in an outage, and while the operator of the Dispatch may still
-/// bring the account back.
+/// The identity's Dispatch lost its account for good, or went back to an earlier version of it,
+/// also to one from before a start that is published in `identity.json`. Until the user has this
+/// device or another one start it again ([`dispatch_take_over_signing`], or [`dispatch_restore`]
+/// with `start_again`), nothing can be signed for the identity. The same call answers
+/// `dispatch-pending/retry` in an outage, and while the operator of the Dispatch may still bring
+/// the account back.
 pub const REFUSED_ACCOUNT_LOST: &str = "account-lost";
 /// The store in `store_dir` can't be read with `store_key`: it was made with another key, or it is
 /// damaged. It stays so. With an empty folder and a new key, [`dispatch_restore`] sets the signer up
@@ -201,6 +202,9 @@ pub const PENDING_RETRY: &str = "retry";
 pub const PENDING_CLOCK: &str = "clock";
 /// The relay may have the grant. Check the requesting app before starting a new sign-in.
 pub const PENDING_UNCONFIRMED: &str = "unconfirmed";
+/// What follows [`PENDING_RETRY`] when the Dispatch has another account of the identity than the one
+/// that the signer has, created at another time.
+const OTHER_ACCOUNT: &str = "another account";
 /// The client ID of the root session the signer writes its Homeserver files with.
 const SIGNER_CLIENT_ID: &str = "pubky.ring.dispatch-signer";
 
@@ -613,9 +617,37 @@ async fn resume_signer(
             true => drop_unsent(signer, store, identity, pieces),
             false => Ok(()),
         },
-        _ => resume_open(signer, keypair, store, identity, tried, pieces).await,
+        _ => {
+            let resumed = resume_open(signer, keypair, store, identity, tried, pieces).await;
+            match &resumed {
+                Err(error) if is_lost_behind(signer, env, keypair, error).await => {
+                    drop_unsent(signer, store, identity, pieces)?;
+                    Err(lost_behind())
+                }
+                _ => resumed,
+            }
+        }
     };
     resumed.and(restored)
+}
+
+/// Whether the signer failed with `error` because its Dispatch went back behind a start of the
+/// account that is published. Nothing goes on until the user starts it again.
+async fn is_lost_behind(
+    signer: &Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+    error: &PubkyCoreError,
+) -> bool {
+    let is_other = matches!(error, PubkyCoreError::State { details }
+        if details.starts_with(&format!("dispatch-pending/{PENDING_RETRY}: {OTHER_ACCOUNT}: ")));
+    // On the heap, as it is rarely needed.
+    is_other && Box::pin(went_back(signer, env, keypair)).await
+}
+
+fn lost_behind() -> PubkyCoreError {
+    let why = "the Dispatch has the account from before it started again";
+    refused(REFUSED_ACCOUNT_LOST, why)
 }
 
 /// An approval that [`resume_open`] tried to finish, by its request: delivered, or why it wasn't.
@@ -774,8 +806,9 @@ pub fn dispatch_restore(
 /// [`dispatch_resume`] finishes it. Only one that can't end any more is replaced by another, as
 /// when the Dispatch lost the account once more. When another device started it first, its apps are
 /// connected again, so the answer is `confirm` before one is cut off. Once the operator of the
-/// Dispatch has the account from before back, the start can't end either: nothing is written, and
-/// the answer is [`REFUSED_RESTORE`] until another install took over or signed a new version.
+/// Dispatch has the account from before back, the start can't end either. When it is published in
+/// `identity.json`, this starts the account once more. Otherwise nothing is written, and the answer
+/// is [`REFUSED_RESTORE`] until another install took over or signed a new version.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_take_over_signing(
     secret_key: String,
@@ -1422,7 +1455,19 @@ async fn approve_after_restore(
             return restored;
         }
     }
-    approve_open(signer, keypair, store, identity, request, shown, pieces).await
+    let approved = approve_open(signer, keypair, store, identity, request, shown, pieces).await;
+    match &approved {
+        Err(error) if is_lost_behind(signer, env, keypair, error).await => {}
+        _ => return approved,
+    }
+    let kept = kept_approval(store, identity, &request.hash).map_err(pending_error)?;
+    let Some(kept) = kept.filter(|kept| kept.grant == GrantDelivery::Unsent) else {
+        return approved;
+    };
+    kept.retire_claim(store, identity, request, pieces)
+        .map_err(pending_error)?;
+    forget_unsigned(signer, store, identity, request)?;
+    Err(lost_behind())
 }
 
 async fn approve_open(
@@ -4164,9 +4209,13 @@ fn signer_error(error: SignerError) -> PubkyCoreError {
         SignerError::Refused(Refusal::ClockOff { .. }) => PENDING_CLOCK,
         _ => PENDING_RETRY,
     };
-    PubkyCoreError::State {
-        details: format!("dispatch-pending/{code}: signer: {error}"),
-    }
+    let details = match &error {
+        SignerError::Dispatch(refused) if refused.is_creation_conflict() => {
+            format!("dispatch-pending/{code}: {OTHER_ACCOUNT}: signer: {error}")
+        }
+        _ => format!("dispatch-pending/{code}: signer: {error}"),
+    };
+    PubkyCoreError::State { details }
 }
 
 /// The relay of the request can't take its approval: the app asks again.

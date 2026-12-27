@@ -569,8 +569,8 @@ async fn past_a_loss(
         (Some(Loss::ForGood), Some(account), _) if !may_replace(replaces, own, account.signer) => {
             return Ok(Signs::Other);
         }
-        // Another start would leave a backup of a version that the Dispatch refuses, and then no
-        // install could sign any more, not even once the operator has the later account back.
+        // Nobody published that start, so the account may go on without it, with another device
+        // signing.
         (_, Some(account), _) if account.is_before_start() => {
             let why = "the Dispatch has the account from before it started again";
             return Err(refused(REFUSED_RESTORE, why));
