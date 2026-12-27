@@ -576,7 +576,7 @@ async fn past_a_loss(
             return Err(refused(REFUSED_RESTORE, why));
         }
         (Some(Loss::ForGood), Some(account), _) if by_user => {
-            (account.origin.clone(), account.generation)
+            (account.origin.clone(), account.newest)
         }
         (Some(Loss::ForGood), ..) => {
             return Err(refused(REFUSED_ACCOUNT_LOST, "the account can start again"));
@@ -589,12 +589,12 @@ async fn past_a_loss(
             let why = "the Dispatch has the account from before its start back";
             return Err(refused(REFUSED_RESTORE, why));
         }
-        (None, _, Some(origin)) if !is_replaced => (origin, 0),
+        (None, _, Some(origin)) if !is_replaced => (origin, (0, 0)),
         // That one can't be restored here, as it isn't later. Only another start goes past both.
         (None, Some(account), _) if is_displaced && !may_replace(replaces, own, account.signer) => {
             return Ok(Signs::Other);
         }
-        (None, Some(account), _) if is_displaced && by_user => (account.origin.clone(), 0),
+        (None, Some(account), _) if is_displaced && by_user => (account.origin.clone(), (0, 0)),
         (None, _, start) if by_user => {
             let gave_up = match (start, here.as_mut()) {
                 (Some(_), Some(signer)) => {
@@ -617,12 +617,12 @@ async fn past_a_loss(
         (None, ..) => return Err(error),
     };
     let stops = |survey: &KeyRecoverySurvey, lost: &[[u8; 16]]| {
-        // Another one may have started it since.
+        // Another one may have started it since, or signed for it once it was back.
         if !may_replace(replaces, own, survey.signer) {
             return Ok(Some(Signs::Other));
         }
-        let started = survey.generation > lost_at;
-        let losing = started.then(|| unconfirmed(survey, lost, grants, confirmed));
+        let is_later = (survey.generation, survey.version) > lost_at;
+        let losing = is_later.then(|| unconfirmed(survey, lost, grants, confirmed));
         let losing = losing.flatten();
         if let (None, Some(account)) = (&losing, &account) {
             account.note_start(store, &keypair.public_key().z32(), brought)?;

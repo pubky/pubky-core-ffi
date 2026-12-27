@@ -43,8 +43,8 @@ pub(super) struct Account {
     pub(super) origin: String,
     /// The install that signed the version served, or the newest one of a lost account.
     pub(super) signer: [u8; 16],
-    /// The generation of the newest version.
-    pub(super) generation: u64,
+    /// The [`place`] of the newest version.
+    pub(super) newest: (u64, u64),
     /// The version served, if any is.
     served: Option<IdentityDoc>,
     /// When the account at the Dispatch was created.
@@ -80,7 +80,7 @@ impl Account {
     pub(super) fn is_before_start(&self) -> bool {
         let served = self.served.as_ref();
         !self.is_behind_published
-            && served.is_some_and(|served| served.generation() < self.generation)
+            && served.is_some_and(|served| served.generation() < self.newest.0)
     }
 
     /// Whether the Dispatch has the account from before the start that `signer` has under way, and
@@ -354,7 +354,7 @@ pub(super) async fn account(
     let mut account = Account {
         origin: origin.clone(),
         signer: newest.body().signer,
-        generation: newest.generation(),
+        newest: place(newest),
         served: None,
         created: None,
         has_new_key: false,

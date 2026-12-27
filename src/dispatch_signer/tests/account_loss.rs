@@ -2575,6 +2575,76 @@ async fn a_tap_never_cuts_off_an_app_that_a_faster_device_connected_again() {
 }
 
 #[tokio::test]
+async fn a_tap_never_cuts_off_an_app_of_an_account_that_came_back_meanwhile() {
+    on_runtime(async {
+        // Just before each request that comes before the start, the operator has the lost account
+        // back, and another device signs for it.
+        for before in 0.. {
+            let label = format!("before request {before}");
+            let enrolled = Enrolled::new(true).await;
+            let dispatch = enrolled.scripted.dispatch.clone();
+            let earlier = dispatch.identity_doc().unwrap();
+            assert!(enrolled
+                .restored(&enrolled.store("ring"), &label)
+                .await
+                .is_empty());
+            let newest = dispatch.identity_doc().unwrap();
+            dispatch.set_back_to(&earlier);
+            enrolled.scripted.clock.advance_ms(1_000);
+            let signed = Arc::new(OnceLock::new());
+            let happens = {
+                let (signed, new) = (signed.clone(), enrolled.store("new"));
+                let (env, keypair) = (enrolled.scripted.env(&new), enrolled.keypair.clone());
+                let (dispatch, newest) = (dispatch.clone(), newest.clone());
+                let transport = enrolled.scripted.transport.clone();
+                let enrolls = move || {
+                    let sent = transport.requests();
+                    let sent = sent.iter().filter(|r| r.path_and_query.contains("/enroll"));
+                    sent.count()
+                };
+                let sent = enrolls();
+                async move {
+                    if enrolls() == sent {
+                        dispatch.set_back_to(&newest);
+                        signed
+                            .set(takes_over_elsewhere(env, keypair).await)
+                            .unwrap();
+                    }
+                }
+            };
+            // This one can't read the backup, which holds the certificate of the app.
+            let store = enrolled.store("after");
+            let real = enrolled.env(&store, no_backup, |_| None);
+            let env = SignerEnv {
+                transport: Arc::new(Meanwhile {
+                    real: real.transport.clone(),
+                    left: AtomicUsize::new(before),
+                    happens: std::sync::Mutex::new(Some(Box::pin(happens))),
+                }),
+                ..real
+            };
+            let (here, signs) = enrolled.tap(&store, env).await;
+            close_any(here).await;
+            let Some(by) = signed.get() else {
+                assert_eq!(signs.map_err(|e| e.to_string()), Ok(Signs::This), "{label}");
+                assert!(before > 5, "{label}");
+                enrolled.end().await;
+                break;
+            };
+            if let Ok(signs) = signs {
+                shown(Ok(signs), enrolled.app_id);
+            }
+            assert_eq!(enrolled.generation(), Some(newest.generation()), "{label}");
+            assert_eq!(enrolled.named().await, *by, "{label}");
+            let served = dispatch.identity_doc().unwrap();
+            assert!(served.listed_cert(&enrolled.app_id).is_some(), "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_approval_ends_with_a_start_that_was_refused() {
     on_runtime(async {
         let (enrolled, ring) = Enrolled::overtaken().await;
