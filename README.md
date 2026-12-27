@@ -250,7 +250,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   `dispatch_restore`. An error without a code can clear up, as when the folder can't be
   reached.
 - `link` also means that the app and this signer are on versions that write the request
-  differently. Both sides have to move to Paykit v0.2.0-rc6 or newer together.
+  differently. Both sides have to move to Paykit v0.2.0-rc6 or newer together. An app that asks
+  to take over signing is refused with it too.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -281,7 +282,11 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   removes it.
 - A first enrollment that the Dispatch didn't take answers `dispatch-pending/retry`.
   `dispatch_resume` goes on with it while the approval holds, and after that the next
-  approval does. After `first-enrollment-changed`, `first-account-present` and
+  approval does. When the next link names another Dispatch, because the first was wrong or is
+  gone, the review shows that one, and approving starts over there. As long as the approval of
+  another app waits for the first one, at most its hour, the review shows that one and nothing
+  changes. The same app on another phone counts as another one, and so does an app that asks
+  again with new keys. After `first-enrollment-changed`, `first-account-present` and
   `other-signer`, this device can only approve once the user has it take over, or once
   `dispatch_restore` brought its own signer back.
 - `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
@@ -311,12 +316,14 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
   that the user has to connect again, also when another app of the same client ID stays
   connected. Apps are found by their active Homeserver grants: one
-  without a grant is revoked too, and neither list can name it. One that stays connected
-  without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
-  approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
+  without a grant is revoked too, and neither list can name it. For one that stays connected,
+  the backup has the client ID as well. Without a grant or a usable backup, the app is in
+  `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later approval,
+  `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
   `dispatch_revoke_app` takes that entry in place of a client ID, also after that. When the
   app gets a grant meanwhile, `dispatch_revoke_app` with its client ID finds it as well. An app
-  whose own client ID starts with `dispatch-app:` is refused with `link`.
+  whose own client ID starts with `dispatch-app:` is refused with `link`, and one that another
+  signer approved is listed by its own App ID.
 - An approval never replaces another app of the same client ID: the user can have the app on two
   phones. `dispatch_revoke_app` with the client ID revokes both, and with `dispatch-app:<App ID>`,
   the `app_id` of the review, that one alone.
@@ -373,10 +380,10 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   `confirm` before it cuts one off. Another device that signed before learns it with
   `other-signer`. After `restore`, the operator of the Dispatch has the account from before
   back. This device can't sign for that one until another device took over or signed a new
-  version, and `dispatch_take_over_signing` answers `restore` too until then. When the start
-  had got as far as the signer's backup or `identity.json`, the Dispatch takes no version
-  from anyone, and every device has that answer. Nothing is written then, so that they go on
-  once the operator has the later account back.
+  version, and `dispatch_take_over_signing` answers `restore` too until then. When the
+  Dispatch had already taken the start before that, this device keeps that answer, and once
+  the signer's backup has the start, every device has it. Nothing else is written then, so that
+  they go on once the operator has the later account back.
 - When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled

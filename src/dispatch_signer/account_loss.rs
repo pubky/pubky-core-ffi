@@ -193,10 +193,9 @@ pub(super) fn is_starting(signer: &Signer) -> bool {
 /// Go on with the start that `signer` has under way, unless the operator of the Dispatch brought
 /// back the account from before it.
 ///
-/// The Dispatch doesn't take the start then. The signer finds that out only once it wrote its
-/// backup, which no Dispatch has the version of, and then no install could sign any more. So
-/// nothing is written, and this install waits until another one signs a version for the account
-/// that is back.
+/// The start isn't for that account. The Dispatch refuses it, or takes it in the place of what was
+/// signed since. So nothing is sent, and this install waits until another one signs a version for
+/// the account that is back.
 pub(super) async fn go_on_with_start(
     signer: &mut Signer,
     env: &SignerEnv,

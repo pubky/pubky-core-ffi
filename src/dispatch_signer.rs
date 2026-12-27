@@ -88,6 +88,8 @@ use restore::{
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
+/// The key an app adds when it asks to take over signing (Dispatch wire 3.10.1).
+const HANDOVER_PARAM: &str = "x-pubky-dispatch-handover-key";
 /// Before the App ID of an app that no client ID is known for ([`unnamed_app`]).
 const UNNAMED_APP: &str = "dispatch-app:";
 /// The longest app request in a link: two keys, a signature and the most scopes of the longest form,
@@ -105,6 +107,9 @@ const PENDING_TTL_SECS: u64 = 60 * 60;
 const ORIGIN_NS: &str = "pubky-core-ffi/dispatch-origin";
 /// The store namespace marking each identity whose enrollment at its Dispatch went through.
 const ENROLLED_NS: &str = "pubky-core-ffi/dispatch-enrolled";
+/// The store namespace marking each identity whose signer here has only begun its first setup, as
+/// of the last time the signer was open: until its Dispatch takes it, the user can choose another.
+const FIRST_SETUP_NS: &str = "pubky-core-ffi/dispatch-first-setup";
 /// The store namespace holding, per identity, the App IDs each client was enrolled with, so
 /// revoking the client's access also revokes its enrollment.
 const APPS_NS: &str = "pubky-core-ffi/dispatch-apps/";
@@ -234,7 +239,8 @@ pub struct DispatchEnrollmentReview {
     /// The Dispatch the identity is enrolled at, or will be enrolled at on approval.
     pub dispatch_origin: String,
     /// Whether the identity's enrollment at `dispatch_origin` went through on this device.
-    /// When false, approving first enrolls it there, or finishes an enrollment started there.
+    /// When false, approving first enrolls it there, or finishes an enrollment started there. One
+    /// that another Dispatch didn't take, such as at a wrong address, is given up for it.
     pub enrolled: bool,
     /// Whether approving renews this App ID, which an approval on this device enrolled before.
     /// Approval refuses a renewal the review didn't show.
@@ -319,8 +325,13 @@ pub fn dispatch_review_request(
             // an approval that wasn't signed yet renews nothing.
             let certificate = noted_listed(&store, &identity, &body.app_id)?;
             let kept = kept_approval(&store, &identity, &request.hash)?;
+            let saved = load_origin(&store, &identity)?;
+            let origin = match chooses_dispatch(&store, &identity, &request)? {
+                true => request.origin.clone().or(saved),
+                false => saved,
+            };
             (
-                load_origin(&store, &identity)?,
+                origin,
                 is_enrolled(&store, &identity)?,
                 certificate.is_some(),
                 certificate.map(hex::encode),
@@ -528,40 +539,58 @@ async fn resume_all(
     tried: &mut Vec<Tried>,
     pieces: &mut Abandoned,
 ) -> Result<(), PubkyCoreError> {
-    let mut signer = match signer {
-        Some(signer) => signer,
+    let signer = signer_to_resume(signer, &home, keypair, store, identity, tried, pieces).await?;
+    let Some(mut signer) = signer else {
+        return Ok(());
+    };
+    let grants = async || active_grants(&home).await;
+    let env = signer_env(store, &home)?;
+    let resumed = resume_signer(&mut signer, &env, keypair, store, grants, tried, pieces).await;
+    close(signer, home, store, identity, resumed).await
+}
+
+/// The signer that [`resume_all`] goes on with: the one open here, or the one that a kept approval
+/// begins the first setup with. `None` when nothing is to begin.
+async fn signer_to_resume(
+    signer: Option<Signer>,
+    home: &Arc<RootHomeserver>,
+    keypair: &Keypair,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    tried: &mut Vec<Tried>,
+    pieces: &mut Abandoned,
+) -> Result<Option<Signer>, PubkyCoreError> {
+    let begins = match &signer {
+        Some(signer) => confirmed_elsewhere(store, identity, signer)?,
         None => {
             // No signer: a kept revocation with nothing signed for the app only drops what is
             // kept. One with enrolled apps waits for the signer an approval just created.
             for client_id in revoking_apps(store, identity)? {
                 finish_unsigned_revocation(store, identity, &client_id, None)?;
             }
-            let Some((request, kept)) = first_to_enroll(store, identity, None, tried, pieces)?
-            else {
-                return Ok(());
-            };
-            match open_or_create(store, keypair, &home, &request, &kept, pieces).await {
-                Ok(signer) => signer,
-                // Revoked meanwhile: nothing starts for it, and the others stay kept.
-                Err(_) if kept_approval(store, identity, &request.hash)?.is_none() => {
-                    return Ok(());
-                }
-                Err(error) => {
-                    // Refused for good: nothing kept can finish.
-                    if is_refusal(&error) {
-                        for (hash, _) in pending(store, identity)? {
-                            drop_pending(store, identity, &hash)?;
-                        }
-                    }
-                    return Err(error);
-                }
-            }
+            first_to_enroll(store, identity, None, tried, pieces)?
         }
     };
-    let grants = async || active_grants(&home).await;
-    let env = signer_env(store, &home)?;
-    let resumed = resume_signer(&mut signer, &env, keypair, store, grants, tried, pieces).await;
-    close(signer, home, store, identity, resumed).await
+    let Some((request, kept)) = begins else {
+        return Ok(signer);
+    };
+    if let Some(signer) = signer {
+        signer.close().await.map_err(signer_error)?;
+    }
+    match open_or_create(store, keypair, home, &request, &kept, pieces).await {
+        Ok(signer) => Ok(Some(signer)),
+        // Revoked meanwhile: nothing starts for it, and the others stay kept.
+        Err(_) if kept_approval(store, identity, &request.hash)?.is_none() => Ok(None),
+        Err(error) => {
+            // Refused for good: nothing kept can finish.
+            if is_refusal(&error) {
+                for (hash, _) in pending(store, identity)? {
+                    drop_pending(store, identity, &hash)?;
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Finish an interrupted restore or take-over, and then the rest ([`resume_open`]).
@@ -834,10 +863,11 @@ pub fn dispatch_app_enrolled(
 /// yet. One that left by itself, as when the user unlinked the pubky in it, is listed until the next
 /// [`dispatch_resume`]. Needs no secret key. An empty `store_key` means no store yet.
 ///
-/// A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
-/// as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
-/// as `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client
-/// ID, also once the client ID is known.
+/// A restore or take-over learns an app's client ID from its active Homeserver grant or from the
+/// signer's backup. Without either, as when the user disconnected the app while the Dispatch
+/// couldn't be reached and the backup is gone, the app is listed as
+/// `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client ID,
+/// also once the client ID is known.
 #[uniffi::export]
 pub fn dispatch_enrolled_apps(
     public_key: String,
@@ -1208,6 +1238,78 @@ fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str
 fn enrolls_first(signer: &Signer) -> bool {
     matches!(signer.status(), SignerStatus::Enrolling)
         && !matches!(signer.first_enrollment_origin(), Ok(None))
+}
+
+/// Whether approving `request` can still begin the identity's first setup at the Dispatch that its
+/// link names: its signer has done nothing else yet, and no other app waits for that setup.
+fn chooses_dispatch(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+) -> Result<bool, PubkyCoreError> {
+    let begun = store
+        .get(FIRST_SETUP_NS, identity.as_bytes())
+        .map_err(store_error)?
+        .is_some();
+    Ok(begun && !is_enrolled(store, identity)? && !awaited_by_another(store, identity, request)?)
+}
+
+/// Whether the user approved another app than that of `request`, and it still waits for its grant.
+/// The same app on another phone is another one: it has its own App ID.
+fn awaited_by_another(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    request: &EnrollmentRequest,
+) -> Result<bool, PubkyCoreError> {
+    let now = unix_now();
+    let kept = pending(store, identity)?;
+    let mut live = kept.iter().filter_map(|(_, kept)| kept.as_ref());
+    Ok(live.any(|kept| {
+        let app_id = |request: &EnrollmentRequest| request.app_request.body().app_id;
+        let other =
+            EnrollmentRequest::read(&kept.url).is_ok_and(|other| app_id(&other) != app_id(request));
+        other && kept.is_live(now)
+    }))
+}
+
+/// Whether approving `request` leaves the first setup that `signer` began and begins again at the
+/// Dispatch of `kept`: its link names that one, and no other app waits for this setup.
+fn begins_elsewhere(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &Signer,
+    request: &EnrollmentRequest,
+    kept: &Pending,
+) -> Result<bool, PubkyCoreError> {
+    Ok(enrolls_first(signer)
+        && kept.origin_shown.is_some()
+        && request.origin == kept.origin_shown
+        && !at_shown_origin(signer, kept)
+        && !awaited_by_another(store, identity, request)?)
+}
+
+/// The approval that the user confirmed last, when it [`begins_elsewhere`]: the app was closed
+/// before [`open_or_create`] did that.
+fn confirmed_elsewhere(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    signer: &Signer,
+) -> Result<Option<(EnrollmentRequest, Pending)>, PubkyCoreError> {
+    let now = unix_now();
+    let live = |kept: &Pending| kept.grant == GrantDelivery::Unsent && kept.is_live(now);
+    let kept = pending(store, identity)?.into_iter();
+    let kept = kept.filter_map(|(_, kept)| kept.filter(live));
+    let Some(kept) = kept.max_by_key(|kept| kept.saved_at) else {
+        return Ok(None);
+    };
+    // One that doesn't read, or whose app the user revoked, is dropped with the rest.
+    let request = EnrollmentRequest::parse(&kept.url);
+    let request = request.and_then(|read| stop_revoked(store, identity, &read).map(|()| read));
+    let Ok(request) = request else {
+        return Ok(None);
+    };
+    let begins = begins_elsewhere(store, identity, signer, &request, &kept)?;
+    Ok(begins.then_some((request, kept)))
 }
 
 /// Whether an `identity.json` can name this install, because it signed one. During its first
@@ -2278,6 +2380,13 @@ impl EnrollmentRequest {
         }
         let encoded = unique_query(&url, REQUEST_PARAM)?
             .ok_or_else(|| validation("the request carries no Dispatch app request"))?;
+        // The review shows no hand-over, so none is approved.
+        if unique_query(&url, HANDOVER_PARAM)?.is_some() {
+            return Err(refused(
+                REFUSED_LINK,
+                "this signer hands signing over to no app",
+            ));
+        }
         let origin = unique_query(&url, ORIGIN_PARAM)?;
         if let Some(origin) = &origin {
             if !reachable_origin(origin) {
@@ -2405,6 +2514,8 @@ fn read_app_request(text: &str, auth: &AuthRequest) -> Option<SignedDoc> {
         client_key: auth.client_key,
         caps: auth.caps.clone(),
         secret_hash: auth.secret_hash(),
+        // A link that carries one is refused before this.
+        handover_key: None,
     };
     Some(SignedDoc::from_parts(&body.to_json().ok()?, &signature))
 }
@@ -2532,8 +2643,10 @@ async fn open_signer(env: SignerEnv, keypair: &Keypair) -> Result<Option<Signer>
 }
 
 /// The identity's signer, created for the approval `kept` when it has none yet (a first
-/// enrollment), at the Dispatch its review showed. A revocation without a signer finishes on
-/// its own: none is created after it, which would enroll the identity for nothing.
+/// enrollment), at the Dispatch its review showed. One that has only begun its first setup is
+/// created again at the Dispatch that the link of `kept` names, unless another app waits for it.
+/// A revocation without a signer finishes on its own: none is created after it, which would enroll
+/// the identity for nothing.
 async fn open_or_create(
     store: &Arc<SqliteStore>,
     keypair: &Keypair,
@@ -2542,19 +2655,22 @@ async fn open_or_create(
     kept: &Pending,
     pieces: &mut Abandoned,
 ) -> Result<Signer, PubkyCoreError> {
+    let identity = keypair.public_key().z32();
     if let Some(signer) = open_signer(signer_env(store, home)?, keypair).await? {
-        return Ok(signer);
+        if !begins_elsewhere(store, &identity, &signer, request, kept)? {
+            return Ok(signer);
+        }
+        signer.close().await.map_err(signer_error)?;
     }
     let origin = kept.origin_shown.as_deref().ok_or_else(no_dispatch)?;
     let create = Signer::create(signer_env(store, home)?, keyring(keypair)?, origin);
-    let identity = keypair.public_key().z32();
     while_approved(store, &identity, request, kept, create, pieces)
         .await?
         .map_err(signer_error)
 }
 
-/// Note the certificates the signer lists, close it, then end the Homeserver session it signed
-/// in with, so no session is left behind. The outcome's error comes first.
+/// Note what the signer lists and whether it has only begun, close it, then end the Homeserver
+/// session it signed in with, so no session is left behind. The outcome's error comes first.
 async fn close<T>(
     signer: Signer,
     home: Arc<RootHomeserver>,
@@ -2576,6 +2692,8 @@ async fn close_signer<T>(
     // Best effort: a review that names a stale certificate is refused at approval, and the
     // approval that refuses it notes the current one.
     let _ = note_listed(store, identity, &signer);
+    // The same for the Dispatch that a review names.
+    let _ = note_first_setup(store, identity, enrolls_first(&signer));
     let closed = signer.close().await.map_err(signer_error);
     let value = outcome?;
     closed.map(|()| value)
@@ -3469,6 +3587,20 @@ fn is_enrolled(store: &Arc<SqliteStore>, identity: &str) -> Result<bool, PubkyCo
         .get(ENROLLED_NS, identity.as_bytes())
         .map_err(store_error)?
         .is_some())
+}
+
+fn note_first_setup(
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    begun: bool,
+) -> Result<(), PubkyCoreError> {
+    let (mut batch, key) = (WriteBatch::new(), identity.as_bytes().to_vec());
+    match begun {
+        true => batch.put(FIRST_SETUP_NS, key, vec![1]),
+        false => batch.delete(FIRST_SETUP_NS, key),
+    }
+    .map_err(|error| validation(format!("first setup: {error}")))?;
+    store.commit(batch).map_err(store_error)
 }
 
 fn unix_time() -> Duration {
@@ -4441,6 +4573,28 @@ mod tests {
                 .to_string();
             assert!(error.contains("dispatch-refused/link: "), "{error}");
         }
+    }
+
+    #[test]
+    fn a_link_that_asks_to_take_over_signing_is_refused() {
+        use pubky_dispatch_client::approval::ApprovalLink;
+
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let (link, _) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+        let mut body = EnrollmentRequest::parse(&link)
+            .unwrap()
+            .app_request
+            .body()
+            .clone();
+        let other = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        body.handover_key = Some(other.bundle_public());
+        let request = AppRequest::sign(&keys, body).unwrap();
+        let grant = &link[..link.find("&x-pubky-dispatch-").unwrap()];
+        let signed = serde_json::to_vec(request.signed()).unwrap();
+        let asks = ApprovalLink::attach(grant, &signed, Some("https://dispatch.example")).unwrap();
+        assert!(asks.contains(HANDOVER_PARAM), "{asks}");
+        let error = EnrollmentRequest::parse(&asks).err().unwrap().to_string();
+        assert!(error.contains("dispatch-refused/link: "), "{error}");
     }
 
     #[test]
@@ -6228,11 +6382,15 @@ mod tests {
 
     impl Scripted {
         fn new(keypair: &Keypair) -> Self {
+            Self::at(keypair, pubky_dispatch_client::testing::DISPATCH_ORIGIN)
+        }
+
+        fn at(keypair: &Keypair, origin: &str) -> Self {
             use pubky_dispatch_client::testing::{ScriptedDispatch, TestHomeserver, START_MS};
 
             let key = pubky_dispatch_core::keys::IdentityKey::from_secret(keypair.secret());
             let clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(START_MS));
-            let dispatch = ScriptedDispatch::unenrolled(&key, [9; 32], clock.clone());
+            let dispatch = ScriptedDispatch::unenrolled_at(&key, [9; 32], clock.clone(), origin);
             Self {
                 transport: dispatch.transport(),
                 dispatch,
@@ -6369,6 +6527,10 @@ mod tests {
             first: &'a FirstSend,
         ) -> BoxFuture<'a, Result<Response, TransportError>> {
             self.dispatch.send_before(request, first)
+        }
+
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.dispatch.sleep(ms)
         }
     }
 
@@ -9182,6 +9344,286 @@ mod tests {
         assert!(left.is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A first setup begun at a Dispatch that is gone since, and the way on from it.
+    struct FirstSetup {
+        dir: std::path::PathBuf,
+        store: Arc<SqliteStore>,
+        keypair: Keypair,
+        identity: String,
+        home: Arc<RootHomeserver>,
+    }
+
+    const GONE: &str = "https://gone.example";
+
+    impl FirstSetup {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("dispatch-{name}-{}", unix_now_nanos()));
+            let keypair = Keypair::random();
+            Self {
+                store: open_store(dir.to_str().unwrap(), &"ab".repeat(32)).unwrap(),
+                identity: keypair.public_key().z32(),
+                home: Arc::new(RootHomeserver::new(keypair.clone())),
+                dir,
+                keypair,
+            }
+        }
+
+        /// The answer to the account that it creates is lost. Returns the install ID of the signer it
+        /// leaves.
+        async fn begin(&self) -> [u8; 16] {
+            use pubky_dispatch_client::testing::Fault;
+
+            let created = unenrolled_signer(&self.store, &self.keypair, &self.home, GONE).await;
+            self.close(created.unwrap()).await;
+            let gone = Scripted::at(&self.keypair, GONE);
+            gone.dispatch.fail_next(Fault::LoseAnswer {
+                path: "/v1/enroll".into(),
+            });
+            let env = gone.env(&self.store);
+            let mut signer = Signer::open(env, keyring(&self.keypair).unwrap())
+                .await
+                .unwrap();
+            signer.resume().await.unwrap_err();
+            assert_eq!(signer.first_enrollment_origin().unwrap(), Some(GONE));
+            save_origin(&self.store, &self.identity, &signer, None).unwrap();
+            let install = signer.install_id();
+            self.close(signer).await;
+            install
+        }
+
+        async fn close(&self, signer: Signer) {
+            close_signer(signer, &self.store, &self.identity, Ok(()))
+                .await
+                .unwrap();
+        }
+
+        async fn review(&self, link: &str) -> DispatchEnrollmentReview {
+            let (link, identity) = (link.to_owned(), self.identity.clone());
+            let (dir, key) = (self.dir.to_str().unwrap().to_owned(), "ab".repeat(32));
+            let review = move || dispatch_review_request(link, identity, dir, key).unwrap();
+            let review = tokio::task::spawn_blocking(review).await.unwrap();
+            serde_json::from_str(&review).unwrap()
+        }
+
+        /// Keep that the user confirmed `link` at `saved_at` with a review that shows `origin`.
+        fn keep(&self, link: &str, origin: &str, saved_at: u64) -> (EnrollmentRequest, Pending) {
+            let request = EnrollmentRequest::parse(link).unwrap();
+            let kept = Pending {
+                saved_at,
+                origin_shown: Some(origin.into()),
+                ..Pending::confirmed(link)
+            };
+            save_pending(&self.store, &self.identity, &request.hash, &kept).unwrap();
+            (request, kept)
+        }
+
+        /// The user confirms `link` with a review that shows `origin`.
+        async fn confirm(&self, link: &str, origin: &str) -> (EnrollmentRequest, Signer) {
+            let (request, kept) = self.keep(link, origin, unix_now());
+            let (store, pieces) = (&self.store, &mut Vec::new());
+            let signer = open_or_create(store, &self.keypair, &self.home, &request, &kept, pieces)
+                .await
+                .unwrap();
+            (request, signer)
+        }
+
+        /// The signer that a resume goes on with, and the approval it goes on for.
+        async fn resume(&self) -> (Signer, Option<EnrollmentRequest>) {
+            let (store, identity) = (&self.store, &self.identity);
+            let (tried, pieces) = (&mut Vec::new(), &mut Vec::new());
+            let env = signer_env(store, &self.home).unwrap();
+            let signer = open_signer(env, &self.keypair).await.unwrap();
+            let (home, keypair) = (&self.home, &self.keypair);
+            let signer = signer_to_resume(signer, home, keypair, store, identity, tried, pieces);
+            let signer = signer.await.unwrap().unwrap();
+            let first = first_to_enroll(store, identity, Some(&signer), tried, pieces).unwrap();
+            (signer, first.map(|(request, _)| request))
+        }
+
+        async fn approve(
+            &self,
+            signer: &mut Signer,
+            request: &EnrollmentRequest,
+            shown: &str,
+        ) -> Result<(), PubkyCoreError> {
+            let (store, identity, pieces) = (&self.store, &self.identity, &mut Vec::new());
+            approve_open(
+                signer,
+                &self.keypair,
+                store,
+                identity,
+                request,
+                shown,
+                pieces,
+            )
+            .await
+        }
+
+        fn end(self) {
+            drop(self.store);
+            let _ = std::fs::remove_dir_all(self.dir);
+        }
+    }
+
+    /// The link of the app `client_id`, which names the Dispatch at `origin`.
+    fn link_to(origin: &str, client_id: &str) -> String {
+        let (link, _) = client_link(client_id, &["paykit_pay", "paykit_contacts"]);
+        link.replace("https://dispatch.staging.pubky.app", origin)
+    }
+
+    #[tokio::test]
+    async fn a_first_setup_begins_again_at_the_dispatch_that_a_later_link_names() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let setup = FirstSetup::new("elsewhere-test");
+        let scripted = Scripted::new(&setup.keypair);
+        let install = setup.begin().await;
+        assert_eq!(
+            setup
+                .review(&link_to(GONE, "to.bitkit"))
+                .await
+                .dispatch_origin,
+            GONE
+        );
+        let (relay, _) = loopback_relay().await;
+        let link = link_to(DISPATCH_ORIGIN, "to.bitkit")
+            .replace("https://httprelay.pubky.app/inbox/", &relay);
+        let review = setup.review(&link).await;
+        assert_eq!(review.dispatch_origin, DISPATCH_ORIGIN);
+        assert!(!review.enrolled);
+
+        let (request, signer) = setup.confirm(&link, &review.dispatch_origin).await;
+        assert_eq!(
+            signer.first_enrollment_origin().unwrap(),
+            Some(DISPATCH_ORIGIN)
+        );
+        assert_ne!(signer.install_id(), install);
+        setup.close(signer).await;
+        let env = scripted.env(&setup.store);
+        let mut signer = Signer::open(env, keyring(&setup.keypair).unwrap())
+            .await
+            .unwrap();
+        let approved = setup.approve(&mut signer, &request, DISPATCH_ORIGIN).await;
+        approved.unwrap();
+        assert!(scripted.dispatch.identity_doc().is_some());
+        setup.close(signer).await;
+
+        let review = setup.review(&link_to(GONE, "to.bitkit")).await;
+        assert_eq!(review.dispatch_origin, DISPATCH_ORIGIN);
+        assert!(review.enrolled);
+        setup.end();
+    }
+
+    #[tokio::test]
+    async fn a_signer_with_an_account_stays_at_its_dispatch() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let setup = FirstSetup::new("account-test");
+        let (signer, dispatch) = scripted_signer(&setup.store, &setup.keypair).await;
+        let (install, version) = (signer.install_id(), dispatch.applied().len());
+        save_origin(&setup.store, &setup.identity, &signer, None).unwrap();
+        // The app stopped before it noted that the Dispatch took the setup.
+        signer.close().await.unwrap();
+        note_first_setup(&setup.store, &setup.identity, true).unwrap();
+
+        let link = link_to(GONE, "to.bitkit");
+        let (request, mut signer) = setup.confirm(&link, GONE).await;
+        assert_eq!(signer.install_id(), install);
+        let approved = setup.approve(&mut signer, &request, GONE).await;
+        let error = approved.unwrap_err().to_string();
+        assert!(error.contains("dispatch-refused/origin: "), "{error}");
+        assert_eq!(dispatch.applied().len(), version);
+        setup.close(signer).await;
+        assert_eq!(setup.review(&link).await.dispatch_origin, DISPATCH_ORIGIN);
+        setup.end();
+    }
+
+    #[tokio::test]
+    async fn a_first_setup_that_another_app_waits_for_stays_at_its_dispatch() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        // Another app, or the same one on another phone.
+        for client_id in ["other.example", "to.bitkit"] {
+            let setup = FirstSetup::new("awaited-test");
+            let install = setup.begin().await;
+            let other = link_to(GONE, client_id);
+            let (waiting, signer) = setup.confirm(&other, GONE).await;
+            setup.close(signer).await;
+
+            let link = link_to(DISPATCH_ORIGIN, "to.bitkit");
+            assert_eq!(setup.review(&link).await.dispatch_origin, GONE);
+            let (request, mut signer) = setup.confirm(&link, DISPATCH_ORIGIN).await;
+            assert_eq!(signer.install_id(), install, "{client_id}");
+            let approved = setup.approve(&mut signer, &request, DISPATCH_ORIGIN).await;
+            let error = approved.unwrap_err().to_string();
+            assert!(error.contains("dispatch-refused/origin: "), "{error}");
+            setup.close(signer).await;
+            let kept = kept_approval(&setup.store, &setup.identity, &waiting.hash).unwrap();
+            assert_eq!(kept.unwrap().origin_shown.as_deref(), Some(GONE));
+
+            // Its hour is over.
+            let kept = Pending {
+                saved_at: unix_now() - PENDING_TTL_SECS,
+                ..Pending::confirmed(&other)
+            };
+            save_pending(&setup.store, &setup.identity, &waiting.hash, &kept).unwrap();
+            assert_eq!(setup.review(&link).await.dispatch_origin, DISPATCH_ORIGIN);
+            let (_, signer) = setup.confirm(&link, DISPATCH_ORIGIN).await;
+            assert_ne!(signer.install_id(), install, "{client_id}");
+            setup.close(signer).await;
+            setup.end();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_begins_a_first_setup_again_when_the_app_was_closed_before_it_did() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        let scopes = ["paykit_pay", "paykit_contacts"];
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        // The app asked at the first Dispatch, and later with a link that names another.
+        let (earlier, _) = app_link(&keys, "to.bitkit", &scopes);
+        let earlier = earlier.replace("https://dispatch.staging.pubky.app", GONE);
+        let (later, _) = app_link(&keys, "to.bitkit", &scopes);
+        let later = later.replace("https://dispatch.staging.pubky.app", DISPATCH_ORIGIN);
+        let now = unix_now();
+
+        let setup = FirstSetup::new("closed-test");
+        let install = setup.begin().await;
+        setup.keep(&earlier, GONE, now - 60);
+        let (request, _) = setup.keep(&later, DISPATCH_ORIGIN, now);
+        let (signer, goes_on) = setup.resume().await;
+        let origin = signer.first_enrollment_origin().unwrap();
+        assert_eq!(origin, Some(DISPATCH_ORIGIN));
+        assert_ne!(signer.install_id(), install);
+        assert_eq!(goes_on.unwrap().hash, request.hash);
+        setup.close(signer).await;
+        setup.end();
+
+        // The user confirmed the first one again since, another app waits for it, or the user
+        // revoked the app.
+        for case in ["again", "awaited", "revoked"] {
+            let setup = FirstSetup::new("closed-test");
+            let install = setup.begin().await;
+            setup.keep(&later, DISPATCH_ORIGIN, now - 30);
+            let goes_on_for = match case {
+                "again" => Some(setup.keep(&earlier, GONE, now)),
+                "awaited" => Some(setup.keep(&link_to(GONE, "other.example"), GONE, now - 60)),
+                _ => {
+                    mark_revoked(&setup.store, &setup.identity, &[keys.app_id_bytes()]).unwrap();
+                    None
+                }
+            };
+            let (signer, goes_on) = setup.resume().await;
+            assert_eq!(signer.install_id(), install, "{case}");
+            let hash = |request: EnrollmentRequest| request.hash;
+            let goes_on_for = goes_on_for.map(|(request, _)| hash(request));
+            assert_eq!(goes_on.map(hash), goes_on_for, "{case}");
+            setup.close(signer).await;
+            setup.end();
+        }
     }
 
     #[test]

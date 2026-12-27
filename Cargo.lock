@@ -1872,8 +1872,8 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc8"
-source = "git+https://github.com/pubky/paykit-rs?tag=v0.2.0-rc8#c423094a934263b0c1236a6d82975213e6bb833a"
+version = "0.2.0-rc11"
+source = "git+https://github.com/pubky/paykit-rs?tag=v0.2.0-rc11#1537cabd0edc08ee2e835c4ea88e58c34d9d5aef"
 dependencies = [
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
@@ -2146,7 +2146,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
 dependencies = [
  "blake3",
  "bytes",
@@ -2174,7 +2174,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2193,7 +2193,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -2206,7 +2206,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-store-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
@@ -2857,14 +2857,15 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.140"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20068b6e96dc6c9bd23e01df8827e6c7e1f2fddd43c21810382803c136b99373"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
- "ryu",
  "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -4287,3 +4288,9 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
