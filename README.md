@@ -413,7 +413,9 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
 - `dispatch_revoke_app` refused with `other-signer` leaves the app enrolled: the
   user revokes it on the device or in the app that manages the pubky. The
   revocation stays kept here, as after `restore`. `dispatch_resume` has the same
-  refusal in `due` until this device signs for the pubky again, then finishes it. While the
+  refusal in `due` until this device signs for the pubky again, then finishes it. When only the
+  grants tell which apps are the client's and they can't be read, the error has no code instead,
+  because an app of the client may not be known yet: let the user try again. While the
   account is lost, `dispatch_revoke_app` answers `dispatch-pending/retry`: go on with the grants.
 
 ## Building the SDK

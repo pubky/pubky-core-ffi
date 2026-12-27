@@ -2265,6 +2265,35 @@ async fn an_app_is_revoked_although_nobody_can_say_whose_another_one_is() {
 }
 
 #[tokio::test]
+async fn a_revocation_that_is_refused_says_first_when_an_app_is_not_known() {
+    let mut enrolled = Enrolled::new(false).await;
+    let (store, there) = (enrolled.store("after"), enrolled.store("there"));
+    enrolled.connect("later.example").await;
+    let known = |grant: &GrantInfo| grant.client_id == "later.example";
+    enrolled.grants.retain(known);
+    let label = "one unnamed";
+    assert!(enrolled.restored_by_the_key(&store, label).await.is_empty());
+    let other = enrolled.scripted.take_over(&there, &enrolled.keypair).await;
+
+    let env = enrolled.scripted.env(&store);
+    let failing = || std::future::ready(Err(validation("offline")));
+    let (keypair, pieces) = (&enrolled.keypair, &mut Vec::new());
+    let revoked = revoke_app(env, &store, keypair, "later.example", failing, pieces).await;
+    let error = revoked.unwrap_err().to_string();
+    assert!(
+        error.contains("the client's apps aren't known: "),
+        "{error}"
+    );
+    assert!(!error.contains("dispatch-"), "{error}");
+    let revoked = enrolled.revokes(&store, "later.example").await;
+    let error = revoked.unwrap_err().to_string();
+    assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+    assert!(revoking(&store, &enrolled.identity(), "later.example").unwrap());
+    other.close().await.unwrap();
+    enrolled.end().await;
+}
+
+#[tokio::test]
 async fn an_app_known_by_its_app_id_is_revoked_by_its_client_id_too_and_the_other_way_round() {
     // The app uses its approval only after the restore, so its grant comes late.
     for learned in [false, true] {

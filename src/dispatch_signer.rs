@@ -985,14 +985,16 @@ pub fn dispatch_name_app(
 /// Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
 /// `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
 /// whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
-/// refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
-/// then the app stays enrolled, and the user revokes it where the identity is managed.
+/// refused with [`REFUSED_OTHER_SIGNER`] or [`REFUSED_RESTORE`], should this install sign for the
+/// identity again: until then the app stays enrolled, and the user revokes it where the identity is
+/// managed.
 ///
 /// While the account is lost ([`REFUSED_ACCOUNT_LOST`]), the revocation is kept and answers
 /// `dispatch-pending/retry`: it goes through once the account started again.
 ///
 /// Revoke the app's Homeserver grants only after a result or a `dispatch-pending` error. After any
-/// other error nothing may be kept, and an unfinished restore needs the grants to know the app.
+/// other error nothing may be kept, and an unfinished restore needs the grants to know the app. When
+/// they are needed for that and can't be read, the error has no code, also when the signer refused.
 #[uniffi::export]
 pub fn dispatch_revoke_app(
     client_id: String,
@@ -1045,10 +1047,8 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
         }
     };
     let outcome = revoke_found(env, store, keypair, client_id, &revoked, grants, pieces).await;
-    match unknown {
-        Some(unknown) if !outcome.as_ref().is_err_and(is_refusal) => Err(unknown),
-        _ => outcome,
-    }
+    // Also when the signer refused: after some refusals the host takes the grants away.
+    unknown.map_or(outcome, Err)
 }
 
 /// The rest of [`revoke_app`], with the revocation kept for the App IDs `revoked`.
