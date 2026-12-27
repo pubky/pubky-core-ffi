@@ -155,6 +155,19 @@ impl Enrolled {
         }
     }
 
+    /// The operator starts the Dispatch empty, and the start from "ring" arrives there, but neither
+    /// its backup nor its publication reaches the Homeserver. Returns the Dispatch from before.
+    async fn only_dispatch_has_start(&mut self, ring: &Arc<SqliteStore>) -> Before {
+        let before = self.starts_empty();
+        let is_unsent = |path: &str| {
+            let is_file = [SIGNER_BACKUP_PATH, IDENTITY_PATH].contains(&path);
+            is_file.then_some(Failed::Unsent)
+        };
+        let env = self.env(ring, |_| None, is_unsent);
+        close_any(self.tap(ring, env).await.0).await;
+        before
+    }
+
     /// The version that the Dispatch serves, the signer's backup and the published version.
     fn stands(&self) -> [Option<Vec<u8>>; 3] {
         let identity = self.keypair.public_key().to_bytes();
@@ -1650,13 +1663,7 @@ async fn a_start_that_arrived_elsewhere_leaves_the_device_that_signs_alone() {
         // reach the Homeserver before the operator has the earlier Dispatch back.
         let (mut enrolled, ring) = Enrolled::on_ring().await;
         let generation = enrolled.generation().unwrap();
-        let before = enrolled.starts_empty();
-        let is_unsent = |path: &str| {
-            let is_file = [SIGNER_BACKUP_PATH, IDENTITY_PATH].contains(&path);
-            is_file.then_some(Failed::Unsent)
-        };
-        let env = enrolled.env(&ring, |_| None, is_unsent);
-        close_any(enrolled.tap(&ring, env).await.0).await;
+        let before = enrolled.only_dispatch_has_start(&ring).await;
         assert_eq!(enrolled.generation(), Some(generation + 1));
         enrolled.is_back(before);
         let new = enrolled.store("new");
@@ -1678,6 +1685,33 @@ async fn a_start_that_arrived_elsewhere_leaves_the_device_that_signs_alone() {
         assert!(enrolled.stands() == stands);
         let fresh = enrolled.store("fresh");
         enrolled.tap_signs(&fresh, generation, "fresh").await;
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_that_nobody_can_read_leaves_the_backup_of_the_account_that_is_back() {
+    on_runtime(async {
+        let (mut enrolled, ring) = Enrolled::on_ring().await;
+        let generation = enrolled.generation().unwrap();
+        let before = enrolled.only_dispatch_has_start(&ring).await;
+        enrolled.is_back(before);
+
+        // The first device still owes the backup of its start, and nobody took over yet.
+        let stands = enrolled.stands();
+        for run in 1..=2 {
+            let error = enrolled.runs(&ring).await.unwrap_err();
+            assert!(error.contains(RETRY), "run {run}: {error}");
+            let env = enrolled.scripted.env(&ring);
+            let error = enrolled.tap_fails(&ring, env, "ring").await;
+            assert!(error.contains(RESTORE), "run {run}: {error}");
+            assert!(enrolled.stands() == stands, "run {run}");
+        }
+        // So a new device goes on from the good one, with the app connected and nothing to confirm.
+        let new = enrolled.store("new");
+        enrolled.tap_signs(&new, generation, "new").await;
+        assert_eq!(enrolled.runs(&new).await, Ok(0));
         enrolled.end().await;
     })
     .await;
