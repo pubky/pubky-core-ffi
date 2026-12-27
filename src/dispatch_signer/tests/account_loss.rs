@@ -2412,6 +2412,61 @@ async fn an_account_that_went_back_is_not_lost_without_the_word_of_its_dispatch(
 }
 
 #[tokio::test]
+async fn a_start_that_is_published_once_the_account_is_back_starts_nothing() {
+    on_runtime(async {
+        // Whether another device signed for the account that is back, and its backup arrived.
+        for signed in [None, Some(false), Some(true)] {
+            let label = format!("signed: {signed:?}");
+            let (mut enrolled, ring) = Enrolled::on_ring().await;
+            let named = enrolled.named().await;
+            let generation = enrolled.generation().unwrap();
+            let before = enrolled.only_dispatch_has_start(&ring).await;
+            let start = enrolled.scripted.dispatch.identity_doc().unwrap();
+            enrolled.is_back(before);
+            let new = enrolled.store("new");
+            if let Some(backed_up) = signed {
+                let is_unsent = move |path: &str| {
+                    (path == SIGNER_BACKUP_PATH && !backed_up).then_some(Failed::Unsent)
+                };
+                let env = enrolled.env(&new, |_| None, is_unsent);
+                let (here, signs) = enrolled.tap(&new, env).await;
+                close_any(here).await;
+                assert_eq!(signs.map_err(|e| e.to_string()), Ok(Signs::This), "{label}");
+            }
+            // The publication of "ring" was still under way.
+            let late = serde_json::to_vec(start.signed()).unwrap();
+            let identity = enrolled.keypair.public_key().to_bytes();
+            enrolled.scripted.files.put(identity, IDENTITY_PATH, late);
+
+            let (kept, stands) = (enrolled.keeps(&ring).await, enrolled.stands());
+            for call in ["run", "approve", "set up again", "take over"] {
+                let code = match call {
+                    "run" | "approve" => RETRY,
+                    _ => RESTORE,
+                };
+                let error = enrolled.calls(call, &ring, named).await.unwrap_err();
+                assert!(error.contains(code), "{label}, {call}: {error}");
+                assert!(enrolled.still_keeps(&ring, &kept), "{label}, {call}");
+            }
+            let newer = enrolled.store("newer");
+            let env = enrolled.scripted.env(&newer);
+            let error = enrolled.tap_fails(&newer, env, &label).await;
+            assert!(error.contains(RESTORE), "{label}: {error}");
+            assert!(enrolled.stands() == stands, "{label}");
+            // Known limit: the device that signs for the account stops too, as the published version
+            // contradicts its own.
+            if signed.is_some() {
+                let error = enrolled.runs(&new).await.unwrap_err();
+                assert!(error.contains(RESTORE), "{label}: {error}");
+            }
+            assert_eq!(enrolled.generation(), Some(generation), "{label}");
+            enrolled.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_earlier_dispatch_that_still_serves_the_account_says_nothing_of_its_start() {
     on_runtime(async {
         const OTHER_ORIGIN: &str = "https://other.example";

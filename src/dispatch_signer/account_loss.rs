@@ -53,11 +53,15 @@ pub(super) struct Account {
     has_new_key: bool,
     /// Whether the signer's backup holds that version.
     pub(super) backed_up: bool,
-    /// Whether it is of an earlier generation than the published copy, which names this Dispatch. A
-    /// version is published once the Dispatch took it, so its operator went back behind a start.
+    /// Whether it is before the published copy, which names this Dispatch, and of an earlier
+    /// generation. A version is published once the Dispatch took it, so its operator went back
+    /// behind a start.
     ///
     /// Neither the backup nor this install's records say that: a start can be in them that the
-    /// Dispatch never had, or that another one had, while the account goes on without it.
+    /// Dispatch never had, or that another one had, while the account goes on without it. A start
+    /// can also be published late, once the account is back. So it isn't said either once a later
+    /// version was signed for that one, or while the backup holds the version served, as a start
+    /// writes its backup first.
     is_behind_published: bool,
     pub(super) lost: Option<Loss>,
 }
@@ -339,7 +343,7 @@ pub(super) async fn account(
     let delivered = published.iter().chain(signed_here).map(place).max();
     let published_at = published
         .as_ref()
-        .map(|doc| (doc.inbox().url.clone(), doc.generation()));
+        .map(|doc| (doc.inbox().url.clone(), place(doc)));
     // Of two at the same place, the published one counts.
     let backed_up = backup.as_ref().map(IdentityDoc::hash);
     let copies: Vec<IdentityDoc> = [backup, own, published].into_iter().flatten().collect();
@@ -388,9 +392,11 @@ pub(super) async fn account(
             let served = IdentityDoc::verify(&served, &identity);
             let served = served.map_err(SignerError::InvalidData)?;
             account.backed_up = backed_up == Some(served.hash());
-            account.is_behind_published = published_at.is_some_and(|(url, generation)| {
-                url == *origin && served.generation() < generation
-            });
+            let (generation, version) = place(&served);
+            account.is_behind_published = !account.backed_up
+                && published_at.is_some_and(|(url, published)| {
+                    url == *origin && generation < published.0 && version < published.1
+                });
             let went_back = Some(place(&served)) < delivered;
             if !went_back {
                 account.signer = served.body().signer;
