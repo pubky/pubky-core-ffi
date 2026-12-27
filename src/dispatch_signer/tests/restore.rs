@@ -5,7 +5,7 @@ use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
 use super::*;
 use crate::dispatch_signer::restore::{
-    finish_restored, names_of, note_restored, put_apps, restore_error, unfinished, Replaces, Signs,
+    answer, finish_restored, note_restored, put_apps, restore_error, unfinished, Replaces, Signs,
     RESTORING_NS,
 };
 
@@ -380,10 +380,21 @@ impl Enrolled {
     ) -> Vec<String> {
         assert_eq!(signer.status(), SignerStatus::Signing, "{label}");
         assert_eq!(self.named().await, signer.install_id(), "{label}");
-        let reconnect = note_restored(store, &self.identity(), &signer, &self.grants).unwrap();
+        let answer = self.answers(store, Signs::This, Some(&signer));
+        assert_eq!(answer["state"], "signing", "{label}");
         self.assert_backed_up(label).await;
         signer.close().await.unwrap();
-        reconnect
+        serde_json::from_value(answer["reconnect"].clone()).unwrap()
+    }
+
+    /// What [`dispatch_restore`] answers for `signs`.
+    fn answers(
+        &self,
+        store: &Arc<SqliteStore>,
+        signs: Signs,
+        signer: Option<&Signer>,
+    ) -> serde_json::Value {
+        answer(signs, signer, store, &self.identity(), &self.grants).unwrap()
     }
 
     /// The backup is the one of the signer's newest version, so the next restore can use it.
@@ -2154,9 +2165,13 @@ async fn a_lost_app_whose_client_id_stands_for_another_one_is_named_by_its_own_a
             );
         };
         // What the user accepts to lose.
-        let losing = async |enrolled: &Enrolled| match enrolled.key_alone(&store, None).await.1 {
-            Ok(Signs::Losing { lost, survey }) => (names_of(&enrolled.grants, &lost), survey),
-            signs => panic!("{signs:?}"),
+        let losing = async |enrolled: &Enrolled| {
+            let (here, signs) = enrolled.key_alone(&store, None).await;
+            let answer = enrolled.answers(&store, signs.unwrap(), here.as_ref());
+            assert_eq!(answer["state"], "confirm");
+            assert_eq!(answer["reconnect"], serde_json::json!([]));
+            let lost: Vec<String> = serde_json::from_value(answer["lost"].clone()).unwrap();
+            (lost, answer["survey"].as_str().unwrap().to_owned())
         };
         let (lost, survey) = losing(&enrolled).await;
         named(lost, "shown");

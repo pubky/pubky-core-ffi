@@ -127,20 +127,7 @@ pub(super) async fn restore_signer(
             confirmed.as_deref(),
         )
         .await?;
-        let answer = match (signs, &signer) {
-            (Signs::This, Some(signer)) => {
-                let reconnect = note_restored(&store, &identity, signer, &grants)?;
-                serde_json::json!({ "state": "signing", "reconnect": reconnect })
-            }
-            (Signs::Losing { lost, survey }, _) => {
-                let lost = names_of(&grants, &lost);
-                serde_json::json!({
-                    "state": "confirm", "reconnect": [], "lost": lost, "survey": survey,
-                })
-            }
-            (Signs::Other, _) => serde_json::json!({ "state": "other", "reconnect": [] }),
-            _ => serde_json::json!({ "state": "none", "reconnect": [] }),
-        };
+        let answer = answer(signs, signer.as_ref(), &store, &identity, &grants)?;
         Ok(answer.to_string())
     }
     .await;
@@ -151,6 +138,30 @@ pub(super) async fn restore_signer(
             outcome
         }
     }
+}
+
+/// What [`restore_signer`] answers when [`restore`] ended with `signs`.
+pub(super) fn answer(
+    signs: Signs,
+    signer: Option<&Signer>,
+    store: &Arc<SqliteStore>,
+    identity: &str,
+    grants: &[GrantInfo],
+) -> Result<serde_json::Value, PubkyCoreError> {
+    Ok(match (signs, signer) {
+        (Signs::This, Some(signer)) => {
+            let reconnect = note_restored(store, identity, signer, grants)?;
+            serde_json::json!({ "state": "signing", "reconnect": reconnect })
+        }
+        (Signs::Losing { lost, survey }, _) => {
+            let lost = names_of(grants, &lost);
+            serde_json::json!({
+                "state": "confirm", "reconnect": [], "lost": lost, "survey": survey,
+            })
+        }
+        (Signs::Other, _) => serde_json::json!({ "state": "other", "reconnect": [] }),
+        _ => serde_json::json!({ "state": "none", "reconnect": [] }),
+    })
 }
 
 pub(super) async fn active_grants(home: &RootHomeserver) -> Result<Vec<GrantInfo>, PubkyCoreError> {
@@ -1083,7 +1094,7 @@ fn grants_record(grant: &GrantInfo, app_id: &[u8; 16]) -> bool {
 
 /// The names of these apps, each once. Only active grants are known: an app without one has no
 /// name here.
-pub(super) fn names_of(grants: &[GrantInfo], app_ids: &[[u8; 16]]) -> Vec<String> {
+fn names_of(grants: &[GrantInfo], app_ids: &[[u8; 16]]) -> Vec<String> {
     let mut names = Vec::new();
     for name in app_ids.iter().filter_map(|app_id| name_of(grants, app_id)) {
         if !names.contains(&name) {
