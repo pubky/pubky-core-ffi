@@ -1644,6 +1644,46 @@ impl Transport for Replaced {
 }
 
 #[tokio::test]
+async fn a_start_that_arrived_elsewhere_leaves_the_device_that_signs_alone() {
+    on_runtime(async {
+        // The start of "ring" arrives at an empty Dispatch, and its backup and publication don't
+        // reach the Homeserver before the operator has the earlier Dispatch back.
+        let (mut enrolled, ring) = Enrolled::on_ring().await;
+        let generation = enrolled.generation().unwrap();
+        let before = enrolled.starts_empty();
+        let is_unsent = |path: &str| {
+            let is_file = [SIGNER_BACKUP_PATH, IDENTITY_PATH].contains(&path);
+            is_file.then_some(Failed::Unsent)
+        };
+        let env = enrolled.env(&ring, |_| None, is_unsent);
+        close_any(enrolled.tap(&ring, env).await.0).await;
+        assert_eq!(enrolled.generation(), Some(generation + 1));
+        enrolled.is_back(before);
+        let new = enrolled.store("new");
+        enrolled.tap_signs(&new, generation, "new").await;
+
+        // The backup is still owed each time the app is opened on the first device.
+        let stands = enrolled.stands();
+        for run in 1..=3 {
+            let error = enrolled.runs(&ring).await.unwrap_err();
+            assert!(error.contains(RETRY), "run {run}: {error}");
+            assert!(enrolled.stands() == stands, "run {run}");
+            assert_eq!(enrolled.runs(&new).await, Ok(0), "run {run}");
+        }
+        // Known limit: that device goes by its own start, which this Dispatch doesn't have. The
+        // way out is a fresh install.
+        let env = enrolled.scripted.env(&ring);
+        let error = enrolled.tap_fails(&ring, env, "ring").await;
+        assert!(error.contains(RESTORE), "{error}");
+        assert!(enrolled.stands() == stands);
+        let fresh = enrolled.store("fresh");
+        enrolled.tap_signs(&fresh, generation, "fresh").await;
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_start_is_not_made_again_for_an_account_that_comes_back_during_it() {
     on_runtime(async {
         for requests in 0.. {
