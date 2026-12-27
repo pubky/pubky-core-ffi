@@ -282,7 +282,11 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   removes it.
 - A first enrollment that the Dispatch didn't take answers `dispatch-pending/retry`.
   `dispatch_resume` goes on with it while the approval holds, and after that the next
-  approval does. After `first-enrollment-changed`, `first-account-present` and
+  approval does. When the next link names another Dispatch, because the first was wrong or is
+  gone, the review shows that one, and approving starts over there. As long as the approval of
+  another app waits for the first one, at most its hour, the review shows that one and nothing
+  changes. The same app on another phone counts as another one, and so does an app that asks
+  again with new keys. After `first-enrollment-changed`, `first-account-present` and
   `other-signer`, this device can only approve once the user has it take over, or once
   `dispatch_restore` brought its own signer back.
 - `dispatch_restore` sets the signer up again after `store_dir` got lost, for example
