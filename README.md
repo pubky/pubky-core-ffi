@@ -250,7 +250,8 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   `dispatch_restore`. An error without a code can clear up, as when the folder can't be
   reached.
 - `link` also means that the app and this signer are on versions that write the request
-  differently. Both sides have to move to Paykit v0.2.0-rc6 or newer together.
+  differently. Both sides have to move to Paykit v0.2.0-rc6 or newer together. An app that asks
+  to take over signing is refused with it too.
 - An approval kept after a failure that may clear up starts with
   `dispatch-pending/<code>: `, where `<code>` is `retry` or `clock` (ask the
   user to correct the device clock). `dispatch_resume` can retry delivery
@@ -373,10 +374,10 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   `confirm` before it cuts one off. Another device that signed before learns it with
   `other-signer`. After `restore`, the operator of the Dispatch has the account from before
   back. This device can't sign for that one until another device took over or signed a new
-  version, and `dispatch_take_over_signing` answers `restore` too until then. When the start
-  had got as far as the signer's backup or `identity.json`, the Dispatch takes no version
-  from anyone, and every device has that answer. Nothing is written then, so that they go on
-  once the operator has the later account back.
+  version, and `dispatch_take_over_signing` answers `restore` too until then. When the
+  Dispatch had already taken the start before that, this device keeps that answer, and once
+  the signer's backup has the start, every device has it. Nothing else is written then, so that
+  they go on once the operator has the later account back.
 - When `dispatch_resume` answers without `due` for a pubky that has a `dispatch_install_id`, this
   device signs for it, also when that run finished a take-over. Without that ID, nothing is
   left to do until the next approval. After a first approval that ended before it enrolled

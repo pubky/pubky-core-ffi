@@ -88,6 +88,8 @@ use restore::{
 
 const REQUEST_PARAM: &str = "x-pubky-dispatch-request";
 const ORIGIN_PARAM: &str = "x-pubky-dispatch-origin";
+/// The key an app adds when it asks to take over signing (Dispatch wire 3.10.1).
+const HANDOVER_PARAM: &str = "x-pubky-dispatch-handover-key";
 /// Before the App ID of an app that no client ID is known for ([`unnamed_app`]).
 const UNNAMED_APP: &str = "dispatch-app:";
 /// The longest app request in a link: two keys, a signature and the most scopes of the longest form,
@@ -2278,6 +2280,13 @@ impl EnrollmentRequest {
         }
         let encoded = unique_query(&url, REQUEST_PARAM)?
             .ok_or_else(|| validation("the request carries no Dispatch app request"))?;
+        // The review shows no hand-over, so none is approved.
+        if unique_query(&url, HANDOVER_PARAM)?.is_some() {
+            return Err(refused(
+                REFUSED_LINK,
+                "this signer hands signing over to no app",
+            ));
+        }
         let origin = unique_query(&url, ORIGIN_PARAM)?;
         if let Some(origin) = &origin {
             if !reachable_origin(origin) {
@@ -2405,6 +2414,8 @@ fn read_app_request(text: &str, auth: &AuthRequest) -> Option<SignedDoc> {
         client_key: auth.client_key,
         caps: auth.caps.clone(),
         secret_hash: auth.secret_hash(),
+        // A link that carries one is refused before this.
+        handover_key: None,
     };
     Some(SignedDoc::from_parts(&body.to_json().ok()?, &signature))
 }
@@ -4444,6 +4455,28 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_asks_to_take_over_signing_is_refused() {
+        use pubky_dispatch_client::approval::ApprovalLink;
+
+        let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        let (link, _) = app_link(&keys, "to.bitkit", &["paykit_pay", "paykit_contacts"]);
+        let mut body = EnrollmentRequest::parse(&link)
+            .unwrap()
+            .app_request
+            .body()
+            .clone();
+        let other = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
+        body.handover_key = Some(other.bundle_public());
+        let request = AppRequest::sign(&keys, body).unwrap();
+        let grant = &link[..link.find("&x-pubky-dispatch-").unwrap()];
+        let signed = serde_json::to_vec(request.signed()).unwrap();
+        let asks = ApprovalLink::attach(grant, &signed, Some("https://dispatch.example")).unwrap();
+        assert!(asks.contains(HANDOVER_PARAM), "{asks}");
+        let error = EnrollmentRequest::parse(&asks).err().unwrap().to_string();
+        assert!(error.contains("dispatch-refused/link: "), "{error}");
+    }
+
+    #[test]
     fn a_request_for_further_paths_is_refused() {
         let keys = pubky_dispatch_core::keys::AppKeys::generate().unwrap();
         let scopes = ["paykit_pay", "paykit_contacts"];
@@ -6369,6 +6402,10 @@ mod tests {
             first: &'a FirstSend,
         ) -> BoxFuture<'a, Result<Response, TransportError>> {
             self.dispatch.send_before(request, first)
+        }
+
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.dispatch.sleep(ms)
         }
     }
 
