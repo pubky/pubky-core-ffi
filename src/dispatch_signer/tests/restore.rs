@@ -173,6 +173,27 @@ impl Enrolled {
         app_id
     }
 
+    /// [`Enrolled::connect`] by a signer that takes any client ID.
+    async fn connect_named(&mut self, client_id: &str) -> [u8; 16] {
+        let keys = AppKeys::generate().unwrap();
+        let app_id = keys.app_id_bytes();
+        let auth = AuthRequest {
+            client_id: client_id.into(),
+            client_key: Keypair::random().public_key().to_bytes(),
+            caps: format!("{}:rw", app_record_path(&app_id)),
+            secret: [5; 32],
+        };
+        let scopes = ["paykit_pay", "paykit_contacts"].map(String::from);
+        let body = AppRequestBody::new(&keys, scopes.to_vec(), &auth);
+        let request = AppRequest::sign(&keys, body).unwrap();
+        let review = self.first.review(request.signed(), &auth).unwrap();
+        self.first.approve(review).await.unwrap();
+        self.first.resume().await.unwrap();
+        join(&self.scripted.dispatch, &keys, &self.first);
+        self.grants.push(grant_of(client_id, &app_id));
+        app_id
+    }
+
     /// The signer that `store` holds.
     pub(super) async fn open(&self, store: &Arc<SqliteStore>) -> Result<Signer, SignerError> {
         let env = self.scripted.env(store);
@@ -334,6 +355,19 @@ impl Enrolled {
     /// Restore on `store`, which signs then. Returns the clients to connect again.
     pub(super) async fn restored(&self, store: &Arc<SqliteStore>, label: &str) -> Vec<String> {
         let (signer, signs) = self.restore(store, |_| None, |_| None).await;
+        assert_eq!(signs.unwrap(), Signs::This, "{label}");
+        self.signs(store, signer.unwrap(), label).await
+    }
+
+    /// [`Enrolled::restored`] with nothing but the key, while the Dispatch shows every certificate:
+    /// no app is lost, but the signer doesn't know the client IDs they were approved for.
+    async fn restored_by_the_key(&self, store: &Arc<SqliteStore>, label: &str) -> Vec<String> {
+        for cert in self.first.certificates().unwrap() {
+            let shown = serde_json::to_value(cert.signed()).unwrap();
+            let dispatch = &self.scripted.dispatch;
+            dispatch.show_listed_cert(cert.app_id(), shown);
+        }
+        let (signer, signs) = self.key_alone(store, None).await;
         assert_eq!(signs.unwrap(), Signs::This, "{label}");
         self.signs(store, signer.unwrap(), label).await
     }
@@ -2062,6 +2096,47 @@ async fn a_signed_approval_goes_on_only_while_this_install_signs_for_its_app() {
     }
 }
 
+/// The backup names the client ID it was approved for.
+#[tokio::test]
+async fn an_app_without_a_grant_keeps_its_client_id_after_a_restore() {
+    let mut enrolled = Enrolled::new(false).await;
+    let store = enrolled.store("after");
+    enrolled.grants.clear();
+    assert!(enrolled.restored(&store, "no grant").await.is_empty());
+    assert_eq!(enrolled.lists("after"), ["to.bitkit"]);
+    assert!(enrolled.revokes(&store, "to.bitkit").await.unwrap());
+    enrolled.assert_removed(&enrolled.app_id, "by its client ID");
+    assert!(enrolled.lists("after").is_empty());
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn an_app_whose_client_id_stands_for_another_one_is_listed_by_its_own_app_id() {
+    // The Homeserver's grant names that client ID, or the backup alone does.
+    for granted in [true, false] {
+        let mut enrolled = Enrolled::new(false).await;
+        let store = enrolled.store("after");
+        let first_by_id = unnamed_app(&enrolled.app_id);
+        let other = enrolled.connect_named(&first_by_id).await;
+        if !granted {
+            enrolled.grants.clear();
+        }
+        assert!(enrolled.restored(&store, "named").await.is_empty());
+        let other_by_id = unnamed_app(&other);
+        let mut listed = enrolled.lists("after");
+        listed.sort();
+        assert_eq!(listed, [other_by_id.as_str(), "to.bitkit"], "{granted}");
+
+        assert!(enrolled.revokes(&store, &first_by_id).await.unwrap());
+        enrolled.assert_removed(&enrolled.app_id, "by its App ID");
+        assert_eq!(enrolled.lists("after"), [other_by_id.as_str()], "{granted}");
+        assert!(!enrolled.scripted.dispatch.app(&other).departed);
+        assert!(enrolled.revokes(&store, &other_by_id).await.unwrap());
+        enrolled.assert_removed(&other, "by its App ID");
+        enrolled.end().await;
+    }
+}
+
 #[tokio::test]
 async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_restore() {
     let mut enrolled = Enrolled::new(false).await;
@@ -2072,7 +2147,10 @@ async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_rest
     // The user disconnected one offline, and that install was lost before it told the Dispatch. The
     // other hasn't used its approval yet.
     let grants = std::mem::take(&mut enrolled.grants);
-    assert!(enrolled.restored(&store, "lost").await.is_empty());
+    assert!(enrolled
+        .restored_by_the_key(&store, "lost")
+        .await
+        .is_empty());
     let mut listed = enrolled.lists("after");
     listed.sort();
     let mut expected = [by_id.clone(), later_by_id.clone()];
@@ -2124,7 +2202,10 @@ async fn an_app_is_revoked_although_nobody_can_say_whose_another_one_is() {
     let later = enrolled.connect("later.example").await;
     let known = |grant: &GrantInfo| grant.client_id == "later.example";
     enrolled.grants.retain(known);
-    assert!(enrolled.restored(&store, "one unnamed").await.is_empty());
+    assert!(enrolled
+        .restored_by_the_key(&store, "one unnamed")
+        .await
+        .is_empty());
     let by_id = format!("dispatch-app:{}", zbase32_encode(&enrolled.app_id));
 
     let env = enrolled.scripted.env(&store);
@@ -2149,7 +2230,10 @@ async fn an_app_known_by_its_app_id_is_revoked_by_its_client_id_too_and_the_othe
         let (store, identity) = (enrolled.store("after"), enrolled.identity());
         let by_id = format!("dispatch-app:{}", zbase32_encode(&enrolled.app_id));
         let grants = std::mem::take(&mut enrolled.grants);
-        assert!(enrolled.restored(&store, "late").await.is_empty());
+        assert!(enrolled
+            .restored_by_the_key(&store, "late")
+            .await
+            .is_empty());
         enrolled.grants = grants;
         // Another client is told apart by its grants, and nothing is recorded for it.
         assert!(!enrolled.revokes(&store, "copies.the.path").await.unwrap());
@@ -2179,7 +2263,10 @@ async fn an_app_known_by_its_app_id_gets_the_client_id_that_the_host_learned() {
     let (first, second) = (enrolled.app_id, enrolled.connect("to.bitkit").await);
     let by_id = |app_id: &[u8; 16]| format!("dispatch-app:{}", zbase32_encode(app_id));
     enrolled.grants.clear();
-    assert!(enrolled.restored(&store, "no grants").await.is_empty());
+    assert!(enrolled
+        .restored_by_the_key(&store, "no grants")
+        .await
+        .is_empty());
     let mut expected = [by_id(&first), by_id(&second)];
     expected.sort();
     let listed = || {
@@ -2231,7 +2318,10 @@ async fn naming_during_a_revocation() {
     let shop = enrolled.connect("shop.example").await;
     let club = enrolled.connect("club.example").await;
     let grants = std::mem::replace(&mut enrolled.grants, known);
-    assert!(enrolled.restored(&store, "one grant").await.is_empty());
+    assert!(enrolled
+        .restored_by_the_key(&store, "one grant")
+        .await
+        .is_empty());
     let clients = |app_id: &[u8; 16]| clients_of(&store, &identity, app_id).unwrap();
     let unreachable = || Fault::Unreachable {
         path: "/revoke".into(),

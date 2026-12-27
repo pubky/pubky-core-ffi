@@ -922,8 +922,9 @@ async fn carry_out(
 }
 
 /// Note what approvals and revocations on this device would have noted: the enrollment, and the App
-/// IDs of each client, or an app by its App ID alone when no grant names it. Returns the clients
-/// whose app a recovery with the key alone revoked, until the user connects them again.
+/// IDs of each client, or an app by its App ID alone when neither a grant nor the signer names its
+/// client. A client ID in the form of [`unnamed_app`] names none: it could be another app's. Returns
+/// the clients whose app a recovery with the key alone revoked, until the user connects them again.
 pub(super) fn note_restored(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -945,7 +946,15 @@ pub(super) fn note_restored(
             let approved = cert.issued_at() / 1000;
             first_granted(grants, app_id, approved..=approved + PENDING_TTL_SECS)
         });
-        for client_id in owner(grants, app_id).into_iter().chain(renewed) {
+        let known = app
+            .client_id
+            .as_deref()
+            .filter(|id| !id.starts_with(UNNAMED_APP));
+        for client_id in owner(grants, app_id)
+            .into_iter()
+            .chain(renewed)
+            .chain(known)
+        {
             remember_app(store, identity, client_id, *app_id)?;
         }
         if clients_of(store, identity, app_id)?.is_empty() {
@@ -1053,6 +1062,7 @@ fn first_granted<'a>(
         .filter(|grant| issued.contains(&grant.issued_at) && grants_record(grant, app_id))
         .min_by_key(|grant| grant.issued_at)
         .map(|grant| grant.client_id.as_str())
+        .filter(|client_id| !client_id.starts_with(UNNAMED_APP))
 }
 
 /// Whether `grant` lets its client write the app's record.

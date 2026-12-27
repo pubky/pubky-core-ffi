@@ -316,12 +316,14 @@ enrollment carried by a Pubky Auth link (Paykit). Their doc comments in
   changed meanwhile, the answer is `confirm` again. Afterwards `reconnect` names the apps
   that the user has to connect again, also when another app of the same client ID stays
   connected. Apps are found by their active Homeserver grants: one
-  without a grant is revoked too, and neither list can name it. One that stays connected
-  without a grant is in `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later
-  approval, `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
+  without a grant is revoked too, and neither list can name it. For one that stays connected,
+  the backup has the client ID as well. Without a grant or a usable backup, the app is in
+  `dispatch_enrolled_apps` as `dispatch-app:<App ID>`, until a later approval,
+  `dispatch_restore` or `dispatch_take_over_signing` learns its client ID.
   `dispatch_revoke_app` takes that entry in place of a client ID, also after that. When the
   app gets a grant meanwhile, `dispatch_revoke_app` with its client ID finds it as well. An app
-  whose own client ID starts with `dispatch-app:` is refused with `link`.
+  whose own client ID starts with `dispatch-app:` is refused with `link`, and one that another
+  signer approved is listed by its own App ID.
 - An approval never replaces another app of the same client ID: the user can have the app on two
   phones. `dispatch_revoke_app` with the client ID revokes both, and with `dispatch-app:<App ID>`,
   the `app_id` of the review, that one alone.

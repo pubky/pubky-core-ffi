@@ -863,10 +863,11 @@ pub fn dispatch_app_enrolled(
 /// yet. One that left by itself, as when the user unlinked the pubky in it, is listed until the next
 /// [`dispatch_resume`]. Needs no secret key. An empty `store_key` means no store yet.
 ///
-/// A restore or take-over learns an app's client ID from its active Homeserver grant. Without one,
-/// as when the user disconnected the app while the Dispatch couldn't be reached, the app is listed
-/// as `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client
-/// ID, also once the client ID is known.
+/// A restore or take-over learns an app's client ID from its active Homeserver grant or from the
+/// signer's backup. Without either, as when the user disconnected the app while the Dispatch
+/// couldn't be reached and the backup is gone, the app is listed as
+/// `dispatch-app:<App ID in z-base-32>`, and [`dispatch_revoke_app`] takes that like a client ID,
+/// also once the client ID is known.
 #[uniffi::export]
 pub fn dispatch_enrolled_apps(
     public_key: String,
