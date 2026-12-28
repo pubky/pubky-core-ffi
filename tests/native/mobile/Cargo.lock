@@ -3039,8 +3039,8 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc11"
-source = "git+https://github.com/pubky/paykit-rs?tag=v0.2.0-rc11#1537cabd0edc08ee2e835c4ea88e58c34d9d5aef"
+version = "0.2.0-rc13"
+source = "git+https://github.com/pubky/paykit-rs?tag=v0.2.0-rc13#0a2a5df22fe6e144bc33751222499301262401cf"
 dependencies = [
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
@@ -3504,7 +3504,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
 dependencies = [
  "blake3",
  "bytes",
@@ -3532,7 +3532,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3551,7 +3551,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -3564,7 +3564,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-store-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=755109b15c714f5849c176344bd854bb411c18e7#755109b15c714f5849c176344bd854bb411c18e7"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",

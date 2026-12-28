@@ -43,8 +43,8 @@ pub(super) struct Account {
     pub(super) origin: String,
     /// The install that signed the version served, or the newest one of a lost account.
     pub(super) signer: [u8; 16],
-    /// The generation of the newest version.
-    pub(super) generation: u64,
+    /// The [`place`] of the newest version.
+    pub(super) newest: (u64, u64),
     /// The version served, if any is.
     served: Option<IdentityDoc>,
     /// When the account at the Dispatch was created.
@@ -53,6 +53,16 @@ pub(super) struct Account {
     has_new_key: bool,
     /// Whether the signer's backup holds that version.
     pub(super) backed_up: bool,
+    /// Whether it is before the published copy, which names this Dispatch, and of an earlier
+    /// generation. A version is published once the Dispatch took it, so its operator went back
+    /// behind a start.
+    ///
+    /// Neither the backup nor this install's records say that: a start can be in them that the
+    /// Dispatch never had, or that another one had, while the account goes on without it. A start
+    /// can also be published late, once the account is back. So it isn't said either once a later
+    /// version was signed for that one, or while the backup holds the version served, as a start
+    /// writes its backup first.
+    is_behind_published: bool,
     pub(super) lost: Option<Loss>,
 }
 
@@ -65,11 +75,12 @@ pub(super) enum Loss {
 }
 
 impl Account {
-    /// Whether the Dispatch has the account from before a start that was signed since. It takes no
-    /// other start then: one goes on from the generation served, and that one is used.
+    /// Whether the Dispatch has the account from before a start that was signed since and that is
+    /// not published. Another device may sign for that account.
     pub(super) fn is_before_start(&self) -> bool {
         let served = self.served.as_ref();
-        served.is_some_and(|served| served.generation() < self.generation)
+        !self.is_behind_published
+            && served.is_some_and(|served| served.generation() < self.newest.0)
     }
 
     /// Whether the Dispatch has the account from before the start that `signer` has under way, and
@@ -185,6 +196,13 @@ pub(super) fn lost_for_good(error: &ClientError) -> bool {
     }
 }
 
+/// Whether the Dispatch went back behind the start that is published
+/// ([`Account::is_behind_published`]). Without an answer nothing says so.
+pub(super) async fn went_back(signer: &Signer, env: &SignerEnv, keypair: &Keypair) -> bool {
+    let account = account(Some(signer), env, keypair).await;
+    account.is_ok_and(|account| account.is_some_and(|account| account.is_behind_published))
+}
+
 /// Whether `signer` started the account again and its Dispatch hasn't taken that yet.
 pub(super) fn is_starting(signer: &Signer) -> bool {
     matches!(signer.status(), SignerStatus::Recovering { .. })
@@ -195,7 +213,7 @@ pub(super) fn is_starting(signer: &Signer) -> bool {
 ///
 /// The start isn't for that account. The Dispatch refuses it, or takes it in the place of what was
 /// signed since. So nothing is sent, and this install waits until another one signs a version for
-/// the account that is back.
+/// the account that is back, or until the user starts it once more if a start is published.
 pub(super) async fn go_on_with_start(
     signer: &mut Signer,
     env: &SignerEnv,
@@ -212,6 +230,7 @@ pub(super) async fn go_on_with_start(
     if account.is_back(signer, store)? {
         let code = match account.is_replaced(signer)? {
             true => REFUSED_OTHER_SIGNER,
+            false if account.is_behind_published => REFUSED_ACCOUNT_LOST,
             false => REFUSED_RESTORE,
         };
         let why = "the Dispatch has the account from before its start back";
@@ -322,6 +341,9 @@ pub(super) async fn account(
         here.is_some_and(|here| here.install_id() == signer)
     });
     let delivered = published.iter().chain(signed_here).map(place).max();
+    let published_at = published
+        .as_ref()
+        .map(|doc| (doc.inbox().url.clone(), place(doc)));
     // Of two at the same place, the published one counts.
     let backed_up = backup.as_ref().map(IdentityDoc::hash);
     let copies: Vec<IdentityDoc> = [backup, own, published].into_iter().flatten().collect();
@@ -332,11 +354,12 @@ pub(super) async fn account(
     let mut account = Account {
         origin: origin.clone(),
         signer: newest.body().signer,
-        generation: newest.generation(),
+        newest: place(newest),
         served: None,
         created: None,
         has_new_key: false,
         backed_up: false,
+        is_behind_published: false,
         lost: Some(Loss::ForGood),
     };
 
@@ -369,6 +392,11 @@ pub(super) async fn account(
             let served = IdentityDoc::verify(&served, &identity);
             let served = served.map_err(SignerError::InvalidData)?;
             account.backed_up = backed_up == Some(served.hash());
+            let (generation, version) = place(&served);
+            account.is_behind_published = !account.backed_up
+                && published_at.is_some_and(|(url, published)| {
+                    url == *origin && generation < published.0 && version < published.1
+                });
             let went_back = Some(place(&served)) < delivered;
             if !went_back {
                 account.signer = served.body().signer;

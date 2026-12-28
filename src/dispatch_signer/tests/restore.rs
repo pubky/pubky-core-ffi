@@ -5,7 +5,7 @@ use pubky_dispatch_signer::{Alert, BackupFound, KeyRecoveryStop};
 
 use super::*;
 use crate::dispatch_signer::restore::{
-    finish_restored, note_restored, put_apps, restore_error, unfinished, Replaces, Signs,
+    answer, finish_restored, note_restored, put_apps, restore_error, unfinished, Replaces, Signs,
     RESTORING_NS,
 };
 
@@ -380,10 +380,21 @@ impl Enrolled {
     ) -> Vec<String> {
         assert_eq!(signer.status(), SignerStatus::Signing, "{label}");
         assert_eq!(self.named().await, signer.install_id(), "{label}");
-        let reconnect = note_restored(store, &self.identity(), &signer, &self.grants).unwrap();
+        let answer = self.answers(store, Signs::This, Some(&signer));
+        assert_eq!(answer["state"], "signing", "{label}");
         self.assert_backed_up(label).await;
         signer.close().await.unwrap();
-        reconnect
+        serde_json::from_value(answer["reconnect"].clone()).unwrap()
+    }
+
+    /// What [`dispatch_restore`] answers for `signs`.
+    fn answers(
+        &self,
+        store: &Arc<SqliteStore>,
+        signs: Signs,
+        signer: Option<&Signer>,
+    ) -> serde_json::Value {
+        answer(signs, signer, store, &self.identity(), &self.grants).unwrap()
     }
 
     /// The backup is the one of the signer's newest version, so the next restore can use it.
@@ -2138,6 +2149,52 @@ async fn an_app_whose_client_id_stands_for_another_one_is_listed_by_its_own_app_
 }
 
 #[tokio::test]
+async fn a_lost_app_whose_client_id_stands_for_another_one_is_named_by_its_own_app_id() {
+    on_runtime(async {
+        let mut enrolled = Enrolled::new(false).await;
+        let store = enrolled.store("after");
+        let other = enrolled.connect_named(&unnamed_app(&enrolled.app_id)).await;
+        let dispatch = &enrolled.scripted.dispatch;
+        dispatch.show_listed_cert(other, serde_json::Value::Null);
+        let named = |mut names: Vec<String>, label: &str| {
+            names.sort();
+            assert_eq!(
+                names,
+                [unnamed_app(&other).as_str(), "to.bitkit"],
+                "{label}"
+            );
+        };
+        // What the user accepts to lose.
+        let losing = async |enrolled: &Enrolled| {
+            let (here, signs) = enrolled.key_alone(&store, None).await;
+            let answer = enrolled.answers(&store, signs.unwrap(), here.as_ref());
+            assert_eq!(answer["state"], "confirm");
+            assert_eq!(answer["reconnect"], serde_json::json!([]));
+            let lost: Vec<String> = serde_json::from_value(answer["lost"].clone()).unwrap();
+            (lost, answer["survey"].as_str().unwrap().to_owned())
+        };
+        let (lost, survey) = losing(&enrolled).await;
+        named(lost, "shown");
+        let its_grant = enrolled.grants.pop().unwrap();
+        let (lost, without) = losing(&enrolled).await;
+        assert_eq!(lost, ["to.bitkit"]);
+        assert_ne!(survey, without);
+        enrolled.grants.push(its_grant);
+
+        let (signer, signs) = enrolled.key_alone(&store, Some(&survey)).await;
+        assert_eq!(signs.unwrap(), Signs::This);
+        let reconnect = enrolled.signs(&store, signer.unwrap(), "lost").await;
+        named(reconnect, "lost");
+        named(enrolled.restored(&store, "again").await, "again");
+        // Until the user removes it.
+        enrolled.grants.pop();
+        assert_eq!(enrolled.restored(&store, "removed").await, ["to.bitkit"]);
+        enrolled.end().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_app_without_a_grant_is_listed_and_revoked_by_its_app_id_after_a_restore() {
     let mut enrolled = Enrolled::new(false).await;
     let (store, identity) = (enrolled.store("after"), enrolled.identity());
@@ -2219,6 +2276,35 @@ async fn an_app_is_revoked_although_nobody_can_say_whose_another_one_is() {
     assert!(!error.contains("dispatch-"), "{error}");
     assert!(!enrolled.revokes(&store, "later.example").await.unwrap());
     assert_eq!(enrolled.lists("after"), [by_id.as_str()]);
+    enrolled.end().await;
+}
+
+#[tokio::test]
+async fn a_revocation_that_is_refused_says_first_when_an_app_is_not_known() {
+    let mut enrolled = Enrolled::new(false).await;
+    let (store, there) = (enrolled.store("after"), enrolled.store("there"));
+    enrolled.connect("later.example").await;
+    let known = |grant: &GrantInfo| grant.client_id == "later.example";
+    enrolled.grants.retain(known);
+    let label = "one unnamed";
+    assert!(enrolled.restored_by_the_key(&store, label).await.is_empty());
+    let other = enrolled.scripted.take_over(&there, &enrolled.keypair).await;
+
+    let env = enrolled.scripted.env(&store);
+    let failing = || std::future::ready(Err(validation("offline")));
+    let (keypair, pieces) = (&enrolled.keypair, &mut Vec::new());
+    let revoked = revoke_app(env, &store, keypair, "later.example", failing, pieces).await;
+    let error = revoked.unwrap_err().to_string();
+    assert!(
+        error.contains("the client's apps aren't known: "),
+        "{error}"
+    );
+    assert!(!error.contains("dispatch-"), "{error}");
+    let revoked = enrolled.revokes(&store, "later.example").await;
+    let error = revoked.unwrap_err().to_string();
+    assert!(error.contains("dispatch-refused/other-signer: "), "{error}");
+    assert!(revoking(&store, &enrolled.identity(), "later.example").unwrap());
+    other.close().await.unwrap();
     enrolled.end().await;
 }
 

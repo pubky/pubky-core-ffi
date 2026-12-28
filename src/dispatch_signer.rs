@@ -79,7 +79,7 @@ use crate::{
 };
 
 mod account_loss;
-use account_loss::{is_starting, lost_for_good};
+use account_loss::{is_starting, lost_for_good, went_back};
 mod restore;
 use restore::{
     active_grants, apps_of, finish_restored, keep_lost, restore_signer, restoring, unfinished,
@@ -169,19 +169,20 @@ pub const REFUSED_LABEL_TAKEN: &str = "label-taken";
 /// that file: the user goes on there, or removes the file if no other install signs. An alarm, about
 /// a copy of `identity.json` that contradicts the records, is cleared by the user's
 /// [`dispatch_take_over_signing`], or [`dispatch_restore`] with `start_again`. Also when
-/// the operator of the Dispatch has an account back that this device was starting again: another
-/// install takes over or signs a new version first.
+/// the operator of the Dispatch has an account back that was started again, and that start is not
+/// published: another install takes over or signs a new version first.
 ///
 /// From [`dispatch_restore`] and [`dispatch_take_over_signing`] also: the records are in the middle
 /// of another step, or the Dispatch needs a newer signer or doesn't serve the account as the signed
 /// copies say. A Dispatch that is busy or fails for a moment can give the same answer, so let the
 /// user try again later all the same.
 pub const REFUSED_RESTORE: &str = "restore";
-/// The identity's Dispatch lost its account for good, or went back to an earlier version of it.
-/// Until the user has this device or another one start it again ([`dispatch_take_over_signing`], or
-/// [`dispatch_restore`] with `start_again`), nothing can be signed for the identity. The same call
-/// answers `dispatch-pending/retry` in an outage, and while the operator of the Dispatch may still
-/// bring the account back.
+/// The identity's Dispatch lost its account for good, or went back to an earlier version of it,
+/// also to one from before a start that is published in `identity.json`. Until the user has this
+/// device or another one start it again ([`dispatch_take_over_signing`], or [`dispatch_restore`]
+/// with `start_again`), nothing can be signed for the identity. The same call answers
+/// `dispatch-pending/retry` in an outage, and while the operator of the Dispatch may still bring
+/// the account back.
 pub const REFUSED_ACCOUNT_LOST: &str = "account-lost";
 /// The store in `store_dir` can't be read with `store_key`: it was made with another key, or it is
 /// damaged. It stays so. With an empty folder and a new key, [`dispatch_restore`] sets the signer up
@@ -201,6 +202,9 @@ pub const PENDING_RETRY: &str = "retry";
 pub const PENDING_CLOCK: &str = "clock";
 /// The relay may have the grant. Check the requesting app before starting a new sign-in.
 pub const PENDING_UNCONFIRMED: &str = "unconfirmed";
+/// What follows [`PENDING_RETRY`] when the Dispatch has another account of the identity than the one
+/// that the signer has, created at another time.
+const OTHER_ACCOUNT: &str = "another account";
 /// The client ID of the root session the signer writes its Homeserver files with.
 const SIGNER_CLIENT_ID: &str = "pubky.ring.dispatch-signer";
 
@@ -613,9 +617,37 @@ async fn resume_signer(
             true => drop_unsent(signer, store, identity, pieces),
             false => Ok(()),
         },
-        _ => resume_open(signer, keypair, store, identity, tried, pieces).await,
+        _ => {
+            let resumed = resume_open(signer, keypair, store, identity, tried, pieces).await;
+            match &resumed {
+                Err(error) if is_lost_behind(signer, env, keypair, error).await => {
+                    drop_unsent(signer, store, identity, pieces)?;
+                    Err(lost_behind())
+                }
+                _ => resumed,
+            }
+        }
     };
     resumed.and(restored)
+}
+
+/// Whether the signer failed with `error` because its Dispatch went back behind a start of the
+/// account that is published. Nothing goes on until the user starts it again.
+async fn is_lost_behind(
+    signer: &Signer,
+    env: &SignerEnv,
+    keypair: &Keypair,
+    error: &PubkyCoreError,
+) -> bool {
+    let is_other = matches!(error, PubkyCoreError::State { details }
+        if details.starts_with(&format!("dispatch-pending/{PENDING_RETRY}: {OTHER_ACCOUNT}: ")));
+    // On the heap, as it is rarely needed.
+    is_other && Box::pin(went_back(signer, env, keypair)).await
+}
+
+fn lost_behind() -> PubkyCoreError {
+    let why = "the Dispatch has the account from before it started again";
+    refused(REFUSED_ACCOUNT_LOST, why)
 }
 
 /// An approval that [`resume_open`] tried to finish, by its request: delivered, or why it wasn't.
@@ -635,7 +667,7 @@ fn open_approvals(
             Some((EnrollmentRequest::read(&kept.url).ok()?, kept))
         })
         .collect();
-    kept.sort_by_key(|(_, kept)| kept.saved_at);
+    kept.sort_by_key(|(_, kept)| kept.place());
     let app_id = |request: &EnrollmentRequest| request.app_request.body().app_id;
     let newest = kept
         .iter()
@@ -726,7 +758,8 @@ fn outcome_of(
 ///
 /// An app is known by its active Homeserver grant. One without a grant is revoked all the same, but
 /// `lost` and `reconnect` can't name it: both can be shorter than what is lost, or empty. One that
-/// stays connected without a grant is in [`dispatch_enrolled_apps`] by its App ID.
+/// stays connected without a grant is in [`dispatch_enrolled_apps`] by its App ID. An app whose
+/// client ID starts with `dispatch-app:` is named by its own App ID in all three.
 ///
 /// An account that this install or `remembered` signed for and its Dispatch lost is refused with
 /// [`REFUSED_ACCOUNT_LOST`]. With `start_again`, for a user who asked to have this device set up
@@ -774,8 +807,9 @@ pub fn dispatch_restore(
 /// [`dispatch_resume`] finishes it. Only one that can't end any more is replaced by another, as
 /// when the Dispatch lost the account once more. When another device started it first, its apps are
 /// connected again, so the answer is `confirm` before one is cut off. Once the operator of the
-/// Dispatch has the account from before back, the start can't end either: nothing is written, and
-/// the answer is [`REFUSED_RESTORE`] until another install took over or signed a new version.
+/// Dispatch has the account from before back, the start can't end either. When it is published in
+/// `identity.json`, this starts the account once more. Otherwise nothing is written, and the answer
+/// is [`REFUSED_RESTORE`] until another install took over or signed a new version.
 #[uniffi::export(default(confirmed = None))]
 pub fn dispatch_take_over_signing(
     secret_key: String,
@@ -951,14 +985,16 @@ pub fn dispatch_name_app(
 /// Revoke at the identity's Dispatch every enrollment an approval on this device gave the app
 /// `client_id` (Dispatch spec 12.2), once the user confirmed revoking its access. Returns
 /// whether there was one. A revocation cut short goes on at [`dispatch_resume`]. So does one
-/// refused with [`REFUSED_OTHER_SIGNER`], should this install sign for the identity again: until
-/// then the app stays enrolled, and the user revokes it where the identity is managed.
+/// refused with [`REFUSED_OTHER_SIGNER`] or [`REFUSED_RESTORE`], should this install sign for the
+/// identity again: until then the app stays enrolled, and the user revokes it where the identity is
+/// managed.
 ///
 /// While the account is lost ([`REFUSED_ACCOUNT_LOST`]), the revocation is kept and answers
 /// `dispatch-pending/retry`: it goes through once the account started again.
 ///
 /// Revoke the app's Homeserver grants only after a result or a `dispatch-pending` error. After any
-/// other error nothing may be kept, and an unfinished restore needs the grants to know the app.
+/// other error nothing may be kept, and an unfinished restore needs the grants to know the app. When
+/// they are needed for that and can't be read, the error has no code, also when the signer refused.
 #[uniffi::export]
 pub fn dispatch_revoke_app(
     client_id: String,
@@ -1011,10 +1047,8 @@ async fn revoke_app<G: std::future::Future<Output = Result<Vec<GrantInfo>, Pubky
         }
     };
     let outcome = revoke_found(env, store, keypair, client_id, &revoked, grants, pieces).await;
-    match unknown {
-        Some(unknown) if !outcome.as_ref().is_err_and(is_refusal) => Err(unknown),
-        _ => outcome,
-    }
+    // Also when the signer refused: after some refusals the host takes the grants away.
+    unknown.map_or(outcome, Err)
 }
 
 /// The rest of [`revoke_app`], with the revocation kept for the App IDs `revoked`.
@@ -1299,7 +1333,7 @@ fn confirmed_elsewhere(
     let live = |kept: &Pending| kept.grant == GrantDelivery::Unsent && kept.is_live(now);
     let kept = pending(store, identity)?.into_iter();
     let kept = kept.filter_map(|(_, kept)| kept.filter(live));
-    let Some(kept) = kept.max_by_key(|kept| kept.saved_at) else {
+    let Some(kept) = kept.max_by_key(Pending::place) else {
         return Ok(None);
     };
     // One that doesn't read, or whose app the user revoked, is dropped with the rest.
@@ -1321,8 +1355,9 @@ fn has_signed(signer: &Signer) -> Result<bool, SignerError> {
 }
 
 /// The kept approval a first enrollment goes on for: within its hour, of an app the user didn't
-/// revoke, at the Dispatch its review showed, which is the one `signer` was created for. Those
-/// that no longer can are dropped, and the reason is added to `tried`.
+/// revoke, at the Dispatch its review showed, which is the one `signer` was created for. Of several,
+/// the one that the user confirmed last. Those that no longer can are dropped, and the reason is
+/// added to `tried`.
 fn first_to_enroll(
     store: &Arc<SqliteStore>,
     identity: &str,
@@ -1331,6 +1366,7 @@ fn first_to_enroll(
     pieces: &mut Abandoned,
 ) -> Result<Option<(EnrollmentRequest, Pending)>, PubkyCoreError> {
     let mut first = None;
+    let mut last = None;
     for (hash, kept) in pending(store, identity)? {
         // Another call created the signer meanwhile, and the app may have its grant.
         if kept
@@ -1379,7 +1415,8 @@ fn first_to_enroll(
                 let error = signer.map_or_else(holds_no_more, |_| enrolled_elsewhere());
                 tried.push((hash, Err(error)));
             }
-        } else if first.is_none() {
+        } else if let Some(kept) = kept.filter(|kept| Some(kept.place()) > last) {
+            last = Some(kept.place());
             first = Some(request);
         }
     }
@@ -1422,7 +1459,19 @@ async fn approve_after_restore(
             return restored;
         }
     }
-    approve_open(signer, keypair, store, identity, request, shown, pieces).await
+    let approved = approve_open(signer, keypair, store, identity, request, shown, pieces).await;
+    match &approved {
+        Err(error) if is_lost_behind(signer, env, keypair, error).await => {}
+        _ => return approved,
+    }
+    let kept = kept_approval(store, identity, &request.hash).map_err(pending_error)?;
+    let Some(kept) = kept.filter(|kept| kept.grant == GrantDelivery::Unsent) else {
+        return approved;
+    };
+    kept.retire_claim(store, identity, request, pieces)
+        .map_err(pending_error)?;
+    forget_unsigned(signer, store, identity, request)?;
+    Err(lost_behind())
 }
 
 async fn approve_open(
@@ -1451,6 +1500,7 @@ async fn approve_open(
     // user, here again, confirms it afresh.
     let mut kept = Pending::confirmed(&request.url);
     kept.saved_at = earlier.saved_at;
+    kept.order = earlier.order;
     kept.renews_shown = earlier.renews_shown;
     kept.renews_certificate_shown = earlier.renews_certificate_shown.clone();
     kept.origin_shown = earlier.origin_shown.clone();
@@ -3003,6 +3053,10 @@ struct SavedClaim {
 struct Pending {
     /// When the user confirmed it, Unix seconds.
     saved_at: u64,
+    /// Higher than that of each approval confirmed before it, also when the clock was set back in
+    /// between. 0 for one kept by an earlier version.
+    #[serde(default)]
+    order: u64,
     /// The auth URL carrying the request.
     url: String,
     /// The review the user confirmed, once the signer made it; applied before signing on
@@ -3031,6 +3085,7 @@ impl Pending {
     fn confirmed(url: &str) -> Self {
         Self {
             saved_at: unix_now(),
+            order: 0,
             url: url.to_owned(),
             consent: None,
             grant: GrantDelivery::Unsent,
@@ -3054,6 +3109,11 @@ impl Pending {
         };
         EnrollmentRequest::parse(&self.url)
             .is_ok_and(|kept| inbox(&kept.relay) == inbox(&request.relay))
+    }
+
+    /// Its place among those that the user confirmed.
+    fn place(&self) -> (u64, u64) {
+        (self.order, self.saved_at)
     }
 
     fn has_approval(&self) -> bool {
@@ -3272,6 +3332,9 @@ fn keep_confirmed(
             Ok(None)
         }
         replaced => {
+            let kept = pending(store, identity)?.into_iter();
+            let orders = kept.filter_map(|(_, kept)| Some(kept?.order));
+            confirmed.order = orders.max().unwrap_or_default() + 1;
             confirmed.replaces_sent = replaced.as_ref().is_some_and(|earlier| {
                 earlier.replaces_sent || earlier.grant == GrantDelivery::Sent
             });
@@ -4164,9 +4227,13 @@ fn signer_error(error: SignerError) -> PubkyCoreError {
         SignerError::Refused(Refusal::ClockOff { .. }) => PENDING_CLOCK,
         _ => PENDING_RETRY,
     };
-    PubkyCoreError::State {
-        details: format!("dispatch-pending/{code}: signer: {error}"),
-    }
+    let details = match &error {
+        SignerError::Dispatch(refused) if refused.is_creation_conflict() => {
+            format!("dispatch-pending/{code}: {OTHER_ACCOUNT}: signer: {error}")
+        }
+        _ => format!("dispatch-pending/{code}: signer: {error}"),
+    };
+    PubkyCoreError::State { details }
 }
 
 /// The relay of the request can't take its approval: the app asks again.
@@ -9415,7 +9482,7 @@ mod tests {
                 origin_shown: Some(origin.into()),
                 ..Pending::confirmed(link)
             };
-            save_pending(&self.store, &self.identity, &request.hash, &kept).unwrap();
+            keep_confirmed(&self.store, &self.identity, &request.hash, kept.clone()).unwrap();
             (request, kept)
         }
 
@@ -9429,16 +9496,25 @@ mod tests {
             (request, signer)
         }
 
-        /// The signer that a resume goes on with, and the approval it goes on for.
+        /// Resume while no Dispatch answers. Returns the signer that this leaves, and the approval that
+        /// it goes on for.
         async fn resume(&self) -> (Signer, Option<EnrollmentRequest>) {
-            let (store, identity) = (&self.store, &self.identity);
+            let (store, identity, keypair) = (&self.store, &self.identity, &self.keypair);
             let (tried, pieces) = (&mut Vec::new(), &mut Vec::new());
-            let env = signer_env(store, &self.home).unwrap();
-            let signer = open_signer(env, &self.keypair).await.unwrap();
-            let (home, keypair) = (&self.home, &self.keypair);
-            let signer = signer_to_resume(signer, home, keypair, store, identity, tried, pieces);
-            let signer = signer.await.unwrap().unwrap();
+            let env = || signer_env(store, &self.home).unwrap();
+            let (signer, home) = (open_signer(env(), keypair).await, self.home.clone());
+            let signer = signer.unwrap();
+            let resumed = resume_all(signer, home, keypair, store, identity, tried, pieces).await;
+
+            let signer = open_signer(env(), keypair).await.unwrap().unwrap();
             let first = first_to_enroll(store, identity, Some(&signer), tried, pieces).unwrap();
+            match &first {
+                Some(_) => {
+                    let error = resumed.unwrap_err().to_string();
+                    assert!(error.contains("dispatch-pending/retry: "), "{error}");
+                }
+                None => resumed.unwrap(),
+            }
             (signer, first.map(|(request, _)| request))
         }
 
@@ -9590,27 +9666,32 @@ mod tests {
         let later = later.replace("https://dispatch.staging.pubky.app", DISPATCH_ORIGIN);
         let now = unix_now();
 
-        let setup = FirstSetup::new("closed-test");
-        let install = setup.begin().await;
-        setup.keep(&earlier, GONE, now - 60);
-        let (request, _) = setup.keep(&later, DISPATCH_ORIGIN, now);
-        let (signer, goes_on) = setup.resume().await;
-        let origin = signer.first_enrollment_origin().unwrap();
-        assert_eq!(origin, Some(DISPATCH_ORIGIN));
-        assert_ne!(signer.install_id(), install);
-        assert_eq!(goes_on.unwrap().hash, request.hash);
-        setup.close(signer).await;
-        setup.end();
+        // The clock can stand still or be set back in between.
+        for before in [now - 60, now, now + 30] {
+            let setup = FirstSetup::new("closed-test");
+            let install = setup.begin().await;
+            setup.keep(&earlier, GONE, before);
+            let (request, _) = setup.keep(&later, DISPATCH_ORIGIN, now);
+            let (signer, goes_on) = setup.resume().await;
+            let origin = signer.first_enrollment_origin().unwrap();
+            assert_eq!(origin, Some(DISPATCH_ORIGIN), "{before}, {now}");
+            assert_ne!(signer.install_id(), install);
+            assert_eq!(goes_on.unwrap().hash, request.hash);
+            setup.close(signer).await;
+            setup.end();
+        }
 
         // The user confirmed the first one again since, another app waits for it, or the user
         // revoked the app.
         for case in ["again", "awaited", "revoked"] {
             let setup = FirstSetup::new("closed-test");
             let install = setup.begin().await;
+            let other = link_to(GONE, "other.example");
+            let awaited = (case == "awaited").then(|| setup.keep(&other, GONE, now - 60));
             setup.keep(&later, DISPATCH_ORIGIN, now - 30);
             let goes_on_for = match case {
                 "again" => Some(setup.keep(&earlier, GONE, now)),
-                "awaited" => Some(setup.keep(&link_to(GONE, "other.example"), GONE, now - 60)),
+                "awaited" => awaited,
                 _ => {
                     mark_revoked(&setup.store, &setup.identity, &[keys.app_id_bytes()]).unwrap();
                     None
@@ -9621,6 +9702,31 @@ mod tests {
             let hash = |request: EnrollmentRequest| request.hash;
             let goes_on_for = goes_on_for.map(|(request, _)| hash(request));
             assert_eq!(goes_on.map(hash), goes_on_for, "{case}");
+            setup.close(signer).await;
+            setup.end();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_begins_the_first_setup_with_what_the_user_confirmed_last() {
+        use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+
+        // The app was closed before a signer was there. Its records go by the hash of a request, so
+        // the last one is once before the other and once after it.
+        for is_first in [true, false] {
+            let setup = FirstSetup::new("two-kept-test");
+            let mut asked = [(GONE, "one.example"), (DISPATCH_ORIGIN, "two.example")]
+                .map(|(origin, client_id)| (origin, link_to(origin, client_id)));
+            asked.sort_by_key(|(_, link)| EnrollmentRequest::parse(link).unwrap().hash);
+            if is_first {
+                asked.reverse();
+            }
+            let now = unix_now();
+            let [_, (last, _)] = asked.map(|(origin, link)| setup.keep(&link, origin, now));
+            let (signer, goes_on) = setup.resume().await;
+            let origin = signer.first_enrollment_origin().unwrap();
+            assert_eq!(origin, last.origin.as_deref(), "{is_first}");
+            assert_eq!(goes_on.unwrap().hash, last.hash, "{is_first}");
             setup.close(signer).await;
             setup.end();
         }
