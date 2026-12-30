@@ -30,11 +30,11 @@ pubky-common = "0.20.0"
 bip39 = { version = "2.2.0", features = ["rand"] }
 # Pubky Dispatch enrollment signing with Paykit's protocol rules (src/dispatch_signer.rs).
 # The Dispatch revision is the one paykit-lib pins, so the build has one Dispatch.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9", features = ["tokio"] }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9" }
-pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9" }
-paykit-lib = { git = "https://github.com/pubky/paykit-rs", tag = "v0.2.0-rc13", features = ["signer"] }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "1375e56bd70215db18ff7fc8f1a2ca943be44612" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "1375e56bd70215db18ff7fc8f1a2ca943be44612", features = ["tokio"] }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "1375e56bd70215db18ff7fc8f1a2ca943be44612" }
+pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "1375e56bd70215db18ff7fc8f1a2ca943be44612" }
+paykit-lib = { git = "https://github.com/pubky/paykit-rs", tag = "v0.2.0-rc17", features = ["signer"] }
 blake3 = "1"
 crypto_secretbox = "0.1"
 zeroize = "1"
@@ -55,7 +55,7 @@ rustls-platform-verifier = "0.7.0"
 jni = "0.22.4"
 
 [dev-dependencies]
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "6c61810e0f1379d5c3ad99a39a169e1ed83886a9", features = ["approval-inbox", "test-support"] }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "1375e56bd70215db18ff7fc8f1a2ca943be44612", features = ["approval-inbox", "test-support"] }
 tokio = { version = "1.40.0", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false }
 serde_json = "1.0.114"

@@ -882,6 +882,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1099,6 +1105,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1301,6 +1326,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -1872,8 +1898,8 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc13"
-source = "git+https://github.com/pubky/paykit-rs?tag=v0.2.0-rc13#0a2a5df22fe6e144bc33751222499301262401cf"
+version = "0.2.0-rc17"
+source = "git+https://github.com/pubky/paykit-rs?tag=v0.2.0-rc17#bfcb7e2d54fc99e2a4612e3fe7d04c3477075751"
 dependencies = [
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
@@ -2146,7 +2172,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "blake3",
  "bytes",
@@ -2154,6 +2180,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.3.2",
+ "h2",
  "http-body-util",
  "httpdate",
  "hyper",
@@ -2174,7 +2201,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2193,7 +2220,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -2206,7 +2233,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-store-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=6c61810e0f1379d5c3ad99a39a169e1ed83886a9#6c61810e0f1379d5c3ad99a39a169e1ed83886a9"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
@@ -2493,6 +2520,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
