@@ -2758,3 +2758,29 @@ async fn an_app_that_renewed_under_a_new_client_id_is_revoked_by_either_after_a_
         enrolled.end().await;
     }
 }
+
+#[tokio::test]
+async fn an_app_approved_just_before_a_removal_gets_the_new_keys_before_it_joins() {
+    on_runtime(approved_before_a_removal()).await;
+}
+
+async fn approved_before_a_removal() {
+    let mut enrolled = Enrolled::new(true).await;
+    enrolled.connect("shop.example").await;
+    let ring = enrolled.store("ring");
+    assert!(enrolled.restored(&ring, "ring").await.is_empty());
+    // Approved and listed, but not joined.
+    let (next, approved) = enrolled.approves(&ring, "next.example").await;
+    approved.unwrap();
+
+    assert!(enrolled.revokes(&ring, "shop.example").await.unwrap());
+
+    let dispatch = &enrolled.scripted.dispatch;
+    let epoch = dispatch.identity_doc().unwrap().data_epoch();
+    let parts = dispatch.bundles_of(&next);
+    assert!(
+        parts.iter().any(|(_, last)| *last == epoch),
+        "no keys of epoch {epoch}: {parts:?}"
+    );
+    enrolled.end().await;
+}
