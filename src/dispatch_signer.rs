@@ -2616,7 +2616,16 @@ fn at_shown_origin(signer: &Signer, kept: &Pending) -> Result<bool, PubkyCoreErr
 
 /// Whether the identity is enrolled at `shown`, or nowhere yet.
 fn at_origin(signer: &Signer, shown: &str) -> Result<bool, PubkyCoreError> {
-    Ok(stored_origin(signer)?.is_none_or(|origin| same_origin(shown, &origin)))
+    let origin = match stored_origin(signer) {
+        Ok(origin) => origin,
+        // A refusal is the signer's to answer, where what is kept for it is dropped.
+        Err(error) if is_refusal(&error) => {
+            let enrolling = signer.first_enrollment_origin().ok().flatten();
+            enrolling.map(str::to_owned)
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(origin.is_none_or(|origin| same_origin(shown, &origin)))
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
@@ -3701,7 +3710,14 @@ fn save_origin(
     signer: &Signer,
     requested: Option<&str>,
 ) -> Result<(), PubkyCoreError> {
-    let Some(origin) = stored_origin(signer)?.or_else(|| requested.map(str::to_owned)) else {
+    let origin = match stored_origin(signer) {
+        Ok(origin) => origin.or_else(|| requested.map(str::to_owned)),
+        // Nothing is written over an origin that can't be read. Only a requested one waits for it,
+        // and a refusal is left to the signer, where what is kept for it is dropped.
+        Err(error) if requested.is_some() && !is_refusal(&error) => return Err(error),
+        Err(_) => None,
+    };
+    let Some(origin) = origin else {
         return Ok(());
     };
     if load_origin(store, identity)?.as_deref() == Some(origin.as_str()) {
