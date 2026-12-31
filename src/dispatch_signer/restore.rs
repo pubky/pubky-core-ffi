@@ -420,7 +420,7 @@ async fn make_signer(
     if let Some(signer) = here {
         // Neither call enrolls the identity: that takes an approval. Only a take-over goes on, with
         // the account that another install set up meanwhile.
-        if enrolls_first(signer)
+        if enrolls_first(signer)?
             && (!matches!(replaces, Replaces::Any)
                 || !set_up_elsewhere(signer, env, keypair).await?)
         {

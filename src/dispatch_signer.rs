@@ -1182,7 +1182,7 @@ async fn revoke_open(
     }
     // What is left are apps of an account that another install set up: a take-over reaches them,
     // and not this install's own first enrollment, which takes an approval.
-    if enrolls_first(signer) {
+    if enrolls_first(signer)? {
         return Err(pending_error(validation("a restore is unfinished")));
     }
     // Finish what an earlier call left, or revoke refuses with a flow in progress. The cutoff
@@ -1269,9 +1269,12 @@ fn stopped_for_user(signer: &Signer, error: &SignerError) -> Option<&'static str
 
 /// Whether the signer has yet to enroll the identity at its Dispatch. Once that took it, the
 /// identity is bound there, and the rest finishes on its own.
-fn enrolls_first(signer: &Signer) -> bool {
-    matches!(signer.status(), SignerStatus::Enrolling)
-        && !matches!(signer.first_enrollment_origin(), Ok(None))
+fn enrolls_first(signer: &Signer) -> Result<bool, PubkyCoreError> {
+    Ok(matches!(signer.status(), SignerStatus::Enrolling)
+        && signer
+            .first_enrollment_origin()
+            .map_err(signer_error)?
+            .is_some())
 }
 
 /// Whether approving `request` can still begin the identity's first setup at the Dispatch that its
@@ -1315,10 +1318,10 @@ fn begins_elsewhere(
     request: &EnrollmentRequest,
     kept: &Pending,
 ) -> Result<bool, PubkyCoreError> {
-    Ok(enrolls_first(signer)
+    Ok(enrolls_first(signer)?
         && kept.origin_shown.is_some()
         && request.origin == kept.origin_shown
-        && !at_shown_origin(signer, kept)
+        && !at_shown_origin(signer, kept)?
         && !awaited_by_another(store, identity, request)?)
 }
 
@@ -1406,10 +1409,12 @@ fn first_to_enroll(
             Err(error) => return Err(error),
         }
         // Without a Dispatch its review showed it can never start.
-        if !kept.as_ref().is_some_and(|kept| match signer {
-            Some(signer) => at_shown_origin(signer, kept),
-            None => kept.origin_shown.is_some(),
-        }) {
+        let goes_on = match (kept.as_ref(), signer) {
+            (Some(kept), Some(signer)) => at_shown_origin(signer, kept)?,
+            (Some(kept), None) => kept.origin_shown.is_some(),
+            (None, _) => false,
+        };
+        if !goes_on {
             // One that the user confirmed since goes on by itself.
             if retire_pending(store, identity, &hash, kept.as_ref(), pieces)? {
                 let error = signer.map_or_else(holds_no_more, |_| enrolled_elsewhere());
@@ -1523,14 +1528,14 @@ async fn approve_open(
     }
     // Before the signer finishes, or an approval it already signed is delivered, at a Dispatch
     // other than the one the user just saw.
-    if !at_origin(signer, shown) {
+    if !at_origin(signer, shown)? {
         earlier
             .retire_claim(store, identity, request, pieces)
             .map_err(pending_error)?;
         forget_unsigned(signer, store, identity, request)?;
         return Err(enrolled_elsewhere());
     }
-    let resumed = match enrolls_first(signer) {
+    let resumed = match enrolls_first(signer)? {
         true => while_approved(store, identity, request, &kept, signer.resume(), pieces).await?,
         false => signer.resume().await,
     };
@@ -1598,7 +1603,7 @@ async fn approve_open(
                     "approving would renew a certificate the review didn't show",
                 ));
             }
-            if !at_shown_origin(signer, &kept) {
+            if !at_shown_origin(signer, &kept)? {
                 drop_unsigned(signer, store, identity, request, &earlier)?;
                 return Err(enrolled_elsewhere());
             }
@@ -1643,7 +1648,7 @@ async fn resume_open(
             finish_unsigned_revocation(store, identity, &client_id, None)?;
         }
     }
-    let resumed = if enrolls_first(signer) {
+    let resumed = if enrolls_first(signer)? {
         // The user confirmed it with an approval: once none is left, the next one goes on with it.
         let Some((request, kept)) = first_to_enroll(store, identity, Some(signer), tried, pieces)?
         else {
@@ -1859,7 +1864,7 @@ async fn review(
     kept: &Pending,
     pieces: &mut Abandoned,
 ) -> Result<Result<AppReview, SignerError>, PubkyCoreError> {
-    let review = signer.review(&request.signed, &request.auth);
+    let review = read_review(signer.review(&request.signed, &request.auth))?;
     let may_have_left = match &review {
         Err(SignerError::Refused(Refusal::ScopeTaken { app_id, .. })) => !matches!(
             known_as(signer, store, identity, app_id)?,
@@ -1875,7 +1880,18 @@ async fn review(
         return Ok(review);
     }
     finish_removals(signer, store, identity, request, kept, pieces).await?;
-    Ok(signer.review(&request.signed, &request.auth))
+    read_review(signer.review(&request.signed, &request.auth))
+}
+
+/// The signer's answer to a review. One that its storage couldn't be read for is no refusal: the
+/// approval stays kept, and is tried again.
+fn read_review(
+    review: Result<AppReview, SignerError>,
+) -> Result<Result<AppReview, SignerError>, PubkyCoreError> {
+    match review {
+        Err(error @ SignerError::Store(_)) => Err(signer_error(error)),
+        review => Ok(review),
+    }
 }
 
 /// The refusal of an approval that isn't for what the user confirmed any more.
@@ -1943,7 +1959,7 @@ async fn resume_one(
                 }
                 None => saved.is_none().then_some(review),
             };
-            let is_there = at_shown_origin(signer, &kept);
+            let is_there = at_shown_origin(signer, &kept)?;
             let Some(review) = review.filter(|_| is_there) else {
                 drop_pending_as_read(store, identity, &request.hash, Some(&kept))
                     .map_err(pending_error)?;
@@ -2109,7 +2125,7 @@ fn leaving_holder(
     identity: &str,
     request: &EnrollmentRequest,
 ) -> Result<Option<String>, PubkyCoreError> {
-    let Err(error) = signer.review(&request.signed, &request.auth) else {
+    let Err(error) = read_review(signer.review(&request.signed, &request.auth))? else {
         return Ok(None);
     };
     Ok(match holder(signer, store, identity, &error)? {
@@ -2591,15 +2607,25 @@ fn asked_paths(caps: &str) -> impl Iterator<Item = &str> {
 
 /// Whether the identity is enrolled at the Dispatch the user's review showed. An approval kept
 /// without one never goes on.
-fn at_shown_origin(signer: &Signer, kept: &Pending) -> bool {
-    kept.origin_shown
-        .as_deref()
-        .is_some_and(|shown| at_origin(signer, shown))
+fn at_shown_origin(signer: &Signer, kept: &Pending) -> Result<bool, PubkyCoreError> {
+    match kept.origin_shown.as_deref() {
+        Some(shown) => at_origin(signer, shown),
+        None => Ok(false),
+    }
 }
 
 /// Whether the identity is enrolled at `shown`, or nowhere yet.
-fn at_origin(signer: &Signer, shown: &str) -> bool {
-    stored_origin(signer).is_none_or(|origin| same_origin(shown, &origin))
+fn at_origin(signer: &Signer, shown: &str) -> Result<bool, PubkyCoreError> {
+    let origin = match stored_origin(signer) {
+        Ok(origin) => origin,
+        // A refusal is the signer's to answer, where what is kept for it is dropped.
+        Err(error) if is_refusal(&error) => {
+            let enrolling = signer.first_enrollment_origin().ok().flatten();
+            enrolling.map(str::to_owned)
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(origin.is_none_or(|origin| same_origin(shown, &origin)))
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
@@ -2743,7 +2769,9 @@ async fn close_signer<T>(
     // approval that refuses it notes the current one.
     let _ = note_listed(store, identity, &signer);
     // The same for the Dispatch that a review names.
-    let _ = note_first_setup(store, identity, enrolls_first(&signer));
+    if let Ok(enrolls) = enrolls_first(&signer) {
+        let _ = note_first_setup(store, identity, enrolls);
+    }
     let closed = signer.close().await.map_err(signer_error);
     let value = outcome?;
     closed.map(|()| value)
@@ -2757,15 +2785,14 @@ async fn sign_out(home: Arc<RootHomeserver>) {
     }
 }
 
-fn stored_origin(signer: &Signer) -> Option<String> {
-    if let Ok(Some(doc)) = signer.identity_doc() {
-        return Some(doc.inbox().url.clone());
+/// The origin of the Dispatch that the identity is enrolled at, or `None` when it is enrolled
+/// nowhere. An error when that can't be read.
+fn stored_origin(signer: &Signer) -> Result<Option<String>, PubkyCoreError> {
+    if let Some(doc) = signer.identity_doc().map_err(signer_error)? {
+        return Ok(Some(doc.inbox().url.clone()));
     }
-    signer
-        .first_enrollment_origin()
-        .ok()
-        .flatten()
-        .map(str::to_owned)
+    let enrolling = signer.first_enrollment_origin().map_err(signer_error)?;
+    Ok(enrolling.map(str::to_owned))
 }
 
 fn signer_env(
@@ -3683,7 +3710,14 @@ fn save_origin(
     signer: &Signer,
     requested: Option<&str>,
 ) -> Result<(), PubkyCoreError> {
-    let Some(origin) = stored_origin(signer).or_else(|| requested.map(str::to_owned)) else {
+    let origin = match stored_origin(signer) {
+        Ok(origin) => origin.or_else(|| requested.map(str::to_owned)),
+        // Nothing is written over an origin that can't be read. Only a requested one waits for it,
+        // and a refusal is left to the signer, where what is kept for it is dropped.
+        Err(error) if requested.is_some() && !is_refusal(&error) => return Err(error),
+        Err(_) => None,
+    };
+    let Some(origin) = origin else {
         return Ok(());
     };
     if load_origin(store, identity)?.as_deref() == Some(origin.as_str()) {
@@ -4300,6 +4334,7 @@ mod tests {
     mod restore;
     mod resume;
     mod take_over;
+    mod unreadable;
 
     thread_local! {
         /// How many seconds the time this library reads is ahead in the test on this thread.
@@ -5548,9 +5583,9 @@ mod tests {
             )
             .await?;
             let mut kept = Pending::confirmed(&link);
-            assert!(!at_shown_origin(&signer, &kept));
+            assert!(!at_shown_origin(&signer, &kept).unwrap());
             kept.origin_shown = Some("https://dispatch.staging.pubky.app".into());
-            assert!(at_shown_origin(&signer, &kept));
+            assert!(at_shown_origin(&signer, &kept).unwrap());
             close(signer, home, &store, &keypair.public_key().z32(), Ok(())).await
         })
         .unwrap();
