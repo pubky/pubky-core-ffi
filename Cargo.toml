@@ -28,6 +28,20 @@ reqwest = { version = "0.13.0", default-features = false, features = ["rustls"] 
 pubky = "0.20.0"
 pubky-common = "0.20.0"
 bip39 = { version = "2.2.0", features = ["rand"] }
+# Pubky Dispatch enrollment signing with Paykit's protocol rules (src/dispatch_signer.rs).
+# The Dispatch revision is the one paykit-lib pins, so the build has one Dispatch.
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5", features = ["tokio"] }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5" }
+pubky-dispatch-store-sqlite = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5" }
+paykit-lib = { git = "https://github.com/pubky/paykit-rs", tag = "v0.2.0-rc22", features = ["signer"] }
+blake3 = "1"
+crypto_secretbox = "0.1"
+zeroize = "1"
+# These build the clients for relays with bundled roots and no revocation check (see
+# src/relay_tls.rs). Both are already in pubky's graph with these features, so no feature changes.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+webpki-roots = "1"
 
 # Android-only. reqwest 0.13's `rustls` feature verifies certificates with
 # rustls-platform-verifier for every client not given its own TLS configuration
@@ -36,20 +50,14 @@ bip39 = { version = "2.2.0", features = ["rand"] }
 # (see src/rustls_init.rs) that the Kotlin wrapper (bindings/android/RustlsInit.kt)
 # calls. Versions are pinned to match what pubky resolves so the
 # rustls-platform-verifier `GLOBAL` static is the same instance across the dep graph.
-#
-# rustls and webpki-roots build pkarr's relay client with bundled roots and no
-# revocation check (see src/relay_tls.rs). Both are already in pubky's graph with
-# these features, so no feature changes.
 [target.'cfg(target_os = "android")'.dependencies]
 rustls-platform-verifier = "0.7.0"
 jni = "0.22.4"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-webpki-roots = "1"
 
 [dev-dependencies]
-# For the relay TLS tests in src/relay_tls.rs.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-webpki-roots = "1"
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5", features = ["approval-inbox", "test-support"] }
 tokio = { version = "1.40.0", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false }
 serde_json = "1.0.114"
 hex = "0.4.3"
+

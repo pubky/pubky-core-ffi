@@ -4,18 +4,13 @@
 //! through [`ClientSettings::build`], so a setting applied on one path is kept
 //! when another path replaces the client. Certificate trust and TLS setup are
 //! the Pubky SDK's defaults on every path, except that on Android pkarr relay
-//! requests use the client from [`relay_tls`].
+//! requests use the client from [`crate::relay_tls`].
 
 use crate::{PubkyClientConfig, PubkyCoreError};
 use once_cell::sync::Lazy;
 use pubky::{Pubky, PubkyHttpClient, PubkyHttpClientBuilder};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-// Only this module builds clients, so the relay TLS policy lives beside it.
-#[cfg(any(target_os = "android", test))]
-#[path = "relay_tls.rs"]
-mod relay_tls;
 
 /// The network the client resolves keys and records on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -105,6 +100,17 @@ impl ClientSettings {
         builder
     }
 
+    /// A client that isn't the SDK's, with the same limits for each request.
+    pub(crate) fn limit(&self, mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if let Some(timeout) = self.request_timeout {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(timeout) = self.read_timeout {
+            builder = builder.read_timeout(timeout);
+        }
+        builder
+    }
+
     /// The only place the bindings build a `PubkyHttpClient`.
     ///
     /// The SDK panics on some inputs, for example a testnet host that makes an
@@ -126,7 +132,7 @@ impl ClientSettings {
         #[cfg(target_os = "android")]
         {
             let relay_http =
-                relay_tls::relay_http_client().map_err(|error| PubkyCoreError::Build {
+                crate::relay_tls::relay_http_client().map_err(|error| PubkyCoreError::Build {
                     details: format!("pkarr relay HTTP client: {error}"),
                 })?;
             builder.pkarr(|pkarr| pkarr.reqwest_client(relay_http));
@@ -135,9 +141,15 @@ impl ClientSettings {
     }
 }
 
+/// How long the Dispatch signer waits for one request to the Homeserver, unless the app set its
+/// own limit.
+const SIGNER_REQUEST_LIMIT: Duration = Duration::from_secs(30);
+
 pub struct NetworkClient {
-    /// The client in use. Held only to read it or to swap in a built one.
-    state: Mutex<NetworkState>,
+    /// The client in use, or `None` until one is set or first needed: an explicit
+    /// configuration must not start the default network first. Held only to read
+    /// it, to build that default or the signer's client, or to swap in a built one.
+    state: Mutex<Option<NetworkState>>,
     /// Held for a whole rebuild, so rebuilds apply in order.
     rebuild_lock: Mutex<()>,
 }
@@ -146,6 +158,7 @@ struct NetworkState {
     settings: ClientSettings,
     client: Arc<Pubky>,
     http: PubkyHttpClient,
+    signer: Option<Arc<Pubky>>,
 }
 
 impl NetworkState {
@@ -155,30 +168,53 @@ impl NetworkState {
             settings,
             client: Arc::new(Pubky::with_client(http.clone())),
             http,
+            signer: None,
         })
+    }
+
+    /// A client of its own with the same settings and a limit for each request, made when it is
+    /// first needed. On the shared client the limit would also end event streams and relay waits.
+    fn signer_client(&mut self, limit: Duration) -> Result<Arc<Pubky>, PubkyCoreError> {
+        if let Some(signer) = &self.signer {
+            return Ok(signer.clone());
+        }
+        let settings = ClientSettings {
+            request_timeout: Some(self.settings.request_timeout.unwrap_or(limit)),
+            ..self.settings.clone()
+        };
+        let signer = Arc::new(Pubky::with_client(settings.build()?));
+        self.signer = Some(signer.clone());
+        Ok(signer)
+    }
+
+    fn initial() -> Self {
+        let settings = ClientSettings::default();
+        #[cfg(test)]
+        if let Some(http) = TEST_HTTP.get() {
+            let client = Arc::new(Pubky::with_client(http.clone()));
+            return Self {
+                settings,
+                client: client.clone(),
+                http: http.clone(),
+                signer: Some(client),
+            };
+        }
+        Self::build(settings).expect("the default Pubky client must build")
     }
 }
 
 impl NetworkClient {
     fn new() -> Self {
-        #[cfg(test)]
-        if let Some(http) = TEST_HTTP.get() {
-            return Self {
-                state: Mutex::new(NetworkState {
-                    settings: ClientSettings::default(),
-                    client: Arc::new(Pubky::with_client(http.clone())),
-                    http: http.clone(),
-                }),
-                rebuild_lock: Mutex::new(()),
-            };
-        }
         Self {
-            state: Mutex::new(
-                NetworkState::build(ClientSettings::default())
-                    .expect("the default Pubky client must build"),
-            ),
+            state: Mutex::new(None),
             rebuild_lock: Mutex::new(()),
         }
+    }
+
+    /// Read the client in use, building the default one if none is set.
+    fn with_state<T>(&self, read: impl FnOnce(&mut NetworkState) -> T) -> T {
+        let mut state = self.state.lock().unwrap();
+        read(state.get_or_insert_with(NetworkState::initial))
     }
 
     /// Build a client from settings derived from the current ones. Rebuilds
@@ -194,9 +230,9 @@ impl NetworkClient {
             .rebuild_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = self.state.lock().unwrap().settings.clone();
+        let current = self.settings();
         let next = NetworkState::build(update(&current)?)?;
-        *self.state.lock().unwrap() = next;
+        *self.state.lock().unwrap() = Some(next);
         Ok(())
     }
 
@@ -222,16 +258,23 @@ impl NetworkClient {
     }
 
     pub fn get_client(&self) -> Arc<Pubky> {
-        self.state.lock().unwrap().client.clone()
+        self.with_state(|state| state.client.clone())
     }
 
     pub fn get_http_client(&self) -> PubkyHttpClient {
-        self.state.lock().unwrap().http.clone()
+        self.with_state(|state| state.http.clone())
     }
 
-    #[cfg(test)]
-    fn settings(&self) -> ClientSettings {
-        self.state.lock().unwrap().settings.clone()
+    fn get_signer_client(&self) -> Result<Arc<Pubky>, PubkyCoreError> {
+        self.with_state(|state| state.signer_client(SIGNER_REQUEST_LIMIT))
+    }
+
+    pub(crate) fn settings(&self) -> ClientSettings {
+        let state = self.state.lock().unwrap();
+        state
+            .as_ref()
+            .map(|state| state.settings.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -247,6 +290,11 @@ pub fn get_pubky_client() -> Arc<Pubky> {
 
 pub fn get_pubky_http_client() -> PubkyHttpClient {
     NETWORK_CLIENT.get_http_client()
+}
+
+/// The client for the Dispatch signer's Homeserver requests: each of them ends after a time.
+pub(crate) fn get_signer_client() -> Result<Arc<Pubky>, PubkyCoreError> {
+    NETWORK_CLIENT.get_signer_client()
 }
 
 #[cfg(test)]
@@ -305,6 +353,71 @@ mod tests {
             ClientSettings::try_from(PubkyClientConfig::default()).unwrap(),
             ClientSettings::default()
         );
+    }
+
+    #[test]
+    fn explicit_configuration_skips_default_and_reuses_client_until_reconfigured() {
+        let network = NetworkClient::new();
+        assert!(network.state.lock().unwrap().is_none());
+        let config = PubkyClientConfig {
+            use_testnet: true,
+            testnet_host: Some("127.0.0.1".into()),
+            ..Default::default()
+        };
+        network.configure(config.clone()).unwrap();
+        let first = network.get_client();
+        let _http = network.get_http_client();
+        let signer = network.get_signer_client().unwrap();
+        assert!(Arc::ptr_eq(&first, &network.get_client()));
+        assert!(Arc::ptr_eq(&signer, &network.get_signer_client().unwrap()));
+        network.configure(config).unwrap();
+        assert!(!Arc::ptr_eq(&first, &network.get_client()));
+        assert!(!Arc::ptr_eq(&signer, &network.get_signer_client().unwrap()));
+    }
+
+    /// Whether a client gets the whole of an answer that takes three times `LIMIT`, when the
+    /// server waits before it (a relay) and in the middle of it (an event stream).
+    async fn gets_slow_answers(client: &PubkyHttpClient) -> [bool; 2] {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\n";
+        let mut got = [false; 2];
+        for (got, (first, last)) in got
+            .iter_mut()
+            .zip([("", format!("{HEAD}event")), (HEAD, "event".into())])
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 4096]).await;
+                let _ = socket.write_all(first.as_bytes()).await;
+                tokio::time::sleep(LIMIT * 3).await;
+                let _ = socket.write_all(last.as_bytes()).await;
+            });
+            let request = client.request(pubky::Method::GET, &url);
+            let body = async { request.send().await?.text().await }.await;
+            *got = body.is_ok_and(|body| body == "event");
+        }
+        got
+    }
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    #[tokio::test]
+    async fn only_the_signers_requests_have_the_limit() {
+        let mut network = NetworkState::build(ClientSettings::default()).unwrap();
+        let signer = network.signer_client(LIMIT).unwrap();
+        assert_eq!(gets_slow_answers(signer.client()).await, [false; 2]);
+        assert_eq!(gets_slow_answers(&network.http).await, [true; 2]);
+        assert_eq!(gets_slow_answers(network.client.client()).await, [true; 2]);
+        // The app's own limit counts, for every request.
+        let mut network = NetworkState::build(ClientSettings {
+            request_timeout: Some(LIMIT * 5),
+            ..ClientSettings::default()
+        })
+        .unwrap();
+        let signer = network.signer_client(LIMIT).unwrap();
+        assert_eq!(gets_slow_answers(signer.client()).await, [true; 2]);
     }
 
     #[test]

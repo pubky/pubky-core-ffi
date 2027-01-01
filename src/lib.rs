@@ -4,10 +4,14 @@ mod auth;
 mod auth_flow;
 mod binding_error;
 mod client;
+mod dispatch_companion;
+mod dispatch_relay;
+mod dispatch_signer;
 mod events;
 mod grant_features;
 mod keypair;
 mod locks;
+mod relay_tls;
 #[cfg(target_os = "android")]
 mod rustls_init;
 mod storage;
@@ -81,8 +85,17 @@ pub fn switch_network(use_testnet: bool) -> Vec<String> {
     }
 }
 
-static TOKIO_RUNTIME: Lazy<Arc<Runtime>> =
-    Lazy::new(|| Arc::new(Runtime::new().expect("Failed to create Tokio runtime")));
+/// The stack of every runtime thread. The deepest signer call needs far less in a release build,
+/// but more than 2 MiB, Tokio's default, in a debug one.
+const THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+static TOKIO_RUNTIME: Lazy<Arc<Runtime>> = Lazy::new(|| {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(THREAD_STACK_BYTES)
+        .enable_all()
+        .build();
+    Arc::new(runtime.expect("Failed to create Tokio runtime"))
+});
 
 #[derive(Default)]
 struct GrantAuthFlowSlot {
